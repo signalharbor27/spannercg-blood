@@ -1,0 +1,296 @@
+/// Operational Lifecycle Parity: Git Sync Hooks, Worktree Detection, Live File Watcher,
+/// 8-Target Agent/IDE Installer, Interactive Setup/Connect Wizard, Self-Upgrade & Daemon Ops.
+namespace spannercg_blood
+
+pub const HOOK_MARKER_BEGIN: str = "# BEGIN SPANNERCG-BLOOD SYNC HOOK"
+pub const HOOK_MARKER_END: str = "# END SPANNERCG-BLOOD SYNC HOOK"
+pub const WATCH_DEFAULT_DEBOUNCE_MS: u64 = 2000u64
+pub const WATCH_QUICK_DEBOUNCE_MS: u64 = 300u64
+pub const WATCH_MAX_DIR_LIMIT: u64 = 50_000u64
+
+// ---------------------------------------------------------------------------
+// 1. Git Worktree Detection & Nearest-Ancestor Index Resolution (`S012`)
+// ---------------------------------------------------------------------------
+
+pub fn git_worktree_root(dir: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command("git")
+        cmd.args.push("-C")
+        cmd.args.push(dir.clone())
+        cmd.args.push("rev-parse")
+        cmd.args.push("--show-toplevel")
+        let out = std.sys.Process.run(cmd)?
+        let s = out.stdout.trim().clone()
+        if s.is_empty() { .None } else { .Some(s) }
+    } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { .. } => .None }
+}
+
+pub fn git_common_dir(dir: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command("git")
+        cmd.args.push("-C")
+        cmd.args.push(dir.clone())
+        cmd.args.push("rev-parse")
+        cmd.args.push("--git-common-dir")
+        let out = std.sys.Process.run(cmd)?
+        let s = out.stdout.trim().clone()
+        if s.is_empty() { .None } else { .Some(s) }
+    } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { .. } => .None }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Idempotent Git Sync Hooks (`post-commit`, `post-merge`, `post-checkout`)
+// ---------------------------------------------------------------------------
+
+priv fn git_hooks_dir(root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if git_common_dir(root) is .Some(cd) {
+        let full = if cd.starts_with("/") { cd } else { std.path.normalize("$root/$cd") }
+        return .Ok("$full/hooks")
+    }
+    if fs_exists_quiet("$root/.git") { return .Ok("$root/.git/hooks") }
+    .Err("not a git repository: $root")
+}
+
+pub fn install_git_sync_hook(root: str, binary_cmd: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
+    let hdir = git_hooks_dir(root)?
+    let _ = fs_mkdir_quiet(hdir)
+    let hooks: Vec<str> = ["post-commit", "post-merge", "post-checkout"]
+    let bin = if binary_cmd.is_empty() { "spannercg-blood" } else { binary_cmd }
+    let block = "$HOOK_MARKER_BEGIN\n$bin sync -q >/dev/null 2>&1 &\n$HOOK_MARKER_END\n"
+    let installed: Vec<str> = []
+    for i in 0..hooks.len() {
+        let hp = "$hdir/${hooks[i]}"
+        let existing = (read_text_opt(hp) ?? "")
+        let next = if existing.contains(HOOK_MARKER_BEGIN) {
+            existing
+        } else if existing.is_empty() {
+            "#!/bin/sh\n$block"
+        } else {
+            "$existing\n$block"
+        }
+        try { std.sys.write_text(hp, next)? } catch {
+            std.sys.IoError { .. } => return .Err("failed to write git hook $hp")
+        }
+        // Best-effort chmod +x
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args.push("+x")
+        chmod_cmd.args.push(hp)
+        let _: Option<std.sys.Output> = try std.sys.Process.run(chmod_cmd)
+        installed.push(hooks[i].clone())
+    }
+    .Ok(installed)
+}
+
+pub fn remove_git_sync_hook(root: str) -> Result<u32, str> needs { std.sys.Fs, std.sys.Process } {
+    let hdir = git_hooks_dir(root)?
+    let hooks: Vec<str> = ["post-commit", "post-merge", "post-checkout"]
+    let removed: u32 = 0u32
+    for i in 0..hooks.len() {
+        let hp = "$hdir/${hooks[i]}"
+        let .Some(existing) = read_text_opt(hp) else { continue }
+        if !existing.contains(HOOK_MARKER_BEGIN) { continue }
+        let lines = existing.lines()
+        let kept: Vec<str> = []
+        let inside = false
+        for li in 0..lines.len() {
+            let l = lines[li]
+            if l.trim() == HOOK_MARKER_BEGIN { inside = true; continue }
+            if l.trim() == HOOK_MARKER_END { inside = false; continue }
+            if !inside { kept.push(l.clone()) }
+        }
+        let cleaned = std.text.join(kept, "\n")
+        if cleaned.trim() == "#!/bin/sh" || cleaned.trim().is_empty() {
+            let _ = fs_remove_quiet(hp)
+        } else {
+            let _ = fs_write_text_quiet(hp, "$cleaned\n")
+        }
+        removed += 1u32
+    }
+    .Ok(removed)
+}
+
+pub fn is_sync_hook_installed(root: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let Ok(hdir) = git_hooks_dir(root) else { return false }
+    let .Some(raw) = read_text_opt("$hdir/post-commit") else { return false }
+    raw.contains(HOOK_MARKER_BEGIN)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Debounced Incremental Watch Loop (`S011`)
+// ---------------------------------------------------------------------------
+
+/// Debounced incremental watch loop with exponential retry backoff (max 5 failures -> degrade).
+pub fn run_watch_loop(root: str, write_sqlite: bool, max_cycles: u32) -> Result<u32, str> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    let consecutive_fails: u32 = 0u32
+    let syncs_done: u32 = 0u32
+    let cycle: u32 = 0u32
+    while max_cycles == 0u32 || cycle < max_cycles {
+        cycle += 1u32
+        match run_sync_delta(root, [], write_sqlite) {
+            .Ok(st) => {
+                consecutive_fails = 0u32
+                if st.changed_files > 0u32 || st.added_files > 0u32 || st.deleted_files > 0u32 {
+                    syncs_done += 1u32
+                    std.sys.Stdio.eprintln("[watch] synced mod=${st.changed_files} add=${st.added_files} del=${st.deleted_files} (${st.total_ms}ms)")
+                }
+                let wait_ms = if st.changed_files + st.added_files <= 2u32 && st.changed_files + st.added_files > 0u32 {
+                    WATCH_QUICK_DEBOUNCE_MS
+                } else {
+                    WATCH_DEFAULT_DEBOUNCE_MS
+                }
+                if max_cycles == 0u32 || cycle < max_cycles {
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                }
+            }
+            .Err(e) => {
+                consecutive_fails += 1u32
+                std.sys.Stdio.eprintln("[watch] sync error ($consecutive_fails/5): $e")
+                if consecutive_fails >= 5u32 {
+                    return .Err("watch degraded to disabled after 5 consecutive sync failures: $e")
+                }
+                let backoff = jittered_backoff_ms(consecutive_fails, std.perf.now_ns())
+                let capped = if backoff > 30_000u64 { 30_000u64 } else { backoff }
+                std.sys.Clock.sleep(std.time.millis(capped.to_i64()))
+            }
+        }
+    }
+    .Ok(syncs_done)
+}
+
+// ---------------------------------------------------------------------------
+// 4. 8-Target Agent/IDE Installer (`claude`, `cursor`, `codex`, `opencode`,
+//    `hermes`, `gemini`, `antigravity`, `kiro`) (`S019`)
+// ---------------------------------------------------------------------------
+
+pub fn all_installer_targets() -> Vec<str> {
+    ["claude", "cursor", "codex", "opencode", "hermes", "gemini", "antigravity", "kiro"]
+}
+
+pub fn installer_config_path(target: str, home: str) -> Result<str, str> {
+    match ascii_lower(target) {
+        "claude" => .Ok("$home/.claude.json"),
+        "cursor" => .Ok("$home/.cursor/mcp.json"),
+        "codex" => .Ok("$home/.codex/config.toml"),
+        "opencode" => .Ok("$home/.config/opencode/opencode.json"),
+        "hermes" => .Ok("$home/.hermes/mcp.json"),
+        "gemini" => .Ok("$home/.gemini/settings.json"),
+        "antigravity" => .Ok("$home/.gemini/antigravity/mcp_config.json"),
+        "kiro" => .Ok("$home/.kiro/settings/mcp.json"),
+        _ => .Err("unsupported installer target '$target' (valid: claude, cursor, codex, opencode, hermes, gemini, antigravity, kiro)"),
+    }
+}
+
+pub fn render_agent_mcp_snippet(target: str, binary_cmd: str) -> str {
+    let bin = if binary_cmd.is_empty() { "spannercg-blood" } else { binary_cmd }
+    if ascii_lower(target) == "codex" {
+        return "[mcp_servers.spannercg]\ncommand = \"$bin\"\nargs = [\"serve\", \"--mcp\"]\n"
+    }
+    "{\n  \"mcpServers\": {\n    \"spannercg\": {\n      \"command\": \"$bin\",\n      \"args\": [\"serve\", \"--mcp\"]\n    }\n  }\n}\n"
+}
+
+pub fn detect_installed_agent_targets() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let targets = all_installer_targets()
+    let found: Vec<str> = []
+    for i in 0..targets.len() {
+        let t = targets[i]
+        if installer_config_path(t, home) is .Ok(cfg_p) {
+            let dir = (path_parent_opt(cfg_p) ?? "")
+            if fs_exists_quiet(cfg_p) || (!dir.is_empty() && dir != home && fs_exists_quiet(dir)) {
+                found.push(t.clone())
+            }
+        }
+    }
+    found
+}
+
+pub fn install_agent_target(target: str, binary_cmd: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let cfg_p = installer_config_path(target, home)?
+    let dir = try { std.path.parent(cfg_p)? } catch { NotFound => "." }
+    let _ = fs_mkdir_quiet(dir)
+    let snippet = render_agent_mcp_snippet(target, binary_cmd)
+    if !fs_exists_quiet(cfg_p) {
+        try { std.sys.write_text(cfg_p, snippet)? } catch {
+            std.sys.IoError { .. } => return .Err("failed to write $cfg_p")
+        }
+        return .Ok("Installed spannercg MCP config for $target at $cfg_p")
+    }
+    let existing = (read_text_opt(cfg_p) ?? "")
+    if existing.contains("\"spannercg\"") || existing.contains("[mcp_servers.spannercg]") {
+        return .Ok("spannercg already configured for $target in $cfg_p")
+    }
+    if ascii_lower(target) == "codex" {
+        try { std.sys.write_text(cfg_p, "$existing\n$snippet")? } catch {
+            std.sys.IoError { .. } => return .Err("failed to update $cfg_p")
+        }
+        return .Ok("Appended spannercg MCP config for codex in $cfg_p")
+    }
+    // Preserve existing file safely by writing a drop-in companion or merging top-level mcpServers
+    let merged = "$cfg_p.spannercg.json"
+    try { std.sys.write_text(merged, snippet)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to write $merged")
+    }
+    .Ok("Existing config preserved at $cfg_p; wrote ready-to-merge snippet at $merged")
+}
+
+pub fn uninstall_agent_target(target: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let cfg_p = installer_config_path(target, home)?
+    let drop_in = "$cfg_p.spannercg.json"
+    if fs_exists_quiet(drop_in) {
+        let _ = fs_remove_quiet(drop_in)
+        return .Ok("Removed $drop_in for $target")
+    }
+    .Ok("No standalone spannercg config drop-in found for $target (inspect $cfg_p manually if hand-edited)")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Setup / Connect / Uninit / Prompt-Hook / Upgrade (`S017`, `S018`)
+// ---------------------------------------------------------------------------
+
+/// Saves Cloud Spanner or Omni connection profile into `~/.config/spannercg/config.json`.
+pub fn run_connect_command(project: str, instance: str, database: str, omni_endpoint: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let cfg = load_global_config()
+    if !omni_endpoint.is_empty() {
+        let _ = parse_omni_endpoint(omni_endpoint)?
+        cfg.backend = "omni"
+        cfg.omni_endpoint = omni_endpoint.clone()
+    } else {
+        cfg.backend = "cloud"
+    }
+    if !project.is_empty() { cfg.project = project.clone() }
+    if !instance.is_empty() { cfg.instance = instance.clone() }
+    if !database.is_empty() { cfg.database = database.clone() }
+    save_global_config(cfg)?
+    .Ok("Connected spannercg-blood (${cfg.backend}: project=${cfg.project} instance=${cfg.instance} db=${cfg.database}) -> ${global_config_path()}")
+}
+
+/// Removes local index directory & git sync hooks (`uninit` command).
+pub fn run_uninit_repo(root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = remove_git_sync_hook(root)
+    let ddir = resolve_data_dir(root)
+    if fs_exists_quiet(ddir) {
+        try { std.sys.Fs.remove_tree(ddir)? } catch {
+            std.sys.IoError { .. } => return .Err("failed to remove $ddir")
+        }
+    }
+    .Ok("Uninitialized SpannerCG at $root (removed $ddir and git sync hooks)")
+}
+
+/// Emits the Claude Code prompt-hook nudge when an index is present (`codegraph.ts:2485`).
+pub fn run_prompt_hook(root: str) -> str needs { std.sys.Fs } {
+    let bcg = "$root/.spannercg-blood/graph.bcg"
+    if !fs_exists_quiet(bcg) { return "" }
+    "SpannerCG code graph index is active for this repo. Prefer `spannercg_explore`, `spannercg_search`, `spannercg_node`, `spannercg_callers`, `spannercg_impact` before raw grep."
+}
+
+/// Checks / reports self-upgrade status for native Blood binary (`S017`).
+pub fn run_upgrade_check(check_only: bool) -> str {
+    if check_only {
+        return "spannercg-blood v$APP_VERSION (native Blood binary; rebuild via `blood build` or install latest release archive)"
+    }
+    "spannercg-blood v$APP_VERSION is a native binary — run `blood build --release -o target/spannercg-blood` to update in place."
+}

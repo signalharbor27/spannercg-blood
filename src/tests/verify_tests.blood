@@ -1,0 +1,444 @@
+/// Formal verification (`pkg/verify`), `@budget` zero-allocation hot-path checks,
+/// `std.sys.MemFs` end-to-end tests, `SCGB0002` zero-copy `mmap` cold lookup parity,
+/// Spanner mutation-group budget proofs, `bsqlite` persistence, and delta `sync` proofs.
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 1. Identifier Segmentation Property Invariants (#1145)
+// ---------------------------------------------------------------------------
+
+priv fn seg_is_all_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return true }
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn seg_is_lowercase(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] >= 'A' && b[i] <= 'Z' { return false }
+    }
+    true
+}
+
+test "verify: identifier segmentation obeys independent bounds, non-digit, lowercase, uniqueness, and non-empty invariants" {
+    verify.property(.{ name: "segment_invariants", trials: 120u64 }) { mut t =>
+        let valid_words: Vec<str> = ["Order", "HTTP", "Parser", "Service", "Cache", "Manager", "Sync", "Graph", "Edge", "Node", "Worker"]
+        let noise: Vec<str> = ["1234", "a", "x", "v2", "99"]
+        let acc = std.bytes.Bytes.new()
+        // Always seed at least one valid word so empty output fails the oracle!
+        acc.push_str(valid_words[t.pick(valid_words.len())])
+        let count = 1u64 + t.pick(16u64)
+        for _ in 0..count {
+            if t.pick(3u64) == 0u64 { acc.push_byte('_') }
+            if t.pick(4u64) == 0u64 {
+                acc.push_str(noise[t.pick(noise.len())])
+            } else {
+                acc.push_str(valid_words[t.pick(valid_words.len())])
+            }
+        }
+        let s = (bytes_to_str_opt(acc) ?? "")
+        let out = split_identifier_segments(s)
+        // Independent oracle bounds: 1 <= len <= 16; each 2 <= chars <= 48; lowercase; !all_digits; unique
+        if out.is_empty() || out.len() > 16u64 { return false }
+        let seen: Set<str> = Set.new()
+        for i in 0..out.len() {
+            let sg = out[i]
+            if sg.len() < 2u64 || sg.len() > 48u64 { return false }
+            if seg_is_all_digits(sg) { return false }
+            if !seg_is_lowercase(sg) { return false }
+            if seen.contains(sg) { return false }
+            seen.insert(sg.clone())
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Protobuf Wire Reader Total Safety & Zero-Alloc `@budget` Verification
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn hot_varint_zero_alloc(buf: [u8]) -> u64 {
+    let c = WireCursor.new(buf.len())
+    wire_varint(buf, mut c)
+}
+
+test "budget: hot protobuf varint decode performs ZERO heap allocations" {
+    let encoded: [u8] = [0x96u8, 0x01u8] // 150
+    assert(hot_varint_zero_alloc(encoded) == 150u64)
+}
+
+test "verify: SCIP WireReader never traps on malformed/truncated or i32.MAX wire inputs" {
+    verify.property(.{ name: "scip_wire_total_safety", trials: 150u64 }) { mut t =>
+        let len = t.pick(64u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        // Bias first byte toward field 2 LEN (0x12) half the time to stress inner Document/Occurrence parsing!
+        if len > 0u64 && t.pick(2u64) == 0u64 { buf.push(0x12u8) }
+        while buf.len() < len {
+            buf.push(t.pick(256u64).to_u8())
+        }
+        let slices = index_scip_boundaries(buf.view_of())
+        for i in 0..slices.len() {
+            let sl = slices[i]
+            if sl.start > sl.end || sl.end > buf.len() { return false }
+            let _ = decode_scip_document(buf.view_of(), sl.start, sl.end)
+        }
+        true
+    }
+
+    // Explicit regression test for P1: `occ.line = i32.MAX` must NOT overflow trap in bind_scip_document_fast!
+    let ex = extract_file_source("a.go", "go", b"package a\nfunc Foo() {}\n")
+    let ranges: Map<str, (u32, u32)> = Map.new()
+    ranges.insert("a.go", (0u32, ex.nodes.len().to_u32()))
+    let phone: Map<str, u32> = Map.new()
+    let bad_doc = ScipDocument {
+        relative_path: "a.go",
+        occurrences: [
+            ScipOccurrence { line: std.i32.MAX, symbol: "scip-go gomod x 1 a/Foo().", roles: 1u32 },
+            ScipOccurrence { line: std.i32.MAX, symbol: "scip-go gomod x 1 a/Bar().", roles: 0u32 },
+        ],
+        symbols: [],
+        doc_hash: "deadbeef",
+    }
+    let res = bind_scip_document_fast(bad_doc, ex.nodes, ranges, phone)
+    assert(res.edges.is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// 3. SCIP Relationships (`implements`/`<init>`), Ext-Ref Aggregation & Determinism
+// ---------------------------------------------------------------------------
+
+test "verify: SCIP sequential == parallel, relationships, <init>, ext-ref aggregation, and partition" {
+    provide { std.tasks.PoolTasks } {
+        let exts: Vec<ExtractedFile> = []
+        let docs: Vec<ScipDocument> = []
+        let flat_nodes: Vec<GraphNode> = []
+        let file_base: Vec<u32> = []
+        let file_ranges: Map<str, (u32, u32)> = Map.new()
+
+        for i in 0..24u32 {
+            let next = (i + 1u32) % 24u32
+            let rp = "pkg/file_$i.go"
+            let src = "package pkg\n\ntype Iface$i interface {}\ntype Impl$i struct {}\nfunc Run$i() int {\n\treturn Helper$next()\n}\nfunc Helper$i() int {\n\treturn 1\n}\n"
+            let ex = extract_file_source(rp.clone(), "go", std.bytes.of_str(src).view_of())
+            let base = flat_nodes.len().to_u32()
+            file_base.push(base)
+            let cnt = ex.nodes.len().to_u32()
+            file_ranges.insert(rp.clone(), (base, base + cnt))
+            for ni in 0..ex.nodes.len() { flat_nodes.push(ex.nodes[ni].clone()) }
+            exts.push(ex)
+
+            let occs: Vec<ScipOccurrence> = [
+                ScipOccurrence { line: 2i32, symbol: "scip-go gomod demo 1.0 pkg/Iface$i#", roles: 1u32 },
+                ScipOccurrence { line: 3i32, symbol: "scip-go gomod demo 1.0 pkg/Impl$i#", roles: 1u32 },
+                ScipOccurrence { line: 4i32, symbol: "scip-go gomod demo 1.0 pkg/Run$i().", roles: 1u32 },
+                ScipOccurrence { line: 5i32, symbol: "scip-go gomod demo 1.0 pkg/Helper$next().", roles: 0u32 },
+                ScipOccurrence { line: 7i32, symbol: "scip-go gomod demo 1.0 pkg/Helper$i().", roles: 1u32 },
+            ]
+            // File 0 exercises `<init>` -> `instantiates` AND duplicate external ref aggregation (`occ_count == 2`)!
+            if i == 0u32 {
+                occs.push(ScipOccurrence { line: 5i32, symbol: "scip-go gomod demo 1.0 pkg/Impl1#<init>().", roles: 0u32 })
+                occs.push(ScipOccurrence { line: 5i32, symbol: "scip-go gomod stdlib 1.0 fmt/Println().", roles: 0u32 })
+                occs.push(ScipOccurrence { line: 6i32, symbol: "scip-go gomod stdlib 1.0 fmt/Println().", roles: 0u32 })
+            }
+            let syms: Vec<ScipSymbolInfo> = if i == 0u32 {
+                [ScipSymbolInfo {
+                    symbol: "scip-go gomod demo 1.0 pkg/Impl0#",
+                    relationships: [ScipRelationship { symbol: "scip-go gomod demo 1.0 pkg/Iface0#", is_implementation: true }],
+                }]
+            } else { [] }
+
+            docs.push(ScipDocument { relative_path: rp, occurrences: occs, symbols: syms, doc_hash: "" })
+        }
+
+        let scip_blob = encode_scip_index(docs)
+        let (cov_seq, _, edges_seq, defs_seq, ext_seq, hash_seq) = apply_scip_overlay_fast([scip_blob.clone()], flat_nodes, file_ranges, false)
+        let (cov_par, _, edges_par, defs_par, ext_par, hash_par) = apply_scip_overlay_fast([scip_blob], flat_nodes, file_ranges, true)
+
+        assert(hash_seq == hash_par)
+        assert(cov_seq.len() == 24u64 && cov_par.len() == 24u64)
+        // 24 calls + 1 instantiates (<init>) + 1 implements (Impl0 -> Iface0) = 26 edges!
+        assert(edges_seq.len() == 26u64 && edges_par.len() == 26u64)
+        assert(defs_seq.len() == 96u64 && defs_par.len() == 96u64)
+        // External ref `fmt/Println().` appeared twice in `Run0` -> aggregated into 1 record with `occ_count == 2`!
+        assert(ext_seq.len() == 1u64 && ext_par.len() == 1u64)
+        assert(ext_par[0].occ_count == 2u32 && ext_par[0].first_line == 6i32)
+
+        let saw_inst = false
+        let saw_impl = false
+        for ei in 0..edges_seq.len() {
+            assert(edges_seq[ei].src_idx == edges_par[ei].src_idx)
+            assert(edges_seq[ei].dst_idx == edges_par[ei].dst_idx)
+            assert(edges_seq[ei].kind_code == edges_par[ei].kind_code)
+            assert(edges_seq[ei].line == edges_par[ei].line)
+            assert(edges_seq[ei].prov_code == 1u8)
+            if edges_par[ei].kind_code == 9u8 { saw_inst = true }
+            if edges_par[ei].kind_code == 5u8 { saw_impl = true }
+        }
+        assert(saw_inst && saw_impl)
+
+        // Partition invariant: 0 heuristic edges on SCIP-covered files!
+        let f_recs: Vec<FileRecord> = []
+        let all_imps: Vec<Vec<FileImport>> = []
+        let all_unres: Vec<Vec<UnresolvedRef>> = []
+        let all_fts: Vec<Vec<(str, str)>> = []
+        for ei in 0..exts.len() {
+            f_recs.push(exts[ei].file.clone())
+            all_imps.push(exts[ei].imports.clone())
+            all_unres.push(exts[ei].unresolved.clone())
+            all_fts.push(exts[ei].field_types.clone())
+        }
+        let (res_edges, rem_unres, _) = resolve_references_flat_with_failed(
+            f_recs, flat_nodes, file_base, all_imps, all_unres, all_fts, cov_par, "", false,
+        )
+        for hi in 0..res_edges.len() { assert(res_edges[hi].prov_code != 2u8) }
+        assert(rem_unres == 0u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Multi-Hop BFS `#1090` Invariant & Cycle Target Exclusion Proof
+// ---------------------------------------------------------------------------
+
+test "verify: multi-hop BFS preserves parallel edges, expands once (#1090), and excludes target on cycles" {
+    let n_c = GraphNode {
+        id: "C", kind: "function", name: "rootCaller", qualified_name: "c.go::rootCaller",
+        file_path: "c.go", language: "go", start_line: 1u32, end_line: 20u32, start_col: 0u32, end_col: 0u32,
+        docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "",
+    }
+    let n_a = GraphNode {
+        id: "A", kind: "function", name: "midCaller", qualified_name: "a.go::midCaller",
+        file_path: "a.go", language: "go", start_line: 1u32, end_line: 30u32, start_col: 0u32, end_col: 0u32,
+        docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "",
+    }
+    let n_b = GraphNode {
+        id: "B", kind: "function", name: "targetFn", qualified_name: "b.go::targetFn",
+        file_path: "b.go", language: "go", start_line: 1u32, end_line: 10u32, start_col: 0u32, end_col: 0u32,
+        docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "",
+    }
+    let gdata = CodeGraphData {
+        root: "/demo",
+        files: [],
+        nodes: [n_c, n_a, n_b], // C=0, A=1, B=2
+        edges: [
+            // C -> A (depth 2 from B)
+            CompactEdge { src_idx: 0u32, dst_idx: 1u32, line: 5i32, col: 0u16, kind_code: 1u8, prov_code: 1u8 },
+            // Two distinct parallel edges A -> B (calls@10 and references@20) + 1 exact duplicate
+            CompactEdge { src_idx: 1u32, dst_idx: 2u32, line: 10i32, col: 4u16, kind_code: 1u8, prov_code: 1u8 },
+            CompactEdge { src_idx: 1u32, dst_idx: 2u32, line: 20i32, col: 8u16, kind_code: 6u8, prov_code: 1u8 },
+            CompactEdge { src_idx: 1u32, dst_idx: 2u32, line: 10i32, col: 4u16, kind_code: 1u8, prov_code: 1u8 },
+            // Cycle edge B -> A so incoming from A could walk back to B!
+            CompactEdge { src_idx: 2u32, dst_idx: 1u32, line: 8i32, col: 0u16, kind_code: 1u8, prov_code: 1u8 },
+        ],
+        unresolved_count: 0u32, segments: [], scip_defs: [], scip_ext_refs: [],
+        scip_covered_files: 3u32, scip_edges: 4u32, heuristic_edges: 0u32, scip_corpus_hash: "",
+    }
+    let idx = build_indexed_graph(move gdata)
+    let hops = traverse_bfs(idx, 2u64, "incoming", 3u32, true, 50u64)
+    // Depth 1: A->B (calls@10) AND A->B (references@20); Depth 2: C->A ONCE (not twice!) + B->A back-edge
+    let d1_a: u32 = 0u32
+    let d2_c: u32 = 0u32
+    for i in 0..hops.len() {
+        if hops[i].depth == 1u32 && hops[i].id == "A" { d1_a += 1u32 }
+        if hops[i].depth == 2u32 && hops[i].id == "C" { d2_c += 1u32 }
+    }
+    assert(d1_a == 2u32) // both parallel edges preserved!
+    assert(d2_c == 1u32) // A expanded ONLY ONCE despite two parallel edges!
+
+    // Cycle exclusion proof: `compute_impact` for B must count ONLY {A, C} (2 nodes), NEVER B itself!
+    let imp = match compute_impact(idx, "targetFn", 3u32) {
+        .Ok(r) => r
+        .Err(_) => { assert(false); return }
+    }
+    assert(imp.total_impacted_nodes == 2u32)
+    assert(imp.total_impacted_files == 2u32)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Spanner 50k-Repo Mutation-Group Planner Formal Proof (`pkg/verify`)
+// ---------------------------------------------------------------------------
+
+test "verify: Spanner MutationBatchPlanner obeys group mutation cap, idempotency, RPC budget, and zero-delta invariant" {
+    // Zero-delta invariant: 0 changed + 0 deleted => 0 mutations, 0 groups, 0 RPCs
+    let zero_plan = plan_delta_mutations([], [], [], [], [], [], [], 50000u32, 250000u32, 350000u32, 4000u32, 1000u32, 33554432u64)
+    assert(zero_plan.total_mutations == 0u32 && zero_plan.mutation_groups == 0u32 && zero_plan.rpc_chunks == 0u32)
+
+    verify.property(.{ name: "spanner_mutation_budget_soundness", trials: 100u64 }) { mut t =>
+        let cap_mut: u32 = 500u32 + (t.pick(3500u64).to_u32())
+        let cap_grp: u32 = 4u32 + (t.pick(60u64).to_u32())
+        let cap_bytes: u64 = 8192u64 + (t.pick(524288u64))
+
+        let n_mod = 1u64 + t.pick(20u64)
+        let n_del = t.pick(8u64)
+        let cp: Vec<str> = []
+        let cnc: Vec<u32> = []
+        let cec: Vec<u32> = []
+        let csc: Vec<u32> = []
+        for i in 0..n_mod {
+            cp.push("pkg/f_$i.go")
+            cnc.push(1u32 + t.pick(400u64).to_u32())
+            cec.push(t.pick(2500u64).to_u32())
+            csc.push(t.pick(100u64).to_u32())
+        }
+        let dp: Vec<str> = []
+        let dnc: Vec<u32> = []
+        let doe: Vec<u32> = []
+        for i in 0..n_del {
+            dp.push("pkg/old_$i.go")
+            dnc.push(1u32 + t.pick(50u64).to_u32())
+            doe.push(t.pick(200u64).to_u32())
+        }
+
+        let plan = plan_delta_mutations(cp, cnc, cec, csc, dp, dnc, doe, 50000u32, 250000u32, 350000u32, cap_mut, cap_grp, cap_bytes)
+        // Every group MUST be idempotent, non-empty, and <= cap_mut!
+        let sum_mut: u32 = 0u32
+        for gi in 0..plan.groups.len() {
+            let g = plan.groups[gi]
+            if !g.idempotent || g.total_mutations == 0u32 || g.total_mutations > cap_mut { return false }
+            sum_mut += g.total_mutations
+        }
+        if sum_mut != plan.total_mutations { return false }
+        if plan.mutation_groups != plan.groups.len().to_u32() { return false }
+        if plan.rpc_chunks == 0u32 || plan.mutation_groups > plan.naive_row_groups { return false }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. End-to-End `MemFs`: Census, Index, Corrupt Snapshot Rejection, Cold `mmap` Parity,
+//    True Delta `sync` Parity, and Linear `bsqlite` Store!
+// ---------------------------------------------------------------------------
+
+test "memfs: full index -> cold mmap exact-file & impact parity -> true delta sync parity -> corrupt rejection" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/repo/pkg/billing")?
+        std.sys.Fs.make_dir_all("/repo/pkg/api")?
+        std.sys.Fs.make_dir_all("/repo/pkg/extra")?
+        std.sys.Fs.make_dir_all("/repo/pkg/testdata")?
+
+        std.sys.Fs.write("/repo/go.mod", b"module acme.dev/app\n\ngo 1.24\n")?
+        std.sys.Fs.write("/repo/pkg/billing/invoice.go", b"package billing\n\nfunc ApproveInvoice(id string) error {\n\treturn lockCustomer(id)\n}\n\nfunc lockCustomer(id string) error {\n\treturn nil\n}\n")?
+        std.sys.Fs.write("/repo/pkg/api/handler.go", b"package api\n\nimport \"acme.dev/app/pkg/billing\"\n\nfunc PostApprove(id string) error {\n\treturn billing.ApproveInvoice(id)\n}\n")?
+        std.sys.Fs.write("/repo/pkg/api/handler_test.go", b"package api\n\nfunc TestPostApprove() {\n\tPostApprove(\"inv-1\")\n}\n")?
+        std.sys.Fs.write("/repo/pkg/extra/temp.go", b"package extra\nfunc OldTemp() {}\n")?
+        std.sys.Fs.write("/repo/pkg/testdata/broken_fixture.go", b"package broken\nfunc FixtureNoise() {}\n")?
+
+        // 1. Census excludes fixtures while keeping test code
+        let cen = run_census("/repo")
+        assert(cen.total_fixture == 1u32 && cen.total_test == 1u32 && cen.total_code == 3u32)
+
+        // 2. Index & verify cold `mmap` lookups match full `IndexedGraph`!
+        let st = match run_index("/repo", [], false) {
+            .Ok(s) => s
+            .Err(_) => { assert(false); return }
+        }
+        assert(st.files_indexed == 4u32)
+        assert(st.heuristic_edges >= 3u32)
+
+        let bcg = "/repo/.spannercg-blood/graph.bcg"
+        let cold_file = match lookup_file_cold(bcg, "pkg/billing/invoice.go") {
+            .Ok(r) => r
+            .Err(_) => { assert(false); return }
+        }
+        assert(cold_file.symbols.len() == 2u64)
+        assert(cold_file.incoming.len() >= 1u64)
+
+        let cold_imp = match compute_impact_cold(bcg, "lockCustomer", 3u32) {
+            .Ok(r) => r
+            .Err(_) => { assert(false); return }
+        }
+        let loaded = match load_binary_graph(bcg) {
+            .Ok(g) => g
+            .Err(_) => { assert(false); return }
+        }
+        let warm_g = build_indexed_graph(move loaded)
+        let warm_imp = match compute_impact(warm_g, "lockCustomer", 3u32) {
+            .Ok(r) => r
+            .Err(_) => { assert(false); return }
+        }
+        // Cold zero-copy mmap impact MUST match warm in-memory impact identically!
+        assert(cold_imp.target_id == warm_imp.target_id)
+        assert(cold_imp.total_impacted_nodes == warm_imp.total_impacted_nodes)
+        assert(cold_imp.total_impacted_nodes >= 3u32)
+        assert(cold_imp.impacted_tests == ["pkg/api/handler_test.go"])
+        assert(cold_imp.impacted_tests == warm_imp.impacted_tests)
+
+        let cold_aff = match compute_affected_cold(bcg, ["pkg/billing/invoice.go"], 4u32) {
+            .Ok(t) => t
+            .Err(_) => []
+        }
+        assert(cold_aff == ["pkg/api/handler_test.go"])
+
+        // 3. No-op sync emits 0 mutations and 0 groups!
+        let noop = match run_sync_delta("/repo", [], false) {
+            .Ok(s) => s
+            .Err(_) => { assert(false); return }
+        }
+        assert(noop.mode == "up-to-date" && noop.mutations_emitted == 0u32 && noop.mutation_groups == 0u32)
+
+        // 4. True delta sync: modify 1 file + add 1 file + delete 1 file!
+        std.sys.Fs.write("/repo/pkg/billing/invoice.go", b"package billing\n\nfunc ApproveInvoice(id string) error {\n\treturn lockCustomer(id)\n}\n\nfunc lockCustomer(id string) error {\n\treturn auditLock(id)\n}\n\nfunc auditLock(id string) error { return nil }\n")?
+        std.sys.Fs.write("/repo/pkg/extra/new_svc.go", b"package extra\nimport \"acme.dev/app/pkg/billing\"\nfunc TriggerNew() { billing.ApproveInvoice(\"x\") }\n")?
+        std.sys.Fs.remove("/repo/pkg/extra/temp.go")?
+
+        let delta = match run_sync_delta("/repo", [], false) {
+            .Ok(s) => s
+            .Err(_) => { assert(false); return }
+        }
+        assert(delta.mode == "delta")
+        assert(delta.changed_files == 1u32 && delta.added_files == 1u32 && delta.deleted_files == 1u32)
+        assert(delta.unchanged_files == 2u32)
+        // Minimal coalesced mutation groups: 1 delete + 2 upserts = 3 groups total!
+        assert(delta.mutation_groups == 3u32)
+        // Verify new symbol & deleted symbol immediately visible via cold mmap lookup!
+        assert(lookup_file_cold(bcg, "pkg/extra/temp.go") is .Err(_))
+        let new_f = match lookup_file_cold(bcg, "pkg/extra/new_svc.go") {
+            .Ok(r) => r
+            .Err(_) => { assert(false); return }
+        }
+        assert(new_f.symbols.len() == 1u64 && new_f.symbols[0].name == "TriggerNew")
+        let audit_imp = match compute_impact_cold(bcg, "auditLock", 4u32) {
+            .Ok(r) => r
+            .Err(_) => { assert(false); return }
+        }
+        // auditLock <- lockCustomer <- ApproveInvoice <- {PostApprove, TriggerNew} <- TestPostApprove!
+        assert(audit_imp.total_impacted_nodes >= 4u32)
+        assert(audit_imp.impacted_tests == ["pkg/api/handler_test.go"])
+
+        // 5. Corrupt/truncated snapshot rejection proof (P1 fix!)
+        std.sys.Fs.write("/repo/corrupt.bcg", b"SCGB0003\xff\xff\xff\x7f\x00\x00\x00\x00")?
+        assert(load_binary_graph("/repo/corrupt.bcg") is .Err(_))
+        assert(status_cold("/repo/corrupt.bcg") is .Err(_))
+    }
+}
+
+test "bsqlite: full write and incremental delta update on TempDir" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("spannercg-bsqlite-")?
+        let root = td.path().clone()
+        let ok = try {
+            std.sys.Fs.make_dir_all("$root/pkg")?
+            std.sys.Fs.write("$root/pkg/a.go", b"package pkg\nfunc Alpha() { Beta() }\nfunc Beta() {}\n")?
+
+            let step1 = match run_index(root.clone(), [], true) {
+                .Ok(s) => s.files_indexed == 1u32
+                .Err(_) => false
+            }
+            let has_db = fs_exists_quiet("$root/.spannercg-blood/graph.db")
+            std.sys.Fs.write("$root/pkg/a.go", b"package pkg\nfunc Alpha() { Beta() }\nfunc Beta() { Gamma() }\nfunc Gamma() {}\n")?
+            let step2 = match run_sync_delta(root.clone(), [], true) {
+                .Ok(ds) => ds.mode == "delta" && ds.changed_files == 1u32
+                .Err(_) => false
+            }
+            step1 && has_db && step2
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = try td.close()
+        assert(ok)
+    }
+}

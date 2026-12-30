@@ -1,0 +1,19 @@
+# Build outputs
+target/
+*.o
+*.profraw
+*.profdata
+
+# Local index databases & caches
+.spannercg/
+.spannercg-blood/
+.blood/
+
+# Python caches
+**/__pycache__/
+*.pyc
+
+# Temporary & scratch files
+*.tmp
+*.bak
+.DS_Store

@@ -1,0 +1,640 @@
+/// Task-driven `build_context` subgraph packer (`S007`/`S008`), field-qualified
+/// search query parser (`S015`), filtered BFS / shortest-path / type-hierarchy /
+/// container-expanded impact (`S014`), dead-code / circular-dep / node-metrics (`S013`).
+namespace spannercg_blood
+
+pub const LOW_CONFIDENCE_MARKER: str = "<!-- spannercg:low-confidence -->"
+pub const CONTEXT_DEFAULT_MAX_NODES: u64 = 20u64
+pub const CONTEXT_DEFAULT_MAX_CODE_BLOCKS: u64 = 5u64
+pub const CONTEXT_DEFAULT_MAX_CODE_BLOCK_SIZE: u64 = 1500u64
+
+// ---------------------------------------------------------------------------
+// 1. Field-Qualified Search Query Parser (`kind:` / `lang:` / `path:` / `name:`)
+//    + Stem Variants + Glob Symbol Lookup
+// ---------------------------------------------------------------------------
+
+pub struct ParsedSearchQuery {
+    pub free_text: str
+    pub kind: str
+    pub lang: str
+    pub path_pat: str
+    pub name_pat: str
+}
+
+/// Normalizes kind aliases (parity with `tools.ts:1837`: `type` -> `type_alias`, `fn` -> `function`, etc.).
+pub fn normalize_kind_alias(raw: str) -> str {
+    match ascii_lower(raw.trim()) {
+        "type" | "typealias" | "alias" => "type_alias",
+        "fn" | "func" | "def" => "function",
+        "cls" => "class",
+        "iface" => "interface",
+        "prop" => "property",
+        "const" => "constant",
+        "var" => "variable",
+        "mod" => "module",
+        "ns" => "namespace",
+        other => other,
+    }
+}
+
+/// Parses `kind:function lang:ts path:src/* name:Auth* login flow` into structured filters + free text.
+pub fn parse_field_qualified_query(raw: str) -> ParsedSearchQuery {
+    let kind = ""
+    let lang = ""
+    let path_pat = ""
+    let name_pat = ""
+    let free_parts: Vec<str> = []
+    let toks = raw.trim().split(" ")
+    for i in 0..toks.len() {
+        let t = toks[i].trim()
+        if t.is_empty() { continue }
+        if t.starts_with("kind:") && t.len() > 5u64 {
+            kind = normalize_kind_alias(t[5..t.len()].clone())
+        } else if t.starts_with("lang:") && t.len() > 5u64 {
+            lang = ascii_lower(t[5..t.len()].clone())
+        } else if t.starts_with("path:") && t.len() > 5u64 {
+            path_pat = t[5..t.len()].clone()
+        } else if t.starts_with("name:") && t.len() > 5u64 {
+            name_pat = t[5..t.len()].clone()
+        } else {
+            free_parts.push(t.clone())
+        }
+    }
+    ParsedSearchQuery {
+        free_text: std.text.join(free_parts, " "),
+        kind, lang, path_pat, name_pat,
+    }
+}
+
+/// Generates morphological stem variants (`-ing`, `-tion`, `-ment`, `-ed`, `-er`) for prose search (`S015`).
+priv fn stem_variants(word: str) -> Vec<str> {
+    let w = ascii_lower(word)
+    let out: Vec<str> = [w.clone()]
+    let n = w.len()
+    if n > 5u64 && w.ends_with("ing") {
+        let base = w[0..(n - 3u64)].clone()
+        out.push(base.clone())
+        out.push("${base}e")
+    } else if n > 6u64 && w.ends_with("tion") {
+        let base = w[0..(n - 4u64)].clone()
+        out.push("${base}te")
+        out.push("${base}t")
+    } else if n > 6u64 && w.ends_with("ment") {
+        out.push(w[0..(n - 4u64)].clone())
+    } else if n > 4u64 && w.ends_with("ed") {
+        out.push(w[0..(n - 2u64)].clone())
+        out.push(w[0..(n - 1u64)].clone())
+    } else if n > 4u64 && w.ends_with("er") {
+        out.push(w[0..(n - 2u64)].clone())
+        out.push(w[0..(n - 1u64)].clone())
+    }
+    out
+}
+
+/// Field-qualified & glob-aware symbol search (`kind:`/`lang:`/`path:`/`name:` + `*`/`?` globs).
+pub fn search_symbols_qualified(g: IndexedGraph, raw_query: str, default_kind: str, limit: u64) -> Vec<SearchHit> {
+    let pq = parse_field_qualified_query(raw_query)
+    let eff_kind = if !pq.kind.is_empty() { pq.kind } else { normalize_kind_alias(default_kind) }
+    let has_glob = pq.name_pat.contains("*") || pq.name_pat.contains("?") || pq.free_text.contains("*") || pq.free_text.contains("?")
+
+    if has_glob || (pq.free_text.is_empty() && (!pq.lang.is_empty() || !pq.path_pat.is_empty() || !pq.name_pat.is_empty() || !eff_kind.is_empty())) {
+        let name_glob = if !pq.name_pat.is_empty() { pq.name_pat } else if !pq.free_text.is_empty() { pq.free_text } else { "*" }
+        let out: Vec<SearchHit> = []
+        for i in 0..g.data.nodes.len() {
+            let nd = g.data.nodes[i]
+            if nd.kind == "file" && eff_kind != "file" { continue }
+            if !eff_kind.is_empty() && nd.kind != eff_kind { continue }
+            if !pq.lang.is_empty() && ascii_lower(nd.language) != pq.lang { continue }
+            if !pq.path_pat.is_empty() && !glob_match(pq.path_pat, nd.file_path) && !nd.file_path.contains(pq.path_pat) { continue }
+            if name_glob != "*" && !glob_match(ascii_lower(name_glob), ascii_lower(nd.name)) { continue }
+            out.push(SearchHit {
+                id: nd.id.clone(), kind: nd.kind.clone(), name: nd.name.clone(),
+                qualified_name: nd.qualified_name.clone(), file_path: nd.file_path.clone(),
+                start_line: nd.start_line, end_line: nd.end_line, signature: nd.signature.clone(),
+                score: if nd.is_exported { 600i32 } else { 500i32 },
+            })
+            if out.len() >= limit { break }
+        }
+        return out
+    }
+
+    let base_q = if !pq.name_pat.is_empty() { pq.name_pat } else { pq.free_text }
+    let hits = search_symbols(g, base_q, eff_kind, if limit * 4u64 > 40u64 { limit * 4u64 } else { 40u64 })
+    if pq.lang.is_empty() && pq.path_pat.is_empty() {
+        return if hits.len() > limit { hits.slice(0u64, limit) } else { hits }
+    }
+    let filtered: Vec<SearchHit> = []
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if !pq.path_pat.is_empty() && !glob_match(pq.path_pat, h.file_path) && !h.file_path.contains(pq.path_pat) { continue }
+        if !pq.lang.is_empty() {
+            if g.id_to_idx.lookup(h.id) is .Some(idx) {
+                if ascii_lower(g.data.nodes[idx].language) != pq.lang { continue }
+            }
+        }
+        filtered.push(h.clone())
+        if filtered.len() >= limit { break }
+    }
+    filtered
+}
+
+// ---------------------------------------------------------------------------
+// 2. Filtered BFS, Shortest Path, Type Hierarchy, Container Impact,
+//    Dead Code, Circular Dependencies & Node Metrics (`S013` / `S014`)
+// ---------------------------------------------------------------------------
+
+/// Filtered BFS supporting `direction: "incoming" | "outgoing" | "both"`,
+/// explicit `edge_kinds` whitelist, and `node_kinds` whitelist.
+pub fn traverse_bfs_filtered(
+    g: IndexedGraph,
+    start_idx: u64,
+    direction: str,
+    max_depth: u32,
+    edge_kinds: Vec<str>,
+    node_kinds: Vec<str>,
+    limit: u64,
+) -> Vec<HopHit> {
+    let out: Vec<HopHit> = []
+    if start_idx >= g.data.nodes.len() || max_depth == 0u32 { return out }
+    let ek_set: Set<u8> = Set.new()
+    for i in 0..edge_kinds.len() { ek_set.insert(edge_kind_code(edge_kinds[i])) }
+    let nk_set: Set<str> = Set.new()
+    for i in 0..node_kinds.len() { nk_set.insert(node_kinds[i].clone()) }
+
+    let enqueued: Set<u64> = Set.new()
+    enqueued.insert(start_idx)
+    let seen_edges: Set<(u64, u64)> = Set.new()
+    let frontier: Vec<u64> = [start_idx]
+    let depth: u32 = 1u32
+
+    while !frontier.is_empty() && depth <= max_depth && out.len() < limit {
+        let next_frontier: Vec<u64> = []
+        for fi in 0..frontier.len() {
+            if out.len() >= limit { break }
+            let cur = frontier[fi]
+            let dirs: Vec<bool> = if direction == "both" { [true, false] }
+                else if direction == "incoming" { [true] }
+                else { [false] }
+            for di in 0..dirs.len() {
+                let is_in = dirs[di]
+                let e_idxs = if is_in { g.in_adj[cur] } else { g.out_adj[cur] }
+                for ei in 0..e_idxs.len() {
+                    if out.len() >= limit { break }
+                    let e = g.data.edges[e_idxs[ei]]
+                    if !ek_set.is_empty() && !ek_set.contains(e.kind_code) { continue }
+                    if ek_set.is_empty() && e.kind_code == 0u8 { continue }
+                    let ek = compact_edge_exact_key(e)
+                    if seen_edges.contains(ek) { continue }
+                    seen_edges.insert(ek)
+                    let nbr = if is_in { e.src_idx.to_u64() } else { e.dst_idx.to_u64() }
+                    if nbr >= g.data.nodes.len() { continue }
+                    let nd = g.data.nodes[nbr]
+                    if nk_set.is_empty() || nk_set.contains(nd.kind) {
+                        out.push(HopHit {
+                            depth, id: nd.id.clone(), kind: nd.kind.clone(), name: nd.name.clone(),
+                            file_path: nd.file_path.clone(), start_line: nd.start_line,
+                            edge_kind: edge_kind_from_code(e.kind_code), edge_line: e.line,
+                            provenance: prov_from_code(e.prov_code),
+                        })
+                    }
+                    if !enqueued.contains(nbr) {
+                        enqueued.insert(nbr)
+                        next_frontier.push(nbr)
+                    }
+                }
+            }
+        }
+        frontier = next_frontier
+        depth += 1u32
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct PathStep {
+    pub node_id: str
+    pub name: str
+    pub kind: str
+    pub file_path: str
+    pub start_line: u32
+    pub via_edge: str
+}
+
+/// Shortest directed path between `from_symbol` and `to_symbol` (`traversal.ts:810-813`).
+pub fn find_shortest_path(
+    g: IndexedGraph,
+    from_symbol: str,
+    to_symbol: str,
+    edge_kinds: Vec<str>,
+    max_depth: u32,
+) -> Result<Vec<PathStep>, str> {
+    let .Some(s_idx) = resolve_symbol_index(g, from_symbol) else { return .Err("source symbol not found: $from_symbol") }
+    let .Some(t_idx) = resolve_symbol_index(g, to_symbol) else { return .Err("target symbol not found: $to_symbol") }
+    if s_idx == t_idx {
+        let nd = g.data.nodes[s_idx]
+        return .Ok([PathStep { node_id: nd.id.clone(), name: nd.name.clone(), kind: nd.kind.clone(), file_path: nd.file_path.clone(), start_line: nd.start_line, via_edge: "" }])
+    }
+    let ek_set: Set<u8> = Set.new()
+    for i in 0..edge_kinds.len() { ek_set.insert(edge_kind_code(edge_kinds[i])) }
+    let parent_of: Map<u64, (u64, u8)> = Map.new()
+    let visited: Set<u64> = Set.new()
+    visited.insert(s_idx)
+    let frontier: Vec<u64> = [s_idx]
+    let cap = if max_depth > 0u32 { max_depth } else { 7u32 }
+    let found = false
+    let depth: u32 = 0u32
+    while !frontier.is_empty() && depth < cap && !found {
+        let next_f: Vec<u64> = []
+        for fi in 0..frontier.len() {
+            let cur = frontier[fi]
+            let oes = g.out_adj[cur]
+            for ei in 0..oes.len() {
+                let e = g.data.edges[oes[ei]]
+                if !ek_set.is_empty() && !ek_set.contains(e.kind_code) { continue }
+                if ek_set.is_empty() && e.kind_code == 0u8 { continue }
+                let nb = e.dst_idx.to_u64()
+                if nb >= g.data.nodes.len() || visited.contains(nb) { continue }
+                visited.insert(nb)
+                parent_of.insert(nb, (cur, e.kind_code))
+                if nb == t_idx { found = true; break }
+                next_f.push(nb)
+            }
+            if found { break }
+        }
+        frontier = next_f
+        depth += 1u32
+    }
+    if !found { return .Err("no path found from $from_symbol to $to_symbol within depth $cap") }
+    let rev: Vec<PathStep> = []
+    let cur = t_idx
+    while true {
+        let nd = g.data.nodes[cur]
+        match parent_of.lookup(cur) {
+            .Some((par, kc)) => {
+                rev.push(PathStep {
+                    node_id: nd.id.clone(), name: nd.name.clone(), kind: nd.kind.clone(),
+                    file_path: nd.file_path.clone(), start_line: nd.start_line,
+                    via_edge: edge_kind_from_code(kc),
+                })
+                cur = par
+            }
+            .None => {
+                rev.push(PathStep {
+                    node_id: nd.id.clone(), name: nd.name.clone(), kind: nd.kind.clone(),
+                    file_path: nd.file_path.clone(), start_line: nd.start_line, via_edge: "",
+                })
+                break
+            }
+        }
+    }
+    rev.reverse()
+    .Ok(rev)
+}
+
+@derive(std.Json)
+pub struct TypeHierarchyReport {
+    pub symbol_id: str
+    pub symbol_name: str
+    pub supertypes: Vec<HopHit>
+    pub subtypes: Vec<HopHit>
+}
+
+/// Returns supertypes (outgoing `extends`/`implements`) and subtypes (incoming `extends`/`implements`).
+pub fn get_type_hierarchy(g: IndexedGraph, symbol: str, max_depth: u32) -> Result<TypeHierarchyReport, str> {
+    let .Some(idx) = resolve_symbol_index(g, symbol) else { return .Err("symbol not found: $symbol") }
+    let nd = g.data.nodes[idx]
+    let dep = if max_depth > 0u32 { max_depth } else { 5u32 }
+    let supers = traverse_bfs_filtered(g, idx, "outgoing", dep, ["extends", "implements"], [], 100u64)
+    let subs = traverse_bfs_filtered(g, idx, "incoming", dep, ["extends", "implements"], [], 100u64)
+    .Ok(TypeHierarchyReport { symbol_id: nd.id.clone(), symbol_name: nd.name.clone(), supertypes: supers, subtypes: subs })
+}
+
+/// Impact analysis with container-child wave-0 expansion (`traversal.ts:718-732`):
+/// changing a class/struct/interface also pulls in callers of its contained methods!
+priv fn compute_impact_with_containers(g: IndexedGraph, symbol: str, max_depth: u32) -> Result<ImpactReport, str> {
+    let t0 = std.perf.now_ns()
+    let .Some(start_idx) = resolve_symbol_index(g, symbol) else { return .Err("symbol not found: $symbol") }
+    let target = g.data.nodes[start_idx]
+    let seeds: Vec<u64> = [start_idx]
+    if target.kind == "class" || target.kind == "struct" || target.kind == "interface" || target.kind == "trait" {
+        let oes = g.out_adj[start_idx]
+        for ei in 0..oes.len() {
+            let e = g.data.edges[oes[ei]]
+            if e.kind_code == 0u8 { // contains
+                let ch = e.dst_idx.to_u64()
+                if ch < g.data.nodes.len() { seeds.push(ch) }
+            }
+        }
+    }
+    let hops: Vec<HopHit> = []
+    let seen_ids: Set<str> = Set.new()
+    for si in 0..seeds.len() {
+        let sub = traverse_bfs(g, seeds[si], "incoming", max_depth, true, 250u64)
+        for hi in 0..sub.len() {
+            let h = sub[hi]
+            if !seen_ids.contains(h.id) {
+                seen_ids.insert(h.id.clone())
+                hops.push(h.clone())
+            }
+        }
+    }
+    let uniq_nodes: Set<str> = Set.new()
+    let uniq_files: Set<str> = Set.new()
+    let test_files: Vec<str> = []
+    let seen_tests: Set<str> = Set.new()
+    for hi in 0..hops.len() {
+        let h = hops[hi]
+        if h.id == target.id { continue }
+        uniq_nodes.insert(h.id.clone())
+        uniq_files.insert(h.file_path.clone())
+        if is_test_path(h.file_path) && !seen_tests.contains(h.file_path) {
+            seen_tests.insert(h.file_path.clone())
+            test_files.push(h.file_path.clone())
+        }
+    }
+    test_files.sort()
+    let elapsed_us = (std.perf.now_ns() - t0) / 1_000u64
+    .Ok(ImpactReport {
+        target_id: target.id.clone(), target_name: target.name.clone(),
+        target_file: target.file_path.clone(), target_line: target.start_line,
+        max_depth, total_impacted_nodes: uniq_nodes.len().to_u32(),
+        total_impacted_files: uniq_files.len().to_u32(),
+        impacted_tests: test_files, hops, elapsed_us,
+    })
+}
+
+/// Finds unreferenced non-exported symbols (`graph/queries.ts:321-349`).
+pub fn find_dead_code(g: IndexedGraph, limit: u64) -> Vec<SearchHit> {
+    let out: Vec<SearchHit> = []
+    for i in 0..g.data.nodes.len() {
+        let nd = g.data.nodes[i]
+        if nd.is_exported || nd.kind == "file" || nd.kind == "import" || nd.kind == "parameter" || nd.kind == "module" { continue }
+        if is_test_path(nd.file_path) || nd.name == "main" || nd.name == "init" || nd.name == "constructor" { continue }
+        let has_non_contains_in = false
+        let ies = g.in_adj[i]
+        for ei in 0..ies.len() {
+            if g.data.edges[ies[ei]].kind_code != 0u8 { has_non_contains_in = true; break }
+        }
+        if !has_non_contains_in {
+            out.push(SearchHit {
+                id: nd.id.clone(), kind: nd.kind.clone(), name: nd.name.clone(),
+                qualified_name: nd.qualified_name.clone(), file_path: nd.file_path.clone(),
+                start_line: nd.start_line, end_line: nd.end_line, signature: nd.signature.clone(),
+                score: 0i32,
+            })
+            if out.len() >= limit { break }
+        }
+    }
+    out
+}
+
+/// Detects circular file-to-file dependency cycles via iterative DFS (`graph/queries.ts:241-279`).
+pub fn find_circular_dependencies(g: IndexedGraph, max_cycles: u64) -> Vec<Vec<str>> {
+    let f_adj: Map<str, Vec<str>> = Map.new()
+    let f_seen_edge: Set<str> = Set.new()
+    for ei in 0..g.data.edges.len() {
+        let e = g.data.edges[ei]
+        if e.kind_code == 0u8 { continue }
+        let sf = g.data.nodes[e.src_idx.to_u64()].file_path
+        let tf = g.data.nodes[e.dst_idx.to_u64()].file_path
+        if sf.is_empty() || tf.is_empty() || sf == tf { continue }
+        let ek = "$sf\0$tf"
+        if f_seen_edge.contains(ek) { continue }
+        f_seen_edge.insert(ek)
+        if f_adj.lookup(sf) is .Some(v) {
+            v.push(tf.clone())
+            f_adj.insert(sf.clone(), v)
+        } else {
+            f_adj.insert(sf.clone(), [tf.clone()])
+        }
+    }
+    let cycles: Vec<Vec<str>> = []
+    let color: Map<str, u8> = Map.new() // 0=unvisited, 1=visiting, 2=done
+    let keys = f_adj.keys_view()
+    for ki in 0..keys.len() {
+        if cycles.len() >= max_cycles { break }
+        let start = keys[ki]
+        if (color.lookup(start) ?? 0u8) != 0u8 { continue }
+        let path: Vec<str> = []
+        dfs_file_cycles(start, f_adj, mut color, mut path, mut cycles, max_cycles)
+    }
+    cycles
+}
+
+priv fn dfs_file_cycles(
+    u: str,
+    adj: Map<str, Vec<str>>,
+    mut color: Map<str, u8>,
+    mut path: Vec<str>,
+    mut cycles: Vec<Vec<str>>,
+    max_cycles: u64,
+) {
+    if cycles.len() >= max_cycles { return }
+    color.insert(u.clone(), 1u8)
+    path.push(u.clone())
+    if adj.lookup(u) is .Some(nbrs) {
+        for i in 0..nbrs.len() {
+            if cycles.len() >= max_cycles { break }
+            let v = nbrs[i]
+            let c = color.lookup(v) ?? 0u8
+            if c == 1u8 {
+                let cyc: Vec<str> = []
+                let recording = false
+                for pi in 0..path.len() {
+                    if path[pi] == v { recording = true }
+                    if recording { cyc.push(path[pi].clone()) }
+                }
+                cyc.push(v.clone())
+                cycles.push(cyc)
+            } else if c == 0u8 && path.len() < 32u64 {
+                dfs_file_cycles(v, adj, mut color, mut path, mut cycles, max_cycles)
+            }
+        }
+    }
+    let _ = try path.pop()
+    color.insert(u.clone(), 2u8)
+}
+
+@derive(std.Json)
+pub struct NodeMetrics {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub file_path: str
+    pub loc: u32
+    pub fan_in: u32
+    pub fan_out: u32
+    pub dependent_files: u32
+}
+
+pub fn get_node_metrics(g: IndexedGraph, symbol: str) -> Result<NodeMetrics, str> {
+    let .Some(idx) = resolve_symbol_index(g, symbol) else { return .Err("symbol not found: $symbol") }
+    let nd = g.data.nodes[idx]
+    let loc = if nd.end_line >= nd.start_line { nd.end_line - nd.start_line + 1u32 } else { 1u32 }
+    let dep_files: Set<str> = Set.new()
+    let fin: u32 = 0u32
+    for ei in 0..g.in_adj[idx].len() {
+        let e = g.data.edges[g.in_adj[idx][ei]]
+        if e.kind_code != 0u8 {
+            fin += 1u32
+            dep_files.insert(g.data.nodes[e.src_idx.to_u64()].file_path.clone())
+        }
+    }
+    let fout: u32 = 0u32
+    for ei in 0..g.out_adj[idx].len() {
+        if g.data.edges[g.out_adj[idx][ei]].kind_code != 0u8 { fout += 1u32 }
+    }
+    .Ok(NodeMetrics {
+        id: nd.id.clone(), name: nd.name.clone(), kind: nd.kind.clone(),
+        file_path: nd.file_path.clone(), loc, fan_in: fin, fan_out: fout,
+        dependent_files: dep_files.len().to_u32(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Task-Driven `build_context` Subgraph Packer (`S007` / `S008`)
+// ---------------------------------------------------------------------------
+
+/// Builds a token/character-budgeted task context markdown packet:
+/// NL tokenization -> multi-seed scoring -> multi-entry BFS with budget split ->
+/// Call paths -> `#527`/`#383`-guarded truncated code blocks -> Related Symbols -> ASCII tree.
+pub fn build_task_context(
+    g: IndexedGraph,
+    task_query: str,
+    max_nodes: u64,
+    max_code_blocks: u64,
+    max_code_block_size: u64,
+) -> str needs { std.sys.Fs } {
+    let lim_nodes = if max_nodes > 0u64 { max_nodes } else { CONTEXT_DEFAULT_MAX_NODES }
+    let lim_blocks = if max_code_blocks > 0u64 { max_code_blocks } else { CONTEXT_DEFAULT_MAX_CODE_BLOCKS }
+    let lim_chars = if max_code_block_size > 0u64 { max_code_block_size } else { CONTEXT_DEFAULT_MAX_CODE_BLOCK_SIZE }
+
+    let seeds = search_symbols_qualified(g, task_query, "", 8u64)
+    if seeds.is_empty() && task_query.contains(" ") {
+        let seen_s: Set<str> = Set.new()
+        let toks = task_query.split(" ")
+        for ti in 0..toks.len() {
+            let tok = toks[ti].trim()
+            if tok.len() < 2u64 { continue }
+            let sub = search_symbols_qualified(g, tok, "", 4u64)
+            for si in 0..sub.len() {
+                if !seen_s.contains(sub[si].id) {
+                    seen_s.insert(sub[si].id.clone())
+                    seeds.push(sub[si].clone())
+                }
+            }
+            if seeds.len() >= 8u64 { break }
+        }
+    }
+    if seeds.is_empty() {
+        return "$LOW_CONFIDENCE_MARKER\nNo symbols matched task \"$task_query\"."
+    }
+
+    // Re-sort generated files last so primary implementation code dominates context budget
+    let prod_seeds: Vec<SearchHit> = []
+    let gen_seeds: Vec<SearchHit> = []
+    for i in 0..seeds.len() {
+        let (role, _) = classify_file(seeds[i].file_path)
+        if role == FileRole.Generated { gen_seeds.push(seeds[i].clone()) } else { prod_seeds.push(seeds[i].clone()) }
+    }
+    let ordered_seeds: Vec<SearchHit> = prod_seeds
+    for i in 0..gen_seeds.len() { ordered_seeds.push(gen_seeds[i].clone()) }
+
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    let low_conf = ordered_seeds[0].score < 350i32
+    if low_conf {
+        out.push_str("$LOW_CONFIDENCE_MARKER\n")
+    }
+    out.push_str("# Context: $task_query\n")
+    out.push_str("Summary: ${ordered_seeds.len()} seed symbol(s) · budget ${lim_nodes} nodes / ${lim_blocks} code blocks\n\n")
+
+    // Multi-entry BFS budget split + call-path synthesis
+    let related_by_file: Map<str, Vec<str>> = Map.new()
+    let call_paths: Vec<str> = []
+    let tree_lines: Vec<str> = []
+    let nodes_budget_left = lim_nodes
+    let per_seed_budget = if ordered_seeds.len() > 0u64 { (lim_nodes / ordered_seeds.len()) + 2u64 } else { 4u64 }
+    let code_blocks_emitted: u64 = 0u64
+
+    for si in 0..ordered_seeds.len() {
+        if nodes_budget_left == 0u64 { break }
+        let s = ordered_seeds[si]
+        let .Some(s_idx) = g.id_to_idx.lookup(s.id) else { continue }
+        let nd = g.data.nodes[s_idx]
+        let take = if per_seed_budget < nodes_budget_left { per_seed_budget } else { nodes_budget_left }
+        let callers = traverse_bfs_filtered(g, s_idx, "incoming", 1u32, ["calls", "references", "imports", "instantiates"], [], take)
+        let callees = traverse_bfs_filtered(g, s_idx, "outgoing", 1u32, ["calls", "references", "imports", "instantiates"], [], take)
+        tree_lines.push("- ${nd.kind} ${nd.name} (${nd.file_path}:${nd.start_line})")
+        for ci in 0..callers.len() {
+            if call_paths.len() < 12u64 {
+                call_paths.push("${callers[ci].name} --[${callers[ci].edge_kind}]--> ${nd.name}")
+            }
+            if !is_generated_path(callers[ci].file_path) {
+                let fp = callers[ci].file_path
+                if related_by_file.lookup(fp) is .Some(v) {
+                    v.push("${callers[ci].name}:${callers[ci].start_line}")
+                    related_by_file.insert(fp.clone(), v)
+                } else {
+                    related_by_file.insert(fp.clone(), ["${callers[ci].name}:${callers[ci].start_line}"])
+                }
+            }
+            tree_lines.push("  <- ${callers[ci].name} [${callers[ci].edge_kind}]")
+        }
+        for ci in 0..callees.len() {
+            if call_paths.len() < 12u64 {
+                call_paths.push("${nd.name} --[${callees[ci].edge_kind}]--> ${callees[ci].name}")
+            }
+            tree_lines.push("  -> ${callees[ci].name} [${callees[ci].edge_kind}]")
+        }
+        if code_blocks_emitted < lim_blocks && !is_config_leaf_node(nd.kind, nd.language) {
+            if validate_path_within_root(g.data.root, nd.file_path, false) is .Some(real_p) {
+                let raw = (read_text_opt(real_p) ?? "")
+                if !raw.is_empty() {
+                    let ls = raw.lines()
+                    let s0 = if nd.start_line > 1u32 { (nd.start_line - 1u32).to_u64() } else { 0u64 }
+                    let e0 = if nd.end_line.to_u64() > s0 && nd.end_line.to_u64() <= ls.len() { nd.end_line.to_u64() } else if s0 + 25u64 < ls.len() { s0 + 25u64 } else { ls.len() }
+                    let blk = std.bytes.Bytes.with_capacity(lim_chars + 64u64)
+                    let truncated = false
+                    for li in s0..e0 {
+                        let line_s = "${li + 1u64}: ${ls[li]}\n"
+                        if blk.len() + line_s.len() > lim_chars {
+                            truncated = true
+                            break
+                        }
+                        blk.push_str(line_s)
+                    }
+                    let blk_txt = (bytes_into_str_opt(move blk) ?? "")
+                    out.push_str("## ${nd.kind} `${nd.name}` — ${nd.file_path}:${nd.start_line}\n")
+                    if !nd.signature.is_empty() { out.push_str("Signature: `${nd.signature}`\n") }
+                    out.push_str("```${nd.language}\n$blk_txt")
+                    if truncated { out.push_str("... (truncated) ...\n") }
+                    out.push_str("```\n\n")
+                    code_blocks_emitted += 1u64
+                }
+            }
+        }
+        nodes_budget_left = if nodes_budget_left > 1u64 { nodes_budget_left - 1u64 } else { 0u64 }
+    }
+
+    if !call_paths.is_empty() {
+        out.push_str("## Call paths\n")
+        for i in 0..call_paths.len() { out.push_str("- ${call_paths[i]}\n") }
+        out.push_byte('\n')
+    }
+    let rf_keys = related_by_file.keys_view()
+    if !rf_keys.is_empty() {
+        out.push_str("## Related Symbols\n")
+        for i in 0..rf_keys.len() {
+            let fp = rf_keys[i]
+            let syms = related_by_file.lookup(fp) ?? []
+            out.push_str("- $fp: ${std.text.join(syms, ", ")}\n")
+        }
+        out.push_byte('\n')
+    }
+    if !tree_lines.is_empty() {
+        out.push_str("## Subgraph\n```text\n")
+        for i in 0..tree_lines.len() { out.push_str("${tree_lines[i]}\n") }
+        out.push_str("```\n")
+    }
+    (bytes_into_str_opt(move out) ?? "")
+}

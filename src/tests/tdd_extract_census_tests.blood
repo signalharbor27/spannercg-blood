@@ -1,0 +1,192 @@
+/// 1:1 TDD port of SpannerCG upstream contract tests:
+/// - `census.test.ts` (classification precedence, `major_dir`, `scip_advice`, `preview_indexed`)
+/// - `identifier-segments.test.ts` (#1145 acronyms, digits, diacritics, apostrophes, plural folding)
+/// - `extraction.test.ts` (polyglot language detection incl. Metal/CUDA/Erlang/Solidity, class/extends/implements/methods/calls/instantiates)
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 1. `census.test.ts` 1:1 Contract Tests
+// ---------------------------------------------------------------------------
+
+test "tdd/census: fixture classification keeps test code IN and fixture wins over generated" {
+    let (r1, p1) = classify_file("platform/x/testData/Foo.java")
+    assert(r1 == FileRole.Fixture && p1 == "**/testData/")
+
+    let (r2, p2) = classify_file("src/__fixtures__/sample.ts")
+    assert(r2 == FileRole.Fixture && p2 == "**/__fixtures__/")
+
+    let (r3, p3) = classify_file("pkg/fixtures/data.json.ts")
+    assert(r3 == FileRole.Fixture && p3 == "**/fixtures/")
+
+    // Real test code is NOT a fixture
+    let (r4, _) = classify_file("src/foo.test.ts")
+    assert(r4 == FileRole.Test)
+    let (r5, _) = classify_file("src/main.ts")
+    assert(r5 == FileRole.Code)
+
+    // Generated takes precedence over code, EXCEPT fixture still wins over generated!
+    let (r6, _) = classify_file("api/rpc.pb.ts")
+    assert(r6 == FileRole.Generated)
+    let (r7, _) = classify_file("testData/rpc.pb.ts")
+    assert(r7 == FileRole.Fixture)
+}
+
+test "tdd/census: major_dir rolls up to two segments" {
+    assert(major_dir("a/b/c/d.ts") == "a/b")
+    assert(major_dir("a/b.ts") == "a")
+    assert(major_dir("top.ts") == "(root)")
+}
+
+test "tdd/census: scip_advice distinguishes compiler-verified from heuristic-only" {
+    let (t_java, _) = scip_advice_for("java")
+    let (t_go, _) = scip_advice_for("go")
+    let (t_xml, n_xml) = scip_advice_for("xml")
+    assert(t_java == "scip-java")
+    assert(t_go == "scip-go")
+    assert(t_xml.is_empty())
+    assert(ascii_lower(n_xml).contains("heuristic"))
+}
+
+// ---------------------------------------------------------------------------
+// 2. `identifier-segments.test.ts` 1:1 Contract Tests (#1145)
+// ---------------------------------------------------------------------------
+
+test "tdd/segments: camelCase, acronym runs, digits glued, dotted names, dedupe" {
+    assert(split_identifier_segments("OrderStateMachine") == ["order", "state", "machine"])
+    assert(split_identifier_segments("userId") == ["user", "id"])
+    assert(split_identifier_segments("parseHTMLDocument") == ["parse", "html", "document"])
+    assert(split_identifier_segments("HTMLParser") == ["html", "parser"])
+    assert(split_identifier_segments("base64Encode") == ["base64", "encode"])
+    assert(split_identifier_segments("parseHTML5Doc") == ["parse", "html5", "doc"])
+    assert(split_identifier_segments("snake_case_name") == ["snake", "case", "name"])
+    assert(split_identifier_segments("MAX_RETRY_COUNT") == ["max", "retry", "count"])
+    assert(split_identifier_segments("checkout.service.ts") == ["checkout", "service", "ts"])
+    assert(split_identifier_segments("state-machine") == ["state", "machine"])
+    assert(split_identifier_segments("x").is_empty())
+    assert(split_identifier_segments("42").is_empty())
+    assert(split_identifier_segments("getData_getData") == ["get", "data"])
+}
+
+test "tdd/segments: extract_prose_candidates strips Latin diacritics, splits apostrophes, caps at 16" {
+    assert(extract_prose_candidates("comment marche la state machine des commandes ?") == [
+        "comment", "marche", "state", "machine", "commandes",
+    ])
+    assert(extract_prose_candidates("la résolution des références") == ["resolution", "references"])
+    assert(normalize_prose_word("Übersicht") == "ubersicht")
+    assert(extract_prose_candidates("explique l'architecture du module de stock") == [
+        "explique", "architecture", "module", "stock",
+    ])
+    // Drops digit-only and sub-4-char words
+    assert(extract_prose_candidates("fix the bug in v2 at 1234").is_empty())
+    // Capped at 16 candidates
+    let many = std.bytes.Bytes.new()
+    let base_a: u8 = 'a'
+    for i in 0..25u64 {
+        if i > 0u64 { many.push_byte(' ') }
+        many.push_str("distinctword")
+        many.push_byte((base_a.to_u64() + i).to_u8())
+    }
+    let many_s = (bytes_to_str_opt(many) ?? "")
+    assert(extract_prose_candidates(many_s).len() == 16u64)
+}
+
+test "tdd/segments: #1145 three-class plural folding & min-length floor" {
+    assert(segment_lookup_variants("services") == ["services", "service"])
+    assert(segment_lookup_variants("machines") == ["machines", "machine"])
+    assert(segment_lookup_variants("classes") == ["classes", "class"])
+    assert(segment_lookup_variants("hashes") == ["hashes", "hash"])
+    assert(segment_lookup_variants("class") == ["class"])
+    assert(segment_lookup_variants("process") == ["process"])
+    assert(segment_lookup_variants("caches") == ["caches", "cach", "cache"])
+    assert(segment_lookup_variants("databases") == ["databases", "databas", "database"])
+    assert(segment_lookup_variants("bus") == ["bus"])
+    assert(segment_lookup_variants("boxes") == ["boxes"]) // -es strip would drop below min 4!
+}
+
+// ---------------------------------------------------------------------------
+// 3. `extraction.test.ts` 1:1 Contract Tests
+// ---------------------------------------------------------------------------
+
+test "tdd/extract: polyglot language detection incl. Metal, CUDA, Erlang OTP, Solidity" {
+    assert(detect_language("src/index.ts") == "typescript")
+    assert(detect_language("components/Button.tsx") == "tsx")
+    assert(detect_language("config.mjs") == "javascript")
+    assert(detect_language("main.py") == "python")
+    assert(detect_language("main.go") == "go")
+    assert(detect_language("lib.rs") == "rust")
+    assert(detect_language("Main.java") == "java")
+    assert(detect_language("main.c") == "c")
+    assert(detect_language("class.hpp") == "cpp")
+    assert(detect_language("Program.cs") == "csharp")
+    assert(detect_language("MainActivity.kt") == "kotlin")
+    assert(detect_language("build.gradle.kts") == "kotlin")
+    assert(detect_language("Shaders.metal") == "cpp")
+    assert(detect_language("kernels/scan.cu") == "cpp")
+    assert(detect_language("include/reduce.cuh") == "cpp")
+    assert(detect_language("src/my_server.erl") == "erlang")
+    assert(detect_language("src/myapp.app.src") == "erlang")
+    assert(detect_language("legacy/module.src") == "unknown")
+    assert(detect_language("contracts/Vault.sol") == "solidity")
+}
+
+test "tdd/extract: TypeScript class extends + implements + nested methods + new instantiation" {
+    let src = b"import { BaseClass, Printable } from './base';\n\nexport class DerivedClass extends BaseClass implements Printable {\n  print(): void {\n    this.getName();\n  }\n  getName(): string {\n    return 'x';\n  }\n}\n\nexport async function main(): Promise<void> {\n  const obj = new DerivedClass();\n  obj.print();\n}\n"
+    let ex = extract_file_source("src/derived.ts", "typescript", src)
+
+    let saw_class = false
+    let saw_print = false
+    let saw_main_async = false
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == "class" && nd.name == "DerivedClass" {
+            saw_class = true
+            assert(nd.start_line == 3u32 && nd.end_line == 10u32)
+        }
+        if nd.kind == "method" && nd.name == "print" {
+            saw_print = true
+            assert(nd.qualified_name == "src/derived.ts::DerivedClass.print")
+        }
+        if nd.kind == "function" && nd.name == "main" {
+            saw_main_async = nd.is_async && nd.is_exported
+        }
+    }
+    assert(saw_class && saw_print && saw_main_async)
+
+    // Must record extends BaseClass, implements Printable, AND instantiates DerivedClass!
+    let saw_ext = false
+    let saw_impl = false
+    let saw_inst = false
+    for i in 0..ex.unresolved.len() {
+        let r = ex.unresolved[i]
+        if r.reference_kind == 4u8 && r.reference_name == "BaseClass" { saw_ext = true }
+        if r.reference_kind == 5u8 && r.reference_name == "Printable" { saw_impl = true }
+        if r.reference_kind == 9u8 && r.reference_name == "DerivedClass" { saw_inst = true }
+    }
+    assert(saw_ext && saw_impl && saw_inst)
+}
+
+test "tdd/extract: Rust struct + impl methods + Go multiline imports + >400 line block span" {
+    let rs = b"pub struct Store;\nimpl Store {\n    pub fn put(&self) {}\n}\nfn run(store: &Store) {\n    store.put();\n}\n"
+    let ex_rs = extract_file_source("lib.rs", "rust", rs)
+    let saw_put = false
+    let saw_run = false
+    for i in 0..ex_rs.nodes.len() {
+        if ex_rs.nodes[i].name == "put" { saw_put = true }
+        if ex_rs.nodes[i].name == "run" { saw_run = true }
+    }
+    assert(saw_put && saw_run)
+
+    // >400 line Go function MUST have exact end_line > 400 (single-pass brace stack, no 350-line cutoff!)
+    let big = std.bytes.Bytes.with_capacity(8192u64)
+    big.push_str("package big\nfunc HugeFn() {\n")
+    for _ in 0..420u64 { big.push_str("\t_ = 1\n") }
+    big.push_str("\tHelperAtBottom()\n}\n")
+    let ex_big = extract_file_source("big.go", "go", big.view_of())
+    assert(ex_big.nodes.len() == 2u64)
+    assert(ex_big.nodes[1].name == "HugeFn")
+    assert(ex_big.nodes[1].start_line == 2u32)
+    assert(ex_big.nodes[1].end_line == 424u32)
+    // Call at line 423 MUST be attributed to HugeFn (local idx 1), NOT file node (0)!
+    assert(ex_big.unresolved.len() == 1u64)
+    assert(ex_big.unresolved[0].from_local == 1u32 && ex_big.unresolved[0].reference_name == "HelperAtBottom")
+}

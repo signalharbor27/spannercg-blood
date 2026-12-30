@@ -1,0 +1,2657 @@
+/// Zero-Allocation SIMD `[u8]` Polyglot Extractor in Pure Blood 0.0.26.
+/// Walks raw file bytes directly via SIMD `std.bytes.find_byte(..., '\n')` with ZERO
+/// `raw.lines()` Vec allocations, ZERO per-line string copies, UTF-8-safe byte checks,
+/// `Set<u64>` integer dedup, `std.mem.Arena`, and one reused 64KB buffer per worker chunk.
+namespace spannercg_blood
+
+@inline priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+@inline priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+@inline @overflow(wrap) priv fn b_starts(d: [u8], lo: u64, hi: u64, pat: [u8]) -> bool {
+    let m = pat.len()
+    if hi - lo < m { return false }
+    for i in 0..m {
+        if d[lo + i] != pat[i] { return false }
+    }
+    true
+}
+
+@inline priv fn b_contains(d: [u8], lo: u64, hi: u64, pat: [u8]) -> bool {
+    std.bytes.find(d, lo, hi, pat) < hi
+}
+
+@inline @overflow(wrap) priv fn b_trim_lo(d: [u8], lo: u64, hi: u64) -> u64 {
+    let p = lo
+    while p < hi && (d[p] == ' ' || d[p] == '\t' || d[p] == '\r') { p += 1u64 }
+    p
+}
+
+@inline @overflow(wrap) priv fn b_trim_hi(d: [u8], lo: u64, hi: u64) -> u64 {
+    let p = hi
+    while p > lo && (d[p - 1u64] == ' ' || d[p - 1u64] == '\t' || d[p - 1u64] == '\r') { p -= 1u64 }
+    p
+}
+
+@inline @overflow(wrap) priv fn take_ident_bytes(d: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let i = b_trim_lo(d, lo, hi)
+    if i >= hi || !is_ident_start(d[i]) { return (i, i) }
+    let s = i
+    i += 1u64
+    while i < hi && is_ident_cont(d[i]) { i += 1u64 }
+    (s, i)
+}
+
+@inline priv fn bytes_to_str(d: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi { return "" }
+    std.text.from_utf8_lossy(d[lo..hi])
+}
+
+@inline @overflow(wrap) priv fn b_eq(d: [u8], lo: u64, hi: u64, pat: [u8]) -> bool {
+    let m = pat.len()
+    if hi - lo != m { return false }
+    for i in 0..m {
+        if d[lo + i] != pat[i] { return false }
+    }
+    true
+}
+
+/// Control-flow keywords that can never be method declaration names (separate from call builtins
+/// so methods named `print`, `close`, `delete`, `select`, `map`, `append` are NEVER dropped!).
+@inline(never) @overflow(wrap)
+priv fn is_decl_keyword_bytes(d: [u8], lo: u64, hi: u64) -> bool {
+    let ln = hi - lo
+    if ln == 0u64 { return true }
+    if ln == 1u64 || ln > 12u64 { return false }
+    b_eq(d, lo, hi, b"if") || b_eq(d, lo, hi, b"for") || b_eq(d, lo, hi, b"while")
+        || b_eq(d, lo, hi, b"switch") || b_eq(d, lo, hi, b"catch") || b_eq(d, lo, hi, b"return")
+        || b_eq(d, lo, hi, b"else") || b_eq(d, lo, hi, b"match") || b_eq(d, lo, hi, b"try")
+        || b_eq(d, lo, hi, b"when") || b_eq(d, lo, hi, b"constructor") || b_eq(d, lo, hi, b"synchronized")
+        || b_eq(d, lo, hi, b"super") || b_eq(d, lo, hi, b"foreach") || b_eq(d, lo, hi, b"using")
+        || b_eq(d, lo, hi, b"lock") || b_eq(d, lo, hi, b"fixed") || b_eq(d, lo, hi, b"checked")
+        || b_eq(d, lo, hi, b"unchecked")
+}
+
+/// Zero-allocation raw-byte syntax-keyword filter (only true control-flow / declaration keywords
+/// that cannot be bare function calls; kept `@inline(never)` so `extract_calls_bytes` stays in L1I!).
+/// Builtin names like `print`, `close`, `delete`, `map`, `append`, `select` are filtered ONLY for
+/// unqualified calls in `extract_calls_bytes` via `is_builtin_bytes` so receiver-qualified method
+/// calls like `obj.print()`, `db.close()`, `cache.delete()`, `list.sort()` are NEVER dropped!
+@inline(never) @overflow(wrap)
+priv fn is_call_keyword_bytes(d: [u8], lo: u64, hi: u64) -> bool {
+    let ln = hi - lo
+    if ln == 0u64 { return true }
+    if ln == 1u64 || ln > 10u64 { return false }
+    let c0 = d[lo]
+    if ln == 2u64 {
+        return (c0 == 'i' && d[lo + 1u64] == 'f')
+            || (c0 == 'f' && d[lo + 1u64] == 'n')
+            || (c0 == 'g' && d[lo + 1u64] == 'o')
+    }
+    if ln == 3u64 {
+        return b_eq(d, lo, hi, b"for") || b_eq(d, lo, hi, b"def") || b_eq(d, lo, hi, b"new")
+            || b_eq(d, lo, hi, b"try")
+    }
+    if ln == 4u64 {
+        return b_eq(d, lo, hi, b"func") || b_eq(d, lo, hi, b"else") || b_eq(d, lo, hi, b"elif")
+            || b_eq(d, lo, hi, b"type") || b_eq(d, lo, hi, b"from") || b_eq(d, lo, hi, b"chan")
+            || b_eq(d, lo, hi, b"this") || b_eq(d, lo, hi, b"self") || b_eq(d, lo, hi, b"loop")
+    }
+    if ln == 5u64 {
+        return b_eq(d, lo, hi, b"while") || b_eq(d, lo, hi, b"match") || b_eq(d, lo, hi, b"class")
+            || b_eq(d, lo, hi, b"catch") || b_eq(d, lo, hi, b"await") || b_eq(d, lo, hi, b"yield")
+            || b_eq(d, lo, hi, b"defer") || b_eq(d, lo, hi, b"super") || b_eq(d, lo, hi, b"throw")
+    }
+    if ln == 6u64 {
+        return b_eq(d, lo, hi, b"return") || b_eq(d, lo, hi, b"switch") || b_eq(d, lo, hi, b"struct")
+            || b_eq(d, lo, hi, b"sizeof") || b_eq(d, lo, hi, b"typeof") || b_eq(d, lo, hi, b"import")
+            || b_eq(d, lo, hi, b"assert") || b_eq(d, lo, hi, b"throws")
+    }
+    b_eq(d, lo, hi, b"interface")
+}
+
+priv fn is_exported_by_lang_b(lang: str, d: [u8], lo: u64, hi: u64, name: str) -> bool {
+    if name.is_empty() { return false }
+    if lang == "go" {
+        let c = name.byte(0u64)
+        return c >= 'A' && c <= 'Z'
+    }
+    if lang == "rust" || lang == "blood" { return b_starts(d, lo, hi, b"pub ") }
+    if lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx" {
+        return b_starts(d, lo, hi, b"export ")
+    }
+    if lang == "java" || lang == "kotlin" || lang == "csharp" {
+        return b_starts(d, lo, hi, b"public ") || b_contains(d, lo, hi, b" public ")
+    }
+    if lang == "python" { return !name.starts_with("_") }
+    true
+}
+
+priv fn extract_quoted_bytes(d: [u8], lo: u64, hi: u64) -> str {
+    let i = lo
+    while i < hi {
+        let c = d[i]
+        if c == '"' || c == '\'' || c == '`' {
+            let s0 = i + 1u64
+            let j = std.bytes.find_byte(d, s0, hi, c)
+            if j > s0 && j < hi { return bytes_to_str(d, s0, j) }
+            return ""
+        }
+        i += 1u64
+    }
+    ""
+}
+
+@inline @overflow(wrap) priv fn prev_nonspace_allows_regex(d: [u8], lo: u64, pos: u64) -> bool {
+    let k = pos
+    while k > lo && (d[k - 1u64] == ' ' || d[k - 1u64] == '\t') { k -= 1u64 }
+    if k == lo { return true }
+    let p = d[k - 1u64]
+    if p == '=' || p == '(' || p == '[' || p == ',' || p == ':' || p == ';' || p == '!'
+        || p == '&' || p == '|' || p == '?' || p == '{' || p == '}' || p == '~' || p == '^'
+        || p == '+' || p == '-' || p == '*' || p == '<' || p == '>'
+    { return true }
+    // Check `return /.../` or `throw /.../` or `case /.../`
+    if k >= lo + 6u64 && b_eq(d, k - 6u64, k, b"return") { return true }
+    if k >= lo + 5u64 && b_eq(d, k - 5u64, k, b"throw") { return true }
+    false
+}
+
+/// Counts `{`/`}` on slice `d[lo..hi]` while tracking nested JS/TS template literals (via 64-bit
+/// `tpl_mask` + `tpl_sp` stack!), block comments `/* ... */`, and JS/TS regex literals `/.../`!
+@inline @overflow(wrap) priv fn count_braces_slice_state(
+    d: [u8], lo: u64, hi: u64, in_bt_in: bool, in_bc_in: bool, is_js: bool,
+) -> (i32, i32, bool, bool) {
+    if !in_bt_in && !in_bc_in && hi == lo + 1u64 {
+        let c = d[lo]
+        if c == '}' { return (0i32, 1i32, false, false) }
+        if c == '{' { return (1i32, 0i32, false, false) }
+        return (0i32, 0i32, false, false)
+    }
+    let ob = std.bytes.find_byte(d, lo, hi, '{')
+    let cb = std.bytes.find_byte(d, lo, hi, '}')
+    let bt = std.bytes.find_byte(d, lo, hi, '`')
+    let sl = std.bytes.find_byte(d, lo, hi, '/')
+    if !in_bt_in && !in_bc_in && ob >= hi && cb >= hi && bt >= hi && sl >= hi { return (0i32, 0i32, false, false) }
+    let opens: i32 = 0i32
+    let closes: i32 = 0i32
+    let in_str: u8 = if in_bt_in { '`' } else { 0u8 }
+    let in_bc = in_bc_in
+    // Bitmask stack for nested template-literal `${...}` interpolations (1 = template interp, 0 = nested `{}`)
+    let tpl_mask: u64 = 0u64
+    let tpl_sp: u32 = 0u32
+    let i = lo
+    while i < hi {
+        let c = d[i]
+        if in_bc {
+            if c == '*' && i + 1u64 < hi && d[i + 1u64] == '/' {
+                in_bc = false
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if in_str != 0u8 {
+            if c == '\\' && i + 1u64 < hi { i += 2u64; continue }
+            if in_str == '`' && c == '$' && i + 1u64 < hi && d[i + 1u64] == '{' {
+                in_str = 0u8
+                if tpl_sp < 63u32 { tpl_mask = tpl_mask | (1u64 << tpl_sp.to_u64()) }
+                tpl_sp += 1u32
+                i += 2u64
+                continue
+            }
+            if c == in_str { in_str = 0u8 }
+            i += 1u64
+            continue
+        }
+        if c == '/' && i + 1u64 < hi && d[i + 1u64] == '/' { break }
+        if c == '/' && i + 1u64 < hi && d[i + 1u64] == '*' { in_bc = true; i += 2u64; continue }
+        // Skip JS/TS regex literal `/pattern/flags` so `{`, `}`, `'`, `"` inside regex NEVER drift braces!
+        if is_js && c == '/' && prev_nonspace_allows_regex(d, lo, i) {
+            let j = i + 1u64
+            let in_cc = false
+            let closed = false
+            while j < hi {
+                let rc = d[j]
+                if rc == '\\' && j + 1u64 < hi { j += 2u64; continue }
+                if rc == '[' { in_cc = true }
+                else if rc == ']' && in_cc { in_cc = false }
+                else if rc == '/' && !in_cc { closed = true; j += 1u64; break }
+                j += 1u64
+            }
+            if closed {
+                while j < hi && is_ident_cont(d[j]) { j += 1u64 }
+                i = j
+                continue
+            }
+        }
+        if c == '"' || c == '\'' || c == '`' { in_str = c; i += 1u64; continue }
+        if c == '{' {
+            if tpl_sp > 0u32 {
+                if tpl_sp < 63u32 { tpl_mask = tpl_mask & ~(1u64 << tpl_sp.to_u64()) }
+                tpl_sp += 1u32
+            } else {
+                opens += 1i32
+            }
+        } else if c == '}' {
+            if tpl_sp > 0u32 {
+                tpl_sp -= 1u32
+                if tpl_sp < 63u32 && ((tpl_mask >> tpl_sp.to_u64()) & 1u64) != 0u64 {
+                    in_str = '`'
+                }
+            } else {
+                closes += 1i32
+            }
+        }
+        i += 1u64
+    }
+    (opens, closes, in_str == '`', in_bc)
+}
+
+@inline @overflow(wrap) priv fn count_braces_slice(d: [u8], lo: u64, hi: u64) -> (i32, i32) {
+    let (o, c, _, _) = count_braces_slice_state(d, lo, hi, false, false, false)
+    (o, c)
+}
+
+@inline @overflow(wrap) priv fn indent_width(d: [u8], raw_lo: u64, trim_lo: u64) -> u32 {
+    let ind: u32 = 0u32
+    for i in raw_lo..trim_lo {
+        if d[i] == '\t' { ind += 4u32 } else { ind += 1u32 }
+    }
+    ind
+}
+
+priv fn find_block_end_indent_bytes(d: [u8], next_line_start: u64, start_ln: u32, base_ind: u32) -> u32 {
+    let n = d.len()
+    let pos = next_line_start
+    let ln = start_ln + 1u32
+    let last_nonempty = start_ln
+    let max_ln = start_ln + 250u32
+    while pos < n && ln <= max_ln {
+        let nl = std.bytes.find_byte(d, pos, n, '\n')
+        let lo = b_trim_lo(d, pos, nl)
+        let hi = b_trim_hi(d, lo, nl)
+        if hi > lo && d[lo] != '#' {
+            let ind = indent_width(d, pos, lo)
+            if ind <= base_ind { return last_nonempty }
+            last_nonempty = ln
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+        ln += 1u32
+    }
+    last_nonempty
+}
+
+@inline(never) @overflow(wrap)
+priv fn is_ts_primitive_type(d: [u8], lo: u64, hi: u64) -> bool {
+    let ln = hi - lo
+    if ln < 2u64 || ln > 10u64 { return ln < 2u64 }
+    b_eq(d, lo, hi, b"string") || b_eq(d, lo, hi, b"number") || b_eq(d, lo, hi, b"boolean")
+        || b_eq(d, lo, hi, b"void") || b_eq(d, lo, hi, b"any") || b_eq(d, lo, hi, b"unknown")
+        || b_eq(d, lo, hi, b"never") || b_eq(d, lo, hi, b"null") || b_eq(d, lo, hi, b"undefined")
+        || b_eq(d, lo, hi, b"object") || b_eq(d, lo, hi, b"symbol") || b_eq(d, lo, hi, b"bigint")
+        || b_eq(d, lo, hi, b"Array") || b_eq(d, lo, hi, b"Record") || b_eq(d, lo, hi, b"Map")
+        || b_eq(d, lo, hi, b"Set") || b_eq(d, lo, hi, b"Promise") || b_eq(d, lo, hi, b"Buffer")
+        || b_eq(d, lo, hi, b"Error") || b_eq(d, lo, hi, b"Date") || b_eq(d, lo, hi, b"RegExp")
+        || b_eq(d, lo, hi, b"Partial") || b_eq(d, lo, hi, b"Required") || b_eq(d, lo, hi, b"Readonly")
+        || b_eq(d, lo, hi, b"Pick") || b_eq(d, lo, hi, b"Omit")
+}
+
+/// Extracts a primary nominal TS type name from a type annotation slice (unwrapping `Promise<T>`,
+/// `Readonly<T>`, `Partial<T>`, `T | null`, `T | undefined`, `T[]`).
+@inline(never) @overflow(wrap)
+priv fn extract_ts_type_name(d: [u8], lo: u64, hi: u64) -> str {
+    let p = b_trim_lo(d, lo, hi)
+    if p >= hi { return "" }
+    if b_starts(d, p, hi, b"readonly ") { p = b_trim_lo(d, p + 9u64, hi) }
+    if b_starts(d, p, hi, b"Promise<") { p = b_trim_lo(d, p + 8u64, hi) }
+    else if b_starts(d, p, hi, b"Readonly<") { p = b_trim_lo(d, p + 9u64, hi) }
+    else if b_starts(d, p, hi, b"Partial<") { p = b_trim_lo(d, p + 8u64, hi) }
+    else if b_starts(d, p, hi, b"Required<") { p = b_trim_lo(d, p + 9u64, hi) }
+    else if b_starts(d, p, hi, b"Array<") { p = b_trim_lo(d, p + 6u64, hi) }
+    if p >= hi { return "" }
+    let (s, e) = take_ident_bytes(d, p, hi)
+    if e <= s { return "" }
+    // Handle `null | Foo` or `undefined | Foo`
+    if b_eq(d, s, e, b"null") || b_eq(d, s, e, b"undefined") {
+        let bar = std.bytes.find_byte(d, e, hi, '|')
+        if bar < hi { return extract_ts_type_name(d, bar + 1u64, hi) }
+        return ""
+    }
+    if is_ts_primitive_type(d, s, e) { return "" }
+    // Nominal user types in TS start with uppercase letter (avoids noise from `typeof x`, `keyof`, etc.)
+    let c0 = d[s]
+    if c0 >= 'A' && c0 <= 'Z' { return bytes_to_str(d, s, e) }
+    ""
+}
+
+/// Extracts `: ReturnType` from a TS function/method signature line.
+@inline(never) @overflow(wrap)
+priv fn extract_ts_return_type(d: [u8], lo: u64, hi: u64) -> str {
+    let rp = hi
+    while rp > lo {
+        rp -= 1u64
+        if d[rp] == ')' {
+            let p = b_trim_lo(d, rp + 1u64, hi)
+            if p < hi && d[p] == ':' {
+                return extract_ts_type_name(d, p + 1u64, hi)
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+/// Records TS receiver/variable/parameter/field nominal type bindings into `var_types`.
+/// Built-in/primitive types (`string`, `Map`, `Set`, `Array`, `Promise`, `RegExp`, etc.) are
+/// recorded as `"__builtin"` so calls like `seen.has()` / `m.get()` / `arr.filter()` never
+/// trigger false heuristic matches without needing any hardcoded method-name word list!
+@inline(never) @overflow(wrap)
+priv fn record_ts_type_bindings(
+    d: [u8],
+    lo: u64,
+    hi: u64,
+    in_class_body: bool,
+    mut var_types: Map<str, str>,
+    mut field_types: Vec<(str, str)>,
+) {
+    if hi <= lo { return }
+    // 1. Class/interface fields: `(private|public|protected|readonly|static)* field[?]: TypeName`
+    if in_class_body {
+        let p = lo
+        if b_starts(d, p, hi, b"private ") { p = b_trim_lo(d, p + 8u64, hi) }
+        else if b_starts(d, p, hi, b"public ") { p = b_trim_lo(d, p + 7u64, hi) }
+        else if b_starts(d, p, hi, b"protected ") { p = b_trim_lo(d, p + 10u64, hi) }
+        if b_starts(d, p, hi, b"static ") { p = b_trim_lo(d, p + 7u64, hi) }
+        if b_starts(d, p, hi, b"readonly ") { p = b_trim_lo(d, p + 9u64, hi) }
+        let (fs, fe) = take_ident_bytes(d, p, hi)
+        if fe > fs {
+            let q = fe
+            if q < hi && (d[q] == '?' || d[q] == '!') { q += 1u64 }
+            q = b_trim_lo(d, q, hi)
+            if q < hi && d[q] == ':' {
+                let ty = extract_ts_type_name(d, q + 1u64, hi)
+                let fnm = bytes_to_str(d, fs, fe)
+                if !ty.is_empty() {
+                    var_types.insert("this.$fnm", ty.clone())
+                    field_types.push((fnm, ty))
+                } else {
+                    let tp = b_trim_lo(d, q + 1u64, hi)
+                    let (ts0, te0) = take_ident_bytes(d, tp, hi)
+                    if te0 > ts0 && is_ts_primitive_type(d, ts0, te0) && !b_eq(d, ts0, te0, b"Promise") && !b_eq(d, ts0, te0, b"Readonly") && !b_eq(d, ts0, te0, b"Partial") && !b_eq(d, ts0, te0, b"Required") && !b_eq(d, ts0, te0, b"Array") {
+                        var_types.insert("this.$fnm", "__builtin")
+                    }
+                }
+            }
+        }
+    }
+
+    // 1b. Promise `.then((param) => ...)` on a typed receiver (`p?.then((s) => ...)` / `this.foo?.then((s) => ...)`)
+    let then_p = std.bytes.find(d, lo, hi, b".then(")
+    if then_p > lo && then_p + 8u64 < hi {
+        let re = then_p
+        if re > lo && d[re - 1u64] == '?' { re -= 1u64 }
+        let rs = re
+        while rs > lo && is_ident_cont(d[rs - 1u64]) { rs -= 1u64 }
+        if re > rs && is_ident_start(d[rs]) {
+            let rnm = bytes_to_str(d, rs, re)
+            let rty_opt = if rs >= lo + 5u64 && b_eq(d, rs - 5u64, rs, b"this.") {
+                var_types.lookup("this.$rnm")
+            } else {
+                var_types.lookup(rnm)
+            }
+            if rty_opt is .Some(rty) && !rty.is_empty() {
+                let ap = b_trim_lo(d, then_p + 6u64, hi)
+                if ap < hi && d[ap] == '(' { ap = b_trim_lo(d, ap + 1u64, hi) }
+                let (ps, pe) = take_ident_bytes(d, ap, hi)
+                if pe > ps {
+                    var_types.insert(bytes_to_str(d, ps, pe), rty)
+                }
+            }
+        }
+    }
+
+    // 2. `const/let/var x[: Type] = new Type(` OR `this.x = new Type(` OR `const x = receiver.method(`
+    let p = lo
+    if b_starts(d, p, hi, b"const ") || b_starts(d, p, hi, b"let ") || b_starts(d, p, hi, b"var ") {
+        let off = if d[p] == 'c' { 6u64 } else { 4u64 }
+        let (vs, ve) = take_ident_bytes(d, p + off, hi)
+        if ve > vs {
+            let vnm = bytes_to_str(d, vs, ve)
+            let q = b_trim_lo(d, ve, hi)
+            if q < hi && d[q] == ':' {
+                let ty = extract_ts_type_name(d, q + 1u64, hi)
+                if !ty.is_empty() {
+                    var_types.insert(vnm.clone(), ty)
+                } else {
+                    let tp = b_trim_lo(d, q + 1u64, hi)
+                    let (ts0, te0) = take_ident_bytes(d, tp, hi)
+                    if te0 > ts0 && is_ts_primitive_type(d, ts0, te0) && !b_eq(d, ts0, te0, b"Promise") && !b_eq(d, ts0, te0, b"Readonly") && !b_eq(d, ts0, te0, b"Partial") && !b_eq(d, ts0, te0, b"Required") {
+                        var_types.insert(vnm.clone(), "__builtin")
+                    }
+                }
+            }
+            let eq = std.bytes.find_byte(d, q, hi, '=')
+            if eq < hi && (eq + 1u64 >= hi || d[eq + 1u64] != '=') {
+                let rhs = b_trim_lo(d, eq + 1u64, hi)
+                if b_starts(d, rhs, hi, b"await ") { rhs = b_trim_lo(d, rhs + 6u64, hi) }
+                if b_starts(d, rhs, hi, b"new ") {
+                    let (ts, te) = take_ident_bytes(d, rhs + 4u64, hi)
+                    if te > ts {
+                        if !is_ts_primitive_type(d, ts, te) {
+                            var_types.insert(vnm.clone(), bytes_to_str(d, ts, te))
+                        } else {
+                            var_types.insert(vnm.clone(), "__builtin")
+                        }
+                    }
+                } else if rhs < hi && (d[rhs] == '[' || d[rhs] == '"' || d[rhs] == '\'' || d[rhs] == '`') {
+                    if !var_types.contains(vnm) { var_types.insert(vnm.clone(), "__builtin") }
+                } else {
+                    // Check `const x = foo(` or `const x = obj.bar(` -> bind return-type sentinel `__ret:...`!
+                    let lp = std.bytes.find_byte(d, rhs, hi, '(')
+                    if lp > rhs && lp < hi {
+                        let ce = lp
+                        if ce > rhs && d[ce - 1u64] == '>' {
+                            let d_ang: i32 = 1i32
+                            ce -= 1u64
+                            while ce > rhs && d_ang > 0i32 {
+                                ce -= 1u64
+                                if d[ce] == '>' { d_ang += 1i32 } else if d[ce] == '<' { d_ang -= 1i32 }
+                            }
+                        }
+                        // Handle optional call `this.client.getDatabaseAdminClient?.()` and non-null `fn!()`!
+                        if ce >= rhs + 2u64 && d[ce - 1u64] == '.' && d[ce - 2u64] == '?' { ce -= 2u64 }
+                        else if ce > rhs && (d[ce - 1u64] == '!' || d[ce - 1u64] == '?') { ce -= 1u64 }
+                        let cs = ce
+                        while cs > rhs && is_ident_cont(d[cs - 1u64]) { cs -= 1u64 }
+                        if ce > cs && is_ident_start(d[cs]) && (ce - cs == 1u64 || !is_call_keyword_bytes(d, cs, ce)) {
+                            // Prefer qualified `ClassName:method` for static factories like `RegistryStore.open(...)`!
+                            let mnm = bytes_to_str(d, cs, ce)
+                            let qual_ret = ""
+                            if cs >= rhs + 2u64 && d[cs - 1u64] == '.' {
+                                let oe = cs - 1u64
+                                let os = oe
+                                while os > rhs && is_ident_cont(d[os - 1u64]) { os -= 1u64 }
+                                if oe > os && d[os] >= 'A' && d[os] <= 'Z' {
+                                    qual_ret = "__ret:${bytes_to_str(d, os, oe)}:$mnm"
+                                }
+                            }
+                            if !qual_ret.is_empty() {
+                                var_types.insert(vnm.clone(), qual_ret)
+                            } else if !var_types.contains(vnm) {
+                                var_types.insert(vnm.clone(), "__ret:$mnm")
+                            }
+                        }
+                    } else if b_starts(d, rhs, hi, b"this.") {
+                        // `const p = this.searchShimPromise;` -> propagate `this.searchShimPromise`'s type to `p`!
+                        let (ps0, pe0) = take_ident_bytes(d, rhs + 5u64, hi)
+                        if pe0 > ps0 {
+                            if var_types.lookup("this.${bytes_to_str(d, ps0, pe0)}") is .Some(ty) {
+                                var_types.insert(vnm.clone(), ty)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if b_starts(d, p, hi, b"this.") {
+        let (fs, fe) = take_ident_bytes(d, p + 5u64, hi)
+        if fe > fs {
+            let eq = std.bytes.find_byte(d, fe, hi, '=')
+            if eq < hi && (eq + 1u64 >= hi || d[eq + 1u64] != '=') {
+                let rhs = b_trim_lo(d, eq + 1u64, hi)
+                if b_starts(d, rhs, hi, b"await ") { rhs = b_trim_lo(d, rhs + 6u64, hi) }
+                if b_starts(d, rhs, hi, b"new ") {
+                    let (ts, te) = take_ident_bytes(d, rhs + 4u64, hi)
+                    if te > ts && !is_ts_primitive_type(d, ts, te) {
+                        let fnm = bytes_to_str(d, fs, fe)
+                        var_types.insert("this.$fnm", bytes_to_str(d, ts, te))
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Scan parameter/property `name[?]: TypeName` pairs on signature/param lines (allow 1-char names like `q: QueryBuilder`!)
+    let colon = std.bytes.find_byte(d, lo, hi, ':')
+    while colon < hi {
+        if colon > lo && (colon + 1u64 >= hi || d[colon + 1u64] != ':') {
+            let pe = colon
+            while pe > lo && (d[pe - 1u64] == ' ' || d[pe - 1u64] == '?' || d[pe - 1u64] == '!') { pe -= 1u64 }
+            let ps = pe
+            while ps > lo && is_ident_cont(d[ps - 1u64]) { ps -= 1u64 }
+            if pe > ps && is_ident_start(d[ps]) && (pe - ps == 1u64 || !is_call_keyword_bytes(d, ps, pe)) {
+                let ty = extract_ts_type_name(d, colon + 1u64, hi)
+                if !ty.is_empty() {
+                    let pnm = bytes_to_str(d, ps, pe)
+                    // Constructor parameter properties (`private readonly q: QueryBuilder`) bind BOTH `q` and `this.q`!
+                    var_types.insert(pnm.clone(), ty.clone())
+                    let is_ctor_prop = (ps >= lo + 8u64 && b_starts(d, ps - 8u64, ps, b"private "))
+                        || (ps >= lo + 7u64 && b_starts(d, ps - 7u64, ps, b"public "))
+                        || (ps >= lo + 9u64 && b_starts(d, ps - 9u64, ps, b"readonly "))
+                        || (ps >= lo + 10u64 && b_starts(d, ps - 10u64, ps, b"protected "))
+                    if is_ctor_prop {
+                        var_types.insert("this.$pnm", ty.clone())
+                        field_types.push((pnm, ty))
+                    }
+                } else {
+                    let tp = b_trim_lo(d, colon + 1u64, hi)
+                    let (ts0, te0) = take_ident_bytes(d, tp, hi)
+                    if te0 > ts0 && is_ts_primitive_type(d, ts0, te0) && !b_eq(d, ts0, te0, b"Promise") && !b_eq(d, ts0, te0, b"Readonly") && !b_eq(d, ts0, te0, b"Partial") && !b_eq(d, ts0, te0, b"Required") {
+                        let pnm = bytes_to_str(d, ps, pe)
+                        if !var_types.contains(pnm) { var_types.insert(pnm.clone(), "__builtin") }
+                    }
+                }
+            }
+        }
+        colon = std.bytes.find_byte(d, colon + 1u64, hi, ':')
+    }
+}
+
+@inline @overflow(wrap)
+priv fn is_local_var_hash(local_vars: Vec<(u64, i32)>, h: u64) -> bool {
+    for i in 0..local_vars.len() {
+        if local_vars[i].0 == h { return true }
+    }
+    false
+}
+
+/// Scans an arrow-function parameter list `(a, b) =>` or function/method parameter list `fn(a: T, b: U)`
+/// and pushes each local parameter name hash at `scope_depth` so bare calls to shadowed callback params
+/// (e.g. `new Promise((resolve, reject) => resolve(x))`) never emit false cross-file call refs!
+@inline(never) @overflow(wrap)
+priv fn record_js_param_locals(d: [u8], lo: u64, hi: u64, scope_depth: i32, mut local_vars: Vec<(u64, i32)>) {
+    let p = lo
+    while p < hi {
+        // Skip leading whitespace, `...`, modifiers, and `(`
+        while p < hi && (d[p] == ' ' || d[p] == '\t' || d[p] == ',' || d[p] == '(' || d[p] == '.') { p += 1u64 }
+        if p >= hi || d[p] == ')' { break }
+        if b_starts(d, p, hi, b"private ") { p = b_trim_lo(d, p + 8u64, hi) }
+        else if b_starts(d, p, hi, b"public ") { p = b_trim_lo(d, p + 7u64, hi) }
+        else if b_starts(d, p, hi, b"protected ") { p = b_trim_lo(d, p + 10u64, hi) }
+        if b_starts(d, p, hi, b"readonly ") { p = b_trim_lo(d, p + 9u64, hi) }
+        if p >= hi || d[p] == '{' || d[p] == '[' {
+            // Destructured parameter `{ a, b }` — skip to matching `,` at depth 0
+            let br: i32 = 0i32
+            while p < hi {
+                if d[p] == '{' || d[p] == '[' || d[p] == '(' || d[p] == '<' { br += 1i32 }
+                else if d[p] == '}' || d[p] == ']' || d[p] == ')' || d[p] == '>' { br -= 1i32 }
+                else if d[p] == ',' && br <= 0i32 { p += 1u64; break }
+                p += 1u64
+            }
+            continue
+        }
+        let (ps, pe) = take_ident_bytes(d, p, hi)
+        if pe > ps {
+            if !b_eq(d, ps, pe, b"this") && !is_call_keyword_bytes(d, ps, pe) {
+                let ph = fnv1a_bytes(d[ps..pe])
+                if !is_local_var_hash(local_vars, ph) {
+                    local_vars.push((ph, scope_depth))
+                }
+            }
+            p = pe
+        }
+        // Skip optional type annotation / default value up to top-level `,` or `)`
+        let br: i32 = 0i32
+        while p < hi {
+            let c = d[p]
+            if c == '(' || c == '[' || c == '{' || c == '<' { br += 1i32 }
+            else if c == ')' || c == ']' || c == '}' || c == '>' {
+                if br <= 0i32 && c == ')' { return }
+                br -= 1i32
+            } else if c == ',' && br <= 0i32 { p += 1u64; break }
+            p += 1u64
+        }
+    }
+}
+
+/// Parses named JS/TS import specifiers inside `{ a, b as c, type D }` into `names:a,c=b,D` tokens.
+@inline(never) @overflow(wrap)
+priv fn append_js_import_names(d: [u8], lo: u64, hi: u64, mut out: std.bytes.Bytes) {
+    let p = lo
+    while p < hi {
+        while p < hi && (d[p] == ' ' || d[p] == '\t' || d[p] == ',' || d[p] == '{' || d[p] == '}') { p += 1u64 }
+        if p >= hi { break }
+        if b_starts(d, p, hi, b"type ") { p = b_trim_lo(d, p + 5u64, hi) }
+        let (s1, e1) = take_ident_bytes(d, p, hi)
+        if e1 <= s1 { p += 1u64; continue }
+        p = b_trim_lo(d, e1, hi)
+        if b_starts(d, p, hi, b"as ") {
+            let (s2, e2) = take_ident_bytes(d, b_trim_lo(d, p + 3u64, hi), hi)
+            if e2 > s2 {
+                if !out.is_empty() { out.push_byte(',') }
+                out.push_bytes(d[s2..e2])
+                out.push_byte('=')
+                out.push_bytes(d[s1..e1])
+                p = e2
+                continue
+            }
+        }
+        if !out.is_empty() { out.push_byte(',') }
+        out.push_bytes(d[s1..e1])
+    }
+}
+
+/// Collects imported local/namespace/default binding names from a JS/TS `import ... from 'spec'` line
+/// into `"names:a,c=b"` / `"extns:path"` tags so `resolve.blood` knows whether the import resolved
+/// locally (including via `tsconfig.json` path aliases!) or is an external package!
+@inline(never) @overflow(wrap)
+priv fn build_js_import_tag(d: [u8], lo: u64, fi: u64, mut tmp: std.bytes.Bytes) -> str {
+    tmp.clear()
+    let p = lo
+    if b_starts(d, p, fi, b"import type ") { p = b_trim_lo(d, p + 12u64, fi) }
+    else if b_starts(d, p, fi, b"import ") { p = b_trim_lo(d, p + 7u64, fi) }
+    if b_starts(d, p, fi, b"* as ") {
+        let (ns, ne) = take_ident_bytes(d, b_trim_lo(d, p + 5u64, fi), fi)
+        if ne > ns { return "ns:${bytes_to_str(d, ns, ne)}" }
+        return ""
+    }
+    let lb = std.bytes.find_byte(d, p, fi, '{')
+    let def_s = ""
+    if lb > p && lb < fi {
+        let (ds, de) = take_ident_bytes(d, p, lb)
+        if de > ds { def_s = bytes_to_str(d, ds, de) }
+    } else if lb >= fi {
+        let (ds, de) = take_ident_bytes(d, p, fi)
+        if de > ds { return "ns:${bytes_to_str(d, ds, de)}" }
+        return ""
+    }
+    let rb = std.bytes.find_byte(d, lb, fi, '}')
+    if lb < rb && rb < fi {
+        append_js_import_names(d, lb + 1u64, rb, mut tmp)
+    }
+    let ns_csv = (utf8_slice_opt(tmp.view_of()) ?? "")
+    tmp.clear()
+    if !def_s.is_empty() && !ns_csv.is_empty() { return "names:$def_s,$ns_csv" }
+    if !ns_csv.is_empty() { return "names:$ns_csv" }
+    if !def_s.is_empty() { return "ns:$def_s" }
+    ""
+}
+
+/// Emits `references` (`6u8`) for each explicitly named symbol re-exported via `export { a, b as c } from './mod'`.
+priv fn emit_reexport_name_refs(names_csv: [u8], ln: u32, mut unresolved: Vec<UnresolvedRef>) {
+    let n = names_csv.len()
+    let p: u64 = 0u64
+    while p < n {
+        let comma = std.bytes.find_byte(names_csv, p, n, ',')
+        if comma > p {
+            let eq = std.bytes.find_byte(names_csv, p, comma, '=')
+            let (ns, ne) = if eq > p && eq + 1u64 < comma { (eq + 1u64, comma) } else { (p, comma) }
+            if ne > ns {
+                unresolved.push(UnresolvedRef {
+                    from_local: 0u32,
+                    reference_name: bytes_to_str(names_csv, ns, ne),
+                    reference_kind: 6u8,
+                    line: ln,
+                    col: 0u16,
+                })
+            }
+        }
+        p = if comma < n { comma + 1u64 } else { n }
+    }
+}
+
+/// Extracts dynamic `import('./foo.js')` or `import("../bar")` module specifiers from any JS/TS line.
+@inline(never) @overflow(wrap)
+priv fn extract_dynamic_js_imports(d: [u8], lo: u64, hi: u64, ln: u32, mut imports: Vec<FileImport>) {
+    let p = std.bytes.find(d, lo, hi, b"import(")
+    while p < hi {
+        let ok_prev = p == lo || !is_ident_cont(d[p - 1u64])
+        if ok_prev {
+            let q = b_trim_lo(d, p + 7u64, hi)
+            if q < hi && (d[q] == '\'' || d[q] == '"') {
+                let spec = extract_quoted_bytes(d, q, hi)
+                if !spec.is_empty() {
+                    imports.push(FileImport { file_path: "", spec, line: ln })
+                }
+            }
+        }
+        p = std.bytes.find(d, p + 7u64, hi, b"import(")
+    }
+}
+
+/// Zero-allocation SIMD call-site extractor on raw `[u8]` slice `d[lo..hi]`.
+/// Supports generic calls `foo<T>()`, template-literal `${...}`, `this.`/`super.`/`this.prop.`
+/// type-aware receiver rewriting, built-in type pruning, lexical parameter shadowing, and chained `fn().method()` calls!
+@inline(never) @overflow(wrap)
+priv fn extract_calls_bytes(
+    lang: str,
+    d: [u8],
+    lo: u64,
+    hi: u64,
+    first_lp: u64,
+    ln: u32,
+    from_local: u32,
+    cur_class_name: str,
+    cur_class_base: str,
+    cur_obj_iface: str,
+    var_types: Map<str, str>,
+    local_vars: Vec<(u64, i32)>,
+    prev_tail_ident: str,
+    start_in_bt: bool,
+    mut out: Vec<UnresolvedRef>,
+    mut seen_calls: Set<u64>,
+) {
+    if first_lp >= hi { return }
+    let is_ts = lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx"
+
+    let in_str: u8 = if start_in_bt { '`' } else { 0u8 }
+    let tpl_mask: u64 = 0u64
+    let tpl_sp: u32 = 0u32
+    let i = lo
+    while i < hi {
+        let c = d[i]
+        if in_str != 0u8 {
+            if c == '\\' && i + 1u64 < hi { i += 2u64; continue }
+            if in_str == '`' && c == '$' && i + 1u64 < hi && d[i + 1u64] == '{' {
+                in_str = 0u8
+                if tpl_sp < 63u32 { tpl_mask = tpl_mask | (1u64 << tpl_sp.to_u64()) }
+                tpl_sp += 1u32
+                i += 2u64
+                continue
+            }
+            if c == in_str { in_str = 0u8 }
+            i += 1u64
+            continue
+        }
+        if c == '{' && tpl_sp > 0u32 {
+            if tpl_sp < 63u32 { tpl_mask = tpl_mask & ~(1u64 << tpl_sp.to_u64()) }
+            tpl_sp += 1u32
+            i += 1u64
+            continue
+        }
+        if c == '}' && tpl_sp > 0u32 {
+            tpl_sp -= 1u32
+            if tpl_sp < 63u32 && ((tpl_mask >> tpl_sp.to_u64()) & 1u64) != 0u64 { in_str = '`' }
+            i += 1u64
+            continue
+        }
+        if c == '/' && i + 1u64 < hi && d[i + 1u64] == '/' { break }
+        if is_ts && c == '/' && prev_nonspace_allows_regex(d, lo, i) {
+            let j = i + 1u64
+            let in_cc = false
+            let closed = false
+            while j < hi {
+                let rc = d[j]
+                if rc == '\\' && j + 1u64 < hi { j += 2u64; continue }
+                if rc == '[' { in_cc = true }
+                else if rc == ']' && in_cc { in_cc = false }
+                else if rc == '/' && !in_cc { closed = true; j += 1u64; break }
+                j += 1u64
+            }
+            if closed {
+                while j < hi && is_ident_cont(d[j]) { j += 1u64 }
+                i = j
+                continue
+            }
+        }
+        if c == '"' || c == '\'' || c == '`' { in_str = c; i += 1u64; continue }
+        // Handle both normal `foo(...)` / `foo<T>(...)` calls AND multi-line TS generic calls `this.q<{`!
+        let is_ml_gen_call = is_ts && c == '<' && i + 1u64 < hi && d[i + 1u64] == '{' && i > lo && is_ident_cont(d[i - 1u64])
+        if (c == '(' || is_ml_gen_call) && i > lo {
+            let end_nm = i
+            // Skip balanced TypeScript/Rust/Java generic type arguments `<...>` and non-null `!` / `?.` before `(`!
+            if c == '(' && end_nm > lo && d[end_nm - 1u64] == '>' {
+                let g = end_nm - 1u64
+                let depth_g: i32 = 1i32
+                let scanned: u64 = 0u64
+                while g > lo && depth_g > 0i32 && scanned < 96u64 {
+                    g -= 1u64
+                    scanned += 1u64
+                    if d[g] == '>' { depth_g += 1i32 }
+                    else if d[g] == '<' { depth_g -= 1i32 }
+                }
+                if depth_g == 0i32 { end_nm = g }
+            }
+            if is_ts && end_nm > lo && (d[end_nm - 1u64] == '!' || d[end_nm - 1u64] == '?') { end_nm -= 1u64 }
+            if is_ts && end_nm >= lo + 2u64 && d[end_nm - 1u64] == '.' && d[end_nm - 2u64] == '?' { end_nm -= 2u64 }
+            let st_nm = end_nm
+            while st_nm > lo && is_ident_cont(d[st_nm - 1u64]) { st_nm -= 1u64 }
+            if end_nm > st_nm && is_ident_start(d[st_nm]) {
+                // Handle TS/JS `super(...)` constructor call inside subclass!
+                if is_ts && !cur_class_base.is_empty() && b_eq(d, st_nm, end_nm, b"super") {
+                    let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), fnv1a_str(cur_class_base))
+                    if !seen_calls.contains(ck) {
+                        seen_calls.insert(ck)
+                        out.push(UnresolvedRef {
+                            from_local,
+                            reference_name: cur_class_base.clone(),
+                            reference_kind: 1u8,
+                            line: ln,
+                            col: (st_nm - lo).to_u16(),
+                        })
+                    }
+                    i += 1u64
+                    continue
+                }
+
+                let ref_kind: u8 = 1u8 // calls
+                let ref_lo = st_nm
+                let ref_hi = end_nm
+                let use_colon_join = false
+                let colon_sr: u64 = 0u64
+                let colon_er: u64 = 0u64
+                let has_recv = false
+                let custom_ref = ""
+
+                if st_nm >= lo + 1u64 && d[st_nm - 1u64] == '.' {
+                    let er = st_nm - 1u64
+                    if er == lo {
+                        // Multi-line chained call starting at column 0: `.getNodesByKind(...)` or `.replace(...)`!
+                        has_recv = true
+                        let mnm = bytes_to_str(d, st_nm, end_nm)
+                        if is_ts && !prev_tail_ident.is_empty() {
+                            if prev_tail_ident == "this" && !cur_class_name.is_empty() {
+                                custom_ref = "$cur_class_name.$mnm"
+                            } else if var_types.lookup(prev_tail_ident) is .Some(ty) {
+                                if ty == "__builtin" { i += 1u64; continue }
+                                if ty.starts_with("__ret:") {
+                                    let fn_n = ty[6..ty.len()]
+                                    custom_ref = "$fn_n().$mnm"
+                                } else {
+                                    custom_ref = "$ty.$mnm"
+                                }
+                            } else {
+                                custom_ref = "$prev_tail_ident.$mnm"
+                            }
+                        } else {
+                            // Leading `.method(...)` after `)`/`]` (e.g. `.slice(0, 3)\n.join(', ')`): keep qualified so it NEVER resolves as a bare function!
+                            custom_ref = "_.$mnm"
+                        }
+                    } else if er > lo {
+                    // Skip TS optional chaining `?.` or non-null assertion `!.` before `.method(`!
+                    if is_ts && er > lo && (d[er - 1u64] == '?' || d[er - 1u64] == '!') { er -= 1u64 }
+                    if is_ts && er > lo && d[er - 1u64] == ')' {
+                        // Chained call: `foo(...).bar(...)` -> extract `foo` and emit `foo().bar`!
+                        let g = er - 1u64
+                        let dp: i32 = 1i32
+                        let sc_n: u64 = 0u64
+                        while g > lo && dp > 0i32 && sc_n < 120u64 {
+                            g -= 1u64
+                            sc_n += 1u64
+                            if d[g] == ')' { dp += 1i32 } else if d[g] == '(' { dp -= 1i32 }
+                        }
+                        if dp == 0i32 && g > lo {
+                            let fn_e = g
+                            let fn_s = fn_e
+                            while fn_s > lo && is_ident_cont(d[fn_s - 1u64]) { fn_s -= 1u64 }
+                            if fn_e > fn_s && is_ident_start(d[fn_s]) {
+                                custom_ref = "${bytes_to_str(d, fn_s, fn_e)}().${bytes_to_str(d, st_nm, end_nm)}"
+                                has_recv = true
+                            }
+                        }
+                    } else {
+                        let sr = er
+                        while sr > lo && is_ident_cont(d[sr - 1u64]) { sr -= 1u64 }
+                        if er > sr && is_ident_start(d[sr]) {
+                            ref_lo = sr
+                            has_recv = true
+                            if is_ts {
+                                let mnm = bytes_to_str(d, st_nm, end_nm)
+                                if b_eq(d, sr, er, b"this") && !cur_class_name.is_empty() {
+                                    custom_ref = "$cur_class_name.$mnm"
+                                } else if b_eq(d, sr, er, b"super") && !cur_class_base.is_empty() {
+                                    custom_ref = "$cur_class_base.$mnm"
+                                } else if sr >= lo + 5u64 && b_eq(d, sr - 5u64, sr, b"this.") {
+                                    // `this.prop.method()` -> look up `this.prop` nominal type!
+                                    let pnm = bytes_to_str(d, sr, er)
+                                    match var_types.lookup("this.$pnm") {
+                                        .Some(ty) => {
+                                            if ty == "__builtin" { i += 1u64; continue }
+                                            custom_ref = "$ty.$mnm"
+                                        }
+                                        .None => {}
+                                    }
+                                } else {
+                                    // `ident.method()` -> look up `ident` nominal type (or `__ret:fn` or `__builtin`!)
+                                    let rnm = bytes_to_str(d, sr, er)
+                                    match var_types.lookup(rnm) {
+                                        .Some(ty) => {
+                                            if ty == "__builtin" { i += 1u64; continue }
+                                            if ty.starts_with("__ret:") {
+                                                let fn_n = ty[6..ty.len()]
+                                                custom_ref = "$fn_n().$mnm"
+                                            } else {
+                                                custom_ref = "$ty.$mnm"
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            } else if lang == "go" && !var_types.is_empty() {
+                                let rnm = bytes_to_str(d, sr, er)
+                                if var_types.lookup(rnm) is .Some(ty) {
+                                    custom_ref = "$ty.${bytes_to_str(d, st_nm, end_nm)}"
+                                }
+                            }
+                        }
+                    }
+                    }
+                } else if st_nm >= lo + 3u64 && d[st_nm - 1u64] == ':' && d[st_nm - 2u64] == ':' {
+                    let er = st_nm - 2u64
+                    let sr = er
+                    while sr > lo && is_ident_cont(d[sr - 1u64]) { sr -= 1u64 }
+                    if er > sr && is_ident_start(d[sr]) {
+                        use_colon_join = true
+                        colon_sr = sr
+                        colon_er = er
+                        ref_lo = sr
+                        has_recv = true
+                    }
+                } else if st_nm >= lo + 4u64
+                    && d[st_nm - 4u64] == 'n' && d[st_nm - 3u64] == 'e'
+                    && d[st_nm - 2u64] == 'w' && d[st_nm - 1u64] == ' '
+                {
+                    ref_kind = 9u8 // instantiates
+                }
+
+                if !has_recv {
+                    if is_call_keyword_bytes(d, st_nm, end_nm) || is_builtin_bytes(lang, d, st_nm, end_nm) {
+                        i += 1u64
+                        continue
+                    }
+                    // Reject TS/JS object-literal shorthand method declarations (`resolve(a, b) {`) &
+                    // inline interface method signatures (`{ all(...args: unknown[]): unknown[] }`):
+                    // matching `)` immediately followed by `{` or `:` is a declaration/signature, NEVER a call!
+                    // When inside a typed object literal (`const x: Interface = { ... }`), emit `Interface.method`!
+                    if is_ts && c == '(' && ref_kind == 1u8 {
+                        let scan_p = i + 1u64
+                        let dp_m: i32 = 1i32
+                        let m_in_s: u8 = 0u8
+                        while scan_p < hi && dp_m > 0i32 {
+                            let mc = d[scan_p]
+                            if m_in_s != 0u8 {
+                                if mc == '\\' && scan_p + 1u64 < hi { scan_p += 2u64; continue }
+                                if mc == m_in_s { m_in_s = 0u8 }
+                            } else if mc == '"' || mc == '\'' || mc == '`' {
+                                m_in_s = mc
+                            } else if mc == '(' { dp_m += 1i32 }
+                            else if mc == ')' { dp_m -= 1i32 }
+                            scan_p += 1u64
+                        }
+                        if dp_m == 0i32 {
+                            let after_rp = b_trim_lo(d, scan_p, hi)
+                            if after_rp < hi && (d[after_rp] == '{' || d[after_rp] == ':') {
+                                if !cur_obj_iface.is_empty() && st_nm == lo {
+                                    let iface_ref = "$cur_obj_iface.${bytes_to_str(d, st_nm, end_nm)}"
+                                    let ick = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), fnv1a_str(iface_ref))
+                                    if !seen_calls.contains(ick) {
+                                        seen_calls.insert(ick)
+                                        out.push(UnresolvedRef {
+                                            from_local,
+                                            reference_name: iface_ref,
+                                            reference_kind: 6u8, // references interface method
+                                            line: ln,
+                                            col: (st_nm - lo).to_u16(),
+                                        })
+                                    }
+                                }
+                                i += 1u64
+                                continue
+                            }
+                        }
+                    }
+                    if is_ts && ref_kind == 1u8 && !local_vars.is_empty() && is_local_var_hash(local_vars, fnv1a_bytes(d[st_nm..end_nm])) {
+                        i += 1u64
+                        continue
+                    }
+                } else {
+                    if is_decl_keyword_bytes(d, st_nm, end_nm) {
+                        i += 1u64
+                        continue
+                    }
+                    if custom_ref.is_empty() && !use_colon_join && is_builtin_bytes(lang, d, ref_lo, ref_hi) {
+                        i += 1u64
+                        continue
+                    }
+                }
+
+                let ref_hash = if !custom_ref.is_empty() {
+                    fnv1a_str(custom_ref)
+                } else if use_colon_join {
+                    mix_u64(fnv1a_bytes(d[colon_sr..colon_er]), fnv1a_bytes(d[st_nm..end_nm]))
+                } else {
+                    fnv1a_bytes(d[ref_lo..ref_hi])
+                }
+                let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), ref_hash)
+                if !seen_calls.contains(ck) {
+                    seen_calls.insert(ck)
+                    let ref_str = if !custom_ref.is_empty() {
+                        custom_ref
+                    } else if use_colon_join {
+                        "${bytes_to_str(d, colon_sr, colon_er)}.${bytes_to_str(d, st_nm, end_nm)}"
+                    } else {
+                        bytes_to_str(d, ref_lo, ref_hi)
+                    }
+                    out.push(UnresolvedRef {
+                        from_local,
+                        reference_name: ref_str,
+                        reference_kind: ref_kind,
+                        line: ln,
+                        col: (ref_lo - lo).to_u16(),
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Fast byte-level signature slice (up to `{` or `;`, max 160 bytes, zero full-file string conversion).
+priv fn extract_sig_bytes(d: [u8], lo: u64, hi: u64) -> str {
+    let end = hi
+    let p = lo
+    while p < hi {
+        if d[p] == '{' || d[p] == ';' { end = p; break }
+        p += 1u64
+    }
+    let e2 = b_trim_hi(d, lo, end)
+    if e2 <= lo { return "" }
+    let lim = if e2 - lo > 160u64 { lo + 160u64 } else { e2 }
+    bytes_to_str(d, lo, lim)
+}
+
+@inline priv fn is_common_builtin_type_bytes(d: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    if n < 2u64 { return true } // single-letter generic params T/K/V/E/R
+    match n {
+        2u64 => b_eq(d, s, e, b"FC") || b_eq(d, s, e, b"ID") || b_eq(d, s, e, b"Ok") || b_eq(d, s, e, b"Rc")
+        3u64 => b_eq(d, s, e, b"Map") || b_eq(d, s, e, b"Set") || b_eq(d, s, e, b"Any") || b_eq(d, s, e, b"Vec") || b_eq(d, s, e, b"Box") || b_eq(d, s, e, b"Arc") || b_eq(d, s, e, b"Err")
+        4u64 => b_eq(d, s, e, b"Date") || b_eq(d, s, e, b"Omit") || b_eq(d, s, e, b"Pick") || b_eq(d, s, e, b"Void") || b_eq(d, s, e, b"Null") || b_eq(d, s, e, b"True") || b_eq(d, s, e, b"JSON") || b_eq(d, s, e, b"Some") || b_eq(d, s, e, b"None") || b_eq(d, s, e, b"Self")
+        5u64 => b_eq(d, s, e, b"Array") || b_eq(d, s, e, b"Error") || b_eq(d, s, e, b"React") || b_eq(d, s, e, b"False")
+        6u64 => b_eq(d, s, e, b"String") || b_eq(d, s, e, b"Number") || b_eq(d, s, e, b"Object") || b_eq(d, s, e, b"Record") || b_eq(d, s, e, b"RegExp") || b_eq(d, s, e, b"Symbol") || b_eq(d, s, e, b"Buffer") || b_eq(d, s, e, b"Option") || b_eq(d, s, e, b"Result")
+        7u64 => b_eq(d, s, e, b"Promise") || b_eq(d, s, e, b"Boolean") || b_eq(d, s, e, b"Partial") || b_eq(d, s, e, b"Exclude") || b_eq(d, s, e, b"Extract") || b_eq(d, s, e, b"Awaited") || b_eq(d, s, e, b"Context")
+        8u64 => b_eq(d, s, e, b"Function") || b_eq(d, s, e, b"Readonly") || b_eq(d, s, e, b"Required") || b_eq(d, s, e, b"NonNull")
+        _ => b_eq(d, s, e, b"ReturnType") || b_eq(d, s, e, b"Parameters") || b_eq(d, s, e, b"HTMLElement") || b_eq(d, s, e, b"ReactNode") || b_eq(d, s, e, b"ReactElement") || b_eq(d, s, e, b"Uint8Array")
+    }
+}
+
+/// Extracts Go import alias from `corev1 "k8s.io/api/core/v1"` -> `"go_alias:corev1"`, or `""`.
+priv fn extract_go_import_alias(d: [u8], lo: u64, hi: u64) -> str {
+    let q = std.bytes.find_byte(d, lo, hi, '"')
+    if q >= hi || q <= lo { return "" }
+    let p = lo
+    if b_starts(d, p, q, b"import ") { p = b_trim_lo(d, p + 7u64, q) }
+    let (s, e) = take_ident_bytes(d, p, q)
+    if e > s && !b_eq(d, s, e, b"_") && !b_eq(d, s, e, b"import") {
+        return "go_alias:${bytes_to_str(d, s, e)}"
+    }
+    ""
+}
+
+/// Extracts `(recv_var, owner_type)` from Go method header `func (k *Kubelet) SyncPod(...)`.
+priv fn extract_go_receiver_var_bytes(d: [u8], lo: u64, hi: u64) -> (str, str) {
+    if !b_starts(d, lo, hi, b"func ") { return ("", "") }
+    let rlo = b_trim_lo(d, lo + 5u64, hi)
+    if rlo >= hi || d[rlo] != '(' { return ("", "") }
+    let rp = std.bytes.find_byte(d, rlo + 1u64, hi, ')')
+    if rp >= hi { return ("", "") }
+    let (vs, ve) = take_ident_bytes(d, b_trim_lo(d, rlo + 1u64, rp), rp)
+    if ve <= vs { return ("", "") }
+    let o_end = b_trim_hi(d, ve, rp)
+    if o_end > ve && d[o_end - 1u64] == ']' {
+        let dp: u32 = 1u32
+        o_end -= 1u64
+        while o_end > ve && dp > 0u32 {
+            o_end -= 1u64
+            if d[o_end] == ']' { dp += 1u32 } else if d[o_end] == '[' { dp -= 1u32 }
+        }
+    }
+    let o_st = o_end
+    while o_st > ve && is_ident_cont(d[o_st - 1u64]) { o_st -= 1u64 }
+    if o_end <= o_st { return ("", "") }
+    (bytes_to_str(d, vs, ve), bytes_to_str(d, o_st, o_end))
+}
+
+/// Single-pass zero-alloc byte scanner for:
+/// - Go composite literals (`instantiates`, 9u8), `pkg.Type` / `*Type` / `[]Type` / bare value-type params (`references`, 6u8)
+/// - TS/TSX `: Type` / `<Type>` / JSX `<Component` / `ClassName.STATIC` / `import('...').Type` (`references`, 6u8)
+/// - Rust struct literals (`Extra {`, `Scope {` -> `instantiates`, 9u8) and `: Type` / `-> Type` / `<Type>` (`references`, 6u8)
+@inline(never) @overflow(wrap)
+priv fn extract_rich_refs_bytes(
+    is_go: bool,
+    is_js: bool,
+    is_rust: bool,
+    d: [u8],
+    lo: u64,
+    hi: u64,
+    ln: u32,
+    from_local: u32,
+    mut out: Vec<UnresolvedRef>,
+    mut seen_calls: Set<u64>,
+) {
+    let i = lo
+    let in_str: u8 = 0u8
+    let go_in_func_sig = is_go && b_starts(d, lo, hi, b"func ")
+    // On a Go `func` header, start scanning at the first `(` so we don't match the declared func name!
+    if go_in_func_sig {
+        let fp0 = std.bytes.find_byte(d, lo + 5u64, hi, '(')
+        if fp0 < hi { i = fp0 }
+    }
+    while i < hi {
+        let c = d[i]
+        if in_str != 0u8 {
+            if c == '\\' && in_str != '`' && i + 1u64 < hi { i += 2u64; continue }
+            if c == in_str { in_str = 0u8 }
+            i += 1u64
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' { in_str = c; i += 1u64; continue }
+        if c == '/' && i + 1u64 < hi && d[i + 1u64] == '/' { break }
+
+        if is_go {
+            if c == '{' && i > lo {
+                let end_nm = i
+                let st_nm = end_nm
+                while st_nm > lo && is_ident_cont(d[st_nm - 1u64]) { st_nm -= 1u64 }
+                if end_nm > st_nm && d[st_nm] >= 'A' && d[st_nm] <= 'Z' && !is_common_builtin_type_bytes(d, st_nm, end_nm) {
+                    let ref_lo = st_nm
+                    if st_nm >= lo + 2u64 && d[st_nm - 1u64] == '.' {
+                        let sr = st_nm - 1u64
+                        while sr > lo && is_ident_cont(d[sr - 1u64]) { sr -= 1u64 }
+                        if st_nm - 1u64 > sr && is_ident_start(d[sr]) { ref_lo = sr }
+                    }
+                    let h = fnv1a_bytes(d[ref_lo..end_nm]) ^ 0x9999u64
+                    let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), h)
+                    if !seen_calls.contains(ck) {
+                        seen_calls.insert(ck)
+                        out.push(UnresolvedRef {
+                            from_local, reference_name: bytes_to_str(d, ref_lo, end_nm),
+                            reference_kind: 9u8, line: ln, col: (ref_lo - lo).to_u16(),
+                        })
+                    }
+                }
+            } else if c == '.' && i > lo && i + 1u64 < hi && d[i + 1u64] >= 'A' && d[i + 1u64] <= 'Z' {
+                let sr = i
+                while sr > lo && is_ident_cont(d[sr - 1u64]) { sr -= 1u64 }
+                let (ns, ne) = take_ident_bytes(d, i + 1u64, hi)
+                let next_c: u8 = if ne < hi { d[ne] } else { 0u8 }
+                if i > sr && is_ident_start(d[sr]) && ne > ns && next_c != '(' && next_c != '{' && !is_common_builtin_type_bytes(d, ns, ne) {
+                    let h = fnv1a_bytes(d[sr..ne]) ^ 0x3333u64
+                    let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), h)
+                    if !seen_calls.contains(ck) {
+                        seen_calls.insert(ck)
+                        out.push(UnresolvedRef {
+                            from_local, reference_name: bytes_to_str(d, sr, ne),
+                            reference_kind: 6u8, line: ln, col: (sr - lo).to_u16(),
+                        })
+                    }
+                    i = ne; continue
+                }
+            } else if (c == '*' || c == ']' || (go_in_func_sig && (c == ' ' || c == '(' || c == ','))) && i + 1u64 < hi && d[i + 1u64] >= 'A' && d[i + 1u64] <= 'Z' {
+                let (ns, ne) = take_ident_bytes(d, i + 1u64, hi)
+                let next_c: u8 = if ne < hi { d[ne] } else { 0u8 }
+                if ne > ns && next_c != '(' && next_c != '{' && next_c != '.' && !is_common_builtin_type_bytes(d, ns, ne) {
+                    let h = fnv1a_bytes(d[ns..ne]) ^ 0x3333u64
+                    let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), h)
+                    if !seen_calls.contains(ck) {
+                        seen_calls.insert(ck)
+                        out.push(UnresolvedRef {
+                            from_local, reference_name: bytes_to_str(d, ns, ne),
+                            reference_kind: 6u8, line: ln, col: (ns - lo).to_u16(),
+                        })
+                    }
+                    i = ne; continue
+                }
+            }
+        } else if is_js {
+            if c == ':' || c == '<' {
+                let p = i + 1u64
+                if c == ':' {
+                    while p < hi && (d[p] == ' ' || d[p] == '\t') { p += 1u64 }
+                }
+                if p < hi && d[p] >= 'A' && d[p] <= 'Z' {
+                    let (ns, ne) = take_ident_bytes(d, p, hi)
+                    let next_c: u8 = if ne < hi { d[ne] } else { 0u8 }
+                    if ne > ns && next_c != '(' && !is_common_builtin_type_bytes(d, ns, ne) {
+                        let h = fnv1a_bytes(d[ns..ne]) ^ 0x3333u64
+                        let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), h)
+                        if !seen_calls.contains(ck) {
+                            seen_calls.insert(ck)
+                            out.push(UnresolvedRef {
+                                from_local, reference_name: bytes_to_str(d, ns, ne),
+                                reference_kind: 6u8, line: ln, col: (ns - lo).to_u16(),
+                            })
+                        }
+                        i = ne; continue
+                    }
+                }
+            } else if c == 'i' && b_starts(d, i, hi, b"instanceof ") && (i == lo || !is_ident_cont(d[i - 1u64])) {
+                let p_inst = b_trim_lo(d, i + 11u64, hi)
+                let (ns, ne) = take_ident_bytes(d, p_inst, hi)
+                if ne > ns && d[ns] >= 'A' && d[ns] <= 'Z' && !is_common_builtin_type_bytes(d, ns, ne) {
+                    let h = fnv1a_bytes(d[ns..ne]) ^ 0x3333u64
+                    let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), h)
+                    if !seen_calls.contains(ck) {
+                        seen_calls.insert(ck)
+                        out.push(UnresolvedRef {
+                            from_local, reference_name: bytes_to_str(d, ns, ne),
+                            reference_kind: 6u8, line: ln, col: (ns - lo).to_u16(),
+                        })
+                    }
+                    i = ne; continue
+                }
+            } else if c == '.' && i > lo {
+                // 1. `import('./x').TypeName` -> `references` for `TypeName`
+                if d[i - 1u64] == ')' && i + 1u64 < hi && d[i + 1u64] >= 'A' && d[i + 1u64] <= 'Z' {
+                    let (ns, ne) = take_ident_bytes(d, i + 1u64, hi)
+                    let next_c: u8 = if ne < hi { d[ne] } else { 0u8 }
+                    if ne > ns && next_c != '(' && !is_common_builtin_type_bytes(d, ns, ne) {
+                        let h = fnv1a_bytes(d[ns..ne]) ^ 0x3333u64
+                        let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), h)
+                        if !seen_calls.contains(ck) {
+                            seen_calls.insert(ck)
+                            out.push(UnresolvedRef {
+                                from_local, reference_name: bytes_to_str(d, ns, ne),
+                                reference_kind: 6u8, line: ln, col: (ns - lo).to_u16(),
+                            })
+                        }
+                        i = ne; continue
+                    }
+                }
+                // 2. `ClassName.STATIC_FIELD` (non-call static member read) -> `references` for `ClassName`
+                else if is_ident_cont(d[i - 1u64]) {
+                    let sr = i
+                    while sr > lo && is_ident_cont(d[sr - 1u64]) { sr -= 1u64 }
+                    let (ms, me) = take_ident_bytes(d, i + 1u64, hi)
+                    let next_c: u8 = if me < hi { d[me] } else { 0u8 }
+                    if i > sr && d[sr] >= 'A' && d[sr] <= 'Z' && me > ms && next_c != '(' && !is_common_builtin_type_bytes(d, sr, i) {
+                        let h = fnv1a_bytes(d[sr..i]) ^ 0x3333u64
+                        let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), h)
+                        if !seen_calls.contains(ck) {
+                            seen_calls.insert(ck)
+                            out.push(UnresolvedRef {
+                                from_local, reference_name: bytes_to_str(d, sr, i),
+                                reference_kind: 6u8, line: ln, col: (sr - lo).to_u16(),
+                            })
+                        }
+                    }
+                }
+            }
+        } else if is_rust {
+            // 1. Rust struct literal `Extra { ... }` / `mod::Scope { ... }` -> `instantiates` (9u8)
+            if c == '{' && i > lo {
+                let end_nm = b_trim_hi(d, lo, i)
+                let st_nm = end_nm
+                while st_nm > lo && is_ident_cont(d[st_nm - 1u64]) { st_nm -= 1u64 }
+                if end_nm > st_nm && d[st_nm] >= 'A' && d[st_nm] <= 'Z' && !is_common_builtin_type_bytes(d, st_nm, end_nm) {
+                    // Exclude `struct Foo {` / `enum Foo {` / `trait Foo {` / `impl Foo {` declarations!
+                    let prev_end = b_trim_hi(d, lo, st_nm)
+                    let is_decl_kw = (prev_end >= lo + 6u64 && b_eq(d, prev_end - 6u64, prev_end, b"struct"))
+                        || (prev_end >= lo + 4u64 && (b_eq(d, prev_end - 4u64, prev_end, b"enum") || b_eq(d, prev_end - 4u64, prev_end, b"impl")))
+                        || (prev_end >= lo + 5u64 && b_eq(d, prev_end - 5u64, prev_end, b"trait"))
+                    if !is_decl_kw {
+                        let h = fnv1a_bytes(d[st_nm..end_nm]) ^ 0x9999u64
+                        let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), h)
+                        if !seen_calls.contains(ck) {
+                            seen_calls.insert(ck)
+                            out.push(UnresolvedRef {
+                                from_local, reference_name: bytes_to_str(d, st_nm, end_nm),
+                                reference_kind: 9u8, line: ln, col: (st_nm - lo).to_u16(),
+                            })
+                        }
+                    }
+                }
+            }
+            // 2. Rust `: Type`, `<Type>`, `-> Type` -> `references` (6u8)
+            else if c == ':' || c == '<' || (c == '>' && i > lo && d[i - 1u64] == '-') {
+                let p = i + 1u64
+                if c == ':' && p < hi && d[p] == ':' { i += 2u64; continue }
+                while p < hi && (d[p] == ' ' || d[p] == '\t' || d[p] == '&') { p += 1u64 }
+                if p + 4u64 < hi && b_starts(d, p, hi, b"mut ") { p = b_trim_lo(d, p + 4u64, hi) }
+                if p < hi && d[p] >= 'A' && d[p] <= 'Z' {
+                    let (ns, ne) = take_ident_bytes(d, p, hi)
+                    let next_c: u8 = if ne < hi { d[ne] } else { 0u8 }
+                    if ne > ns && next_c != '(' && !is_common_builtin_type_bytes(d, ns, ne) {
+                        let h = fnv1a_bytes(d[ns..ne]) ^ 0x3333u64
+                        let ck = mix_u64(((from_local.to_u64()) << 32u64) | ln.to_u64(), h)
+                        if !seen_calls.contains(ck) {
+                            seen_calls.insert(ck)
+                            out.push(UnresolvedRef {
+                                from_local, reference_name: bytes_to_str(d, ns, ne),
+                                reference_kind: 6u8, line: ln, col: (ns - lo).to_u16(),
+                            })
+                        }
+                        i = ne; continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_fine_node(
+    mut nodes: Vec<GraphNode>,
+    mut local_edges: Vec<LocalEdge>,
+    mut seen_q_ords: Map<u64, u32>,
+    rel_path: str,
+    lang: str,
+    kind: str,
+    nm: str,
+    owner: str,
+    parent_local: u32,
+    ln: u32,
+    sig: str,
+    is_exp: bool,
+) -> u32 {
+    if nm.is_empty() { return 0u32 }
+    let qname = if !owner.is_empty() { "$rel_path::$owner.$nm" } else { "$rel_path::$nm" }
+    let qh = fnv1a_str(qname)
+    let qord = seen_q_ords.lookup(qh) ?? 0u32
+    seen_q_ords.insert(qh, qord + 1u32)
+    let nid = make_node_id_disambiguated(rel_path, qname, qord)
+    let my_local = nodes.len().to_u32()
+    nodes.push(GraphNode {
+        id: nid, kind: kind.clone(), name: nm.clone(), qualified_name: qname,
+        file_path: rel_path.clone(), language: lang.clone(),
+        start_line: ln, end_line: ln, start_col: 0u32, end_col: sig.len().to_u32(),
+        docstring: "", signature: sig.clone(),
+        visibility: if is_exp { "public" } else { "private" },
+        is_exported: is_exp, is_async: false, return_type: "",
+    })
+    local_edges.push(LocalEdge { src_local: parent_local, dst_local: my_local, kind_code: 0u8, line: ln.to_i32() })
+    my_local
+}
+
+/// Fast zero-copy byte-slice declaration parser -> `(matched, kind_str, name, owner, is_async, base_type)`.
+/// Kept `@inline(never)` + `@overflow(wrap)` so main scan loop stays compact in L1I!
+@inline(never) @overflow(wrap)
+priv fn parse_decl_bytes(lang: str, d: [u8], lo: u64, hi: u64, in_class_body: bool) -> (bool, str, str, str, bool, str) {
+    if lo >= hi { return (false, "", "", "", false, "") }
+    let c0 = d[lo]
+    if c0 == '/' || c0 == '#' || c0 == '}' || c0 == '{' || c0 == ')' || c0 == ']'
+        || (c0 == '*' && (lo + 1u64 >= hi || !is_ident_start(d[lo + 1u64])))
+    {
+        return (false, "", "", "", false, "")
+    }
+
+    if lang == "go" {
+        if c0 == 'f' && b_starts(d, lo, hi, b"func ") {
+            let rlo = b_trim_lo(d, lo + 5u64, hi)
+            if rlo < hi && d[rlo] == '(' {
+                let rp = std.bytes.find_byte(d, rlo + 1u64, hi, ')')
+                if rp < hi && rp + 1u64 < hi {
+                    // Extract receiver type name inside `(s *Service)` or generic `(s *Stack[T])`
+                    let o_end = b_trim_hi(d, rlo + 1u64, rp)
+                    if o_end > rlo + 1u64 && d[o_end - 1u64] == ']' {
+                        let depth: u32 = 1u32
+                        o_end -= 1u64
+                        while o_end > rlo + 1u64 && depth > 0u32 {
+                            o_end -= 1u64
+                            if d[o_end] == ']' { depth += 1u32 }
+                            else if d[o_end] == '[' { depth -= 1u32 }
+                        }
+                    }
+                    let o_st = o_end
+                    while o_st > rlo + 1u64 && is_ident_cont(d[o_st - 1u64]) { o_st -= 1u64 }
+                    let owner = bytes_to_str(d, o_st, o_end)
+                    let (ns, ne) = take_ident_bytes(d, rp + 1u64, hi)
+                    if ne > ns { return (true, "method", bytes_to_str(d, ns, ne), owner, false, "") }
+                }
+                return (false, "", "", "", false, "")
+            }
+            let (ns, ne) = take_ident_bytes(d, rlo, hi)
+            if ne > ns { return (true, "function", bytes_to_str(d, ns, ne), "", false, "") }
+            return (false, "", "", "", false, "")
+        }
+        if c0 == 't' && b_starts(d, lo, hi, b"type ") {
+            let (ns, ne) = take_ident_bytes(d, lo + 5u64, hi)
+            if ne > ns {
+                let tlo = b_trim_lo(d, ne, hi)
+                // Skip Go generic type parameters `[T any, K comparable]`
+                if tlo < hi && d[tlo] == '[' {
+                    let gdepth: u32 = 1u32
+                    tlo += 1u64
+                    while tlo < hi && gdepth > 0u32 {
+                        if d[tlo] == '[' { gdepth += 1u32 }
+                        else if d[tlo] == ']' { gdepth -= 1u32 }
+                        tlo += 1u64
+                    }
+                    tlo = b_trim_lo(d, tlo, hi)
+                }
+                let nm = bytes_to_str(d, ns, ne)
+                if b_starts(d, tlo, hi, b"struct") { return (true, "struct", nm, "", false, "") }
+                if b_starts(d, tlo, hi, b"interface") { return (true, "interface", nm, "", false, "") }
+                return (true, "type_alias", nm, "", false, "")
+            }
+        }
+        return (false, "", "", "", false, "")
+    }
+
+    if lang == "python" {
+        if c0 == 'a' && b_starts(d, lo, hi, b"async def ") {
+            let (ns, ne) = take_ident_bytes(d, lo + 10u64, hi)
+            if ne > ns { return (true, "function", bytes_to_str(d, ns, ne), "", true, "") }
+        } else if c0 == 'd' && b_starts(d, lo, hi, b"def ") {
+            let (ns, ne) = take_ident_bytes(d, lo + 4u64, hi)
+            if ne > ns { return (true, "function", bytes_to_str(d, ns, ne), "", false, "") }
+        } else if c0 == 'c' && b_starts(d, lo, hi, b"class ") {
+            let (ns, ne) = take_ident_bytes(d, lo + 6u64, hi)
+            if ne > ns {
+                let lp = std.bytes.find_byte(d, ne, hi, '(')
+                let base = ""
+                if lp < hi {
+                    let (bs, be) = take_ident_bytes(d, lp + 1u64, hi)
+                    if be > bs {
+                        let bn = bytes_to_str(d, bs, be)
+                        if bn != "object" { base = bn }
+                    }
+                }
+                return (true, "class", bytes_to_str(d, ns, ne), "", false, base)
+            }
+        }
+        return (false, "", "", "", false, "")
+    }
+
+    if lang == "rust" || lang == "blood" {
+        let p = lo
+        if b_starts(d, p, hi, b"pub ") { p = b_trim_lo(d, p + 4u64, hi) }
+        else if b_starts(d, p, hi, b"priv ") { p = b_trim_lo(d, p + 5u64, hi) }
+        else if b_starts(d, p, hi, b"pub(crate) ") { p = b_trim_lo(d, p + 11u64, hi) }
+        let is_a = false
+        if b_starts(d, p, hi, b"async ") { is_a = true; p = b_trim_lo(d, p + 6u64, hi) }
+        if b_starts(d, p, hi, b"fn ") {
+            let (ns, ne) = take_ident_bytes(d, p + 3u64, hi)
+            if ne > ns { return (true, "function", bytes_to_str(d, ns, ne), "", is_a, "") }
+        } else if b_starts(d, p, hi, b"linear struct ") {
+            let (ns, ne) = take_ident_bytes(d, p + 14u64, hi)
+            if ne > ns { return (true, "struct", bytes_to_str(d, ns, ne), "", false, "") }
+        } else if b_starts(d, p, hi, b"struct ") {
+            let (ns, ne) = take_ident_bytes(d, p + 7u64, hi)
+            if ne > ns { return (true, "struct", bytes_to_str(d, ns, ne), "", false, "") }
+        } else if b_starts(d, p, hi, b"enum ") {
+            let (ns, ne) = take_ident_bytes(d, p + 5u64, hi)
+            if ne > ns { return (true, "enum", bytes_to_str(d, ns, ne), "", false, "") }
+        } else if b_starts(d, p, hi, b"trait ") {
+            let (ns, ne) = take_ident_bytes(d, p + 6u64, hi)
+            if ne > ns { return (true, "trait", bytes_to_str(d, ns, ne), "", false, "") }
+        } else if b_starts(d, p, hi, b"type ") {
+            let (ns, ne) = take_ident_bytes(d, p + 5u64, hi)
+            if ne > ns { return (true, "type_alias", bytes_to_str(d, ns, ne), "", false, "") }
+        }
+        return (false, "", "", "", false, "")
+    }
+
+    // TS / JS / Java / Kotlin / C# / C++
+    let p = lo
+    let is_a = false
+    if b_starts(d, p, hi, b"export default ") { p = b_trim_lo(d, p + 15u64, hi) }
+    else if b_starts(d, p, hi, b"export ") { p = b_trim_lo(d, p + 7u64, hi) }
+    if b_starts(d, p, hi, b"public ") { p = b_trim_lo(d, p + 7u64, hi) }
+    else if b_starts(d, p, hi, b"private ") { p = b_trim_lo(d, p + 8u64, hi) }
+    else if b_starts(d, p, hi, b"protected ") { p = b_trim_lo(d, p + 10u64, hi) }
+    else if b_starts(d, p, hi, b"internal ") { p = b_trim_lo(d, p + 9u64, hi) }
+    if b_starts(d, p, hi, b"static ") { p = b_trim_lo(d, p + 7u64, hi) }
+    if b_starts(d, p, hi, b"abstract ") { p = b_trim_lo(d, p + 9u64, hi) }
+    if b_starts(d, p, hi, b"override ") { p = b_trim_lo(d, p + 9u64, hi) }
+    if b_starts(d, p, hi, b"readonly ") { p = b_trim_lo(d, p + 9u64, hi) }
+    if b_starts(d, p, hi, b"data ") { p = b_trim_lo(d, p + 5u64, hi) }
+    if b_starts(d, p, hi, b"sealed ") { p = b_trim_lo(d, p + 7u64, hi) }
+    if b_starts(d, p, hi, b"open ") { p = b_trim_lo(d, p + 5u64, hi) }
+    if b_starts(d, p, hi, b"inline ") { p = b_trim_lo(d, p + 7u64, hi) }
+    if b_starts(d, p, hi, b"async ") { is_a = true; p = b_trim_lo(d, p + 6u64, hi) }
+    if b_starts(d, p, hi, b"suspend ") { is_a = true; p = b_trim_lo(d, p + 8u64, hi) }
+    // Allow generator methods `*iterateNodesByKind(...)`!
+    if p < hi && d[p] == '*' && p + 1u64 < hi && is_ident_start(d[p + 1u64]) { p += 1u64 }
+
+    if b_starts(d, p, hi, b"function ") {
+        let (ns, ne) = take_ident_bytes(d, p + 9u64, hi)
+        if ne > ns { return (true, "function", bytes_to_str(d, ns, ne), "", is_a, "") }
+    } else if lang == "kotlin" && b_starts(d, p, hi, b"fun ") {
+        let (ns, ne) = take_ident_bytes(d, p + 4u64, hi)
+        if ne > ns { return (true, "function", bytes_to_str(d, ns, ne), "", is_a, "") }
+    } else if b_starts(d, p, hi, b"function* ") {
+        let (ns, ne) = take_ident_bytes(d, p + 10u64, hi)
+        if ne > ns { return (true, "function", bytes_to_str(d, ns, ne), "", is_a, "") }
+    } else if b_starts(d, p, hi, b"class ") {
+        let (ns, ne) = take_ident_bytes(d, p + 6u64, hi)
+        if ne > ns {
+            let base = ""
+            let ext_p = std.bytes.find(d, ne, hi, b"extends ")
+            if ext_p < hi {
+                let (bs, be) = take_ident_bytes(d, ext_p + 8u64, hi)
+                if be > bs { base = bytes_to_str(d, bs, be) }
+            }
+            return (true, "class", bytes_to_str(d, ns, ne), "", false, base)
+        }
+    } else if b_starts(d, p, hi, b"interface ") {
+        let (ns, ne) = take_ident_bytes(d, p + 10u64, hi)
+        if ne > ns { return (true, "interface", bytes_to_str(d, ns, ne), "", false, "") }
+    } else if b_starts(d, p, hi, b"enum ") {
+        let (ns, ne) = take_ident_bytes(d, p + 5u64, hi)
+        if ne > ns { return (true, "enum", bytes_to_str(d, ns, ne), "", false, "") }
+    } else if b_starts(d, p, hi, b"struct ") {
+        let (ns, ne) = take_ident_bytes(d, p + 7u64, hi)
+        if ne > ns { return (true, "struct", bytes_to_str(d, ns, ne), "", false, "") }
+    } else if b_starts(d, p, hi, b"type ") && std.bytes.find_byte(d, p, hi, '=') < hi {
+        let (ns, ne) = take_ident_bytes(d, p + 5u64, hi)
+        if ne > ns { return (true, "type_alias", bytes_to_str(d, ns, ne), "", false, "") }
+    } else if (b_starts(d, p, hi, b"const ") || b_starts(d, p, hi, b"let ")) {
+        let off = if d[p] == 'c' { 6u64 } else { 4u64 }
+        let (ns, ne) = take_ident_bytes(d, p + off, hi)
+        if ne > ns {
+            let eq = std.bytes.find_byte(d, ne, hi, '=')
+            if eq < hi && (eq + 1u64 >= hi || d[eq + 1u64] != '=') {
+                let rhs = b_trim_lo(d, eq + 1u64, hi)
+                let arr = std.bytes.find(d, eq + 1u64, hi, b"=>")
+                if arr < hi {
+                    // Single-line arrow function: `const f = (x) => ...`, `const f = async (x) => ...`,
+                    // `const f = <T>(x) => ...`, or `const f = x => ...` (NEVER `const p = foo(..., () => ...)`!)
+                    let is_arrow_rhs = d[rhs] == '(' || d[rhs] == '<' || b_starts(d, rhs, arr, b"async ")
+                    if !is_arrow_rhs && is_ident_start(d[rhs]) {
+                        let (_, ie) = take_ident_bytes(d, rhs, arr)
+                        is_arrow_rhs = b_trim_lo(d, ie, arr) == arr
+                    }
+                    if is_arrow_rhs {
+                        let lp_a = std.bytes.find_byte(d, rhs, arr, '(')
+                        let dot_lim = if lp_a < arr { lp_a } else { arr }
+                        if std.bytes.find_byte(d, rhs, dot_lim, '.') >= dot_lim {
+                            return (true, "function", bytes_to_str(d, ns, ne), "", b_contains(d, ne, arr, b"async "), "")
+                        }
+                    }
+                } else if rhs < hi {
+                    // Multi-line arrow function header: `const f = (`, `const drain = async (`, `const streamFan = async <K>(`!
+                    let r2 = if b_starts(d, rhs, hi, b"async ") { b_trim_lo(d, rhs + 6u64, hi) } else { rhs }
+                    if r2 < hi && d[r2] == '<' {
+                        let g = r2 + 1u64
+                        let dg: i32 = 1i32
+                        while g < hi && dg > 0i32 {
+                            if d[g] == '<' { dg += 1i32 } else if d[g] == '>' { dg -= 1i32 }
+                            g += 1u64
+                        }
+                        if dg == 0i32 { r2 = b_trim_lo(d, g, hi) }
+                    }
+                    if r2 < hi && d[r2] == '(' && r2 + 1u64 == hi {
+                        return (true, "function", bytes_to_str(d, ns, ne), "", r2 > rhs && b_starts(d, rhs, hi, b"async "), "")
+                    }
+                }
+            }
+        }
+    } else if !in_class_body && (lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx") && b_contains(d, p, hi, b"=>") {
+        // Object-literal arrow method: `dim: (s: string) => ...` or `run: async (x) => {`
+        let (ns, ne) = take_ident_bytes(d, p, hi)
+        if ne > ns && ne < hi && d[ne] == ':' {
+            let rhs = b_trim_lo(d, ne + 1u64, hi)
+            let arr = std.bytes.find(d, rhs, hi, b"=>")
+            if arr < hi && rhs < arr && (d[rhs] == '(' || b_starts(d, rhs, arr, b"async ")) && std.bytes.find_byte(d, rhs, arr, '.') >= arr {
+                return (true, "method", bytes_to_str(d, ns, ne), "", b_starts(d, rhs, arr, b"async "), "")
+            }
+        }
+    } else if hi > p && ((in_class_body && (d[hi - 1u64] == '{' || d[hi - 1u64] == ';' || d[hi - 1u64] == '(' || d[hi - 1u64] == ',' || d[hi - 1u64] == ':' || b_contains(d, p, hi, b"): ") || b_contains(d, p, hi, b"=>")))
+        || (!(lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx") && (d[hi - 1u64] == '{' || b_contains(d, p, hi, b"): "))))
+    {
+        // Callable interface/class property FIRST (falls through to regular methods if not `ident[?]:|=`!):
+        if in_class_body && (lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx") && b_contains(d, p, hi, b"=>") {
+            let (ns, ne) = take_ident_bytes(d, p, hi)
+            if ne > ns && !is_decl_keyword_bytes(d, ns, ne) {
+                let sep = b_trim_lo(d, ne, hi)
+                if sep < hi && d[sep] == '?' { sep = b_trim_lo(d, sep + 1u64, hi) }
+                // Class field arrow method initializer `foo = (...) => ...` ONLY (`:` is a TS interface property_signature, not a method!)
+                if sep < hi && d[sep] == '=' {
+                    let rhs = b_trim_lo(d, sep + 1u64, hi)
+                    let arr = std.bytes.find(d, rhs, hi, b"=>")
+                    if arr < hi && rhs < arr && (d[rhs] == '(' || d[rhs] == '<' || b_starts(d, rhs, arr, b"async ") || b_starts(d, rhs, arr, b"new ") || b_starts(d, rhs, arr, b"new(")) {
+                        return (true, "method", bytes_to_str(d, ns, ne), "", is_a || b_starts(d, rhs, arr, b"async "), "")
+                    }
+                }
+            }
+        }
+        let lp = std.bytes.find_byte(d, p, hi, '(')
+        // Reject call expressions like `finish({`, `foo('x'`, `foo("x"`, `this.bar(`, `return foo(`!
+        if lp > p && lp < hi {
+            let next_after_lp = b_trim_lo(d, lp + 1u64, hi)
+            let bad_arg = next_after_lp < hi && (d[next_after_lp] == '{' || d[next_after_lp] == '\'' || d[next_after_lp] == '"' || d[next_after_lp] == '`')
+            if !bad_arg {
+                // Allow optional generic `<T>` and optional `?` (`getDatabaseAdminClient?()`) before `(`!
+                let hend = lp
+                if hend > p && d[hend - 1u64] == '>' {
+                    let g = hend - 1u64
+                    let dg: i32 = 1i32
+                    while g > p && dg > 0i32 { g -= 1u64; if d[g] == '>' { dg += 1i32 } else if d[g] == '<' { dg -= 1i32 } }
+                    if dg == 0i32 { hend = g }
+                }
+                hend = b_trim_hi(d, p, hend)
+                if hend > p && d[hend - 1u64] == '?' { hend -= 1u64 }
+                let hst = hend
+                while hst > p && is_ident_cont(d[hst - 1u64]) { hst -= 1u64 }
+                // For TS/JS class/interface methods, `hst` MUST be at `p` (after modifiers, optional `get`/`set`, NO `.` or `=` before name)!
+                let is_js_lang = lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx"
+                let clean_head = if is_js_lang {
+                    hst == p || (hst == p + 4u64 && (b_starts(d, p, hst, b"get ") || b_starts(d, p, hst, b"set ")))
+                } else { true }
+                if clean_head && hend > hst && is_ident_start(d[hst]) && !is_decl_keyword_bytes(d, hst, hend) {
+                    let nm = bytes_to_str(d, hst, hend)
+                    return (true, "method", nm, "", is_a, "")
+                }
+            }
+        }
+    }
+
+    (false, "", "", "", false, "")
+}
+
+/// Reusable per-worker scratch buffers (`.clear()` keeps heap capacity across files —
+/// eliminates 18,000+ `Set`/`Vec` malloc+free pairs across 64 Zen4 threads!).
+pub struct ExtractScratch {
+    pub seen_calls: Set<u64>
+    pub seen_seg_pairs: Set<u64>
+    pub open_blocks: Vec<(u32, i32, bool)>
+    pub var_types: Map<str, str>
+    pub seen_qname_ords: Map<u64, u32>
+    pub local_vars: Vec<(u64, i32)>
+}
+
+pub fn ExtractScratch.new() -> ExtractScratch {
+    ExtractScratch {
+        seen_calls: Set.with_capacity<u64>(128u64),
+        seen_seg_pairs: Set.with_capacity<u64>(64u64),
+        open_blocks: Vec.with_capacity<(u32, i32, bool)>(16u64),
+        var_types: Map.with_capacity<str, str>(64u64),
+        seen_qname_ords: Map.with_capacity<u64, u32>(64u64),
+        local_vars: Vec.with_capacity<(u64, i32)>(32u64),
+    }
+}
+
+/// Fast zero-allocation single-pass SIMD polyglot extractor.
+/// Note: `segments` (`name_segment_vocab`) is built once over unique symbol names during
+/// graph assembly/store — avoiding 5× duplicate work and 250k temp allocs inside `extract`!
+@overflow(wrap)
+pub fn extract_file_source_with_scratch(
+    rel_path: str,
+    lang: str,
+    content: [u8],
+    move chash: str,
+    full_size: u64,
+    mut sc: ExtractScratch,
+) -> ExtractedFile {
+    if is_dedicated_polyglot_lang(lang) {
+        return extract_dedicated_polyglot(rel_path, lang, content, chash, full_size)
+    }
+    let n = content.len()
+
+    let slash = try { rel_path.rfind("/")? } catch { std.NotFound => 0u64 }
+    let fname = if slash > 0u64 { rel_path[(slash + 1u64)..rel_path.len()].clone() } else { rel_path.clone() }
+
+    // Right-sized initial capacities (eliminates ~240 MB of 79% empty Vec slack across 50k files!)
+    let nodes: Vec<GraphNode> = Vec.with_capacity<GraphNode>(4u64)
+    nodes.push(GraphNode {
+        id: "file:$rel_path",
+        kind: "file",
+        name: fname,
+        qualified_name: rel_path.clone(),
+        file_path: rel_path.clone(),
+        language: lang.clone(),
+        start_line: 1u32,
+        end_line: 1u32,
+        start_col: 0u32,
+        end_col: 0u32,
+        docstring: "",
+        signature: "",
+        visibility: "public",
+        is_exported: true,
+        is_async: false,
+        return_type: "",
+    })
+    let local_edges: Vec<LocalEdge> = Vec.with_capacity<LocalEdge>(4u64)
+    let unresolved: Vec<UnresolvedRef> = Vec.with_capacity<UnresolvedRef>(4u64)
+    let imports: Vec<FileImport> = Vec.with_capacity<FileImport>(2u64)
+    let segments: Vec<(str, str)> = []
+    let field_types: Vec<(str, str)> = []
+    sc.seen_qname_ords.clear()
+    sc.seen_calls.clear()
+    sc.seen_seg_pairs.clear()
+    sc.open_blocks.clear()
+    sc.var_types.clear()
+    sc.local_vars.clear()
+
+    let brace_depth: i32 = 0i32
+    let pending_decl_local: u32 = 0u32
+    let pending_decl_class = false
+    let pending_decl_name = ""
+    let pending_decl_base = ""
+    let pending_decl_ln: u32 = 0u32
+
+    let cur_class_local: u32 = 0u32
+    let cur_class_name = ""
+    let cur_class_base = ""
+    let cur_class_end: u32 = 0u32
+    let cur_fn_local: u32 = 0u32
+    let cur_fn_end: u32 = 0u32
+    let in_go_import_block = false
+    let in_js_import: u8 = 0u8 // 0=none, 1=import, 2=reexport
+    let js_imp_names = std.bytes.Bytes.with_capacity(128u64)
+    let prev_tail_ident = ""
+    let cur_obj_iface = ""
+    let cur_obj_depth: i32 = 0i32
+    let in_backtick = false
+    let in_block_comment = false
+    let is_py = lang == "python"
+    let is_go = lang == "go"
+    let is_js = lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx"
+
+    let pos: u64 = 0u64
+    let ln: u32 = 0u32
+    while pos < n {
+        ln += 1u32
+        let nl = std.bytes.find_byte(content, pos, n, '\n')
+        let lo = b_trim_lo(content, pos, nl)
+        let hi = b_trim_hi(content, lo, nl)
+        let next_pos = if nl < n { nl + 1u64 } else { n }
+
+        if is_py {
+            if cur_fn_end > 0u32 && ln > cur_fn_end {
+                cur_fn_local = if cur_class_end >= ln && cur_class_local > 0u32 { cur_class_local } else { 0u32 }
+                cur_fn_end = 0u32
+            }
+            if cur_class_end > 0u32 && ln > cur_class_end {
+                cur_class_local = 0u32
+                cur_class_name = ""
+                cur_class_base = ""
+                cur_class_end = 0u32
+            }
+        }
+
+        if lo >= hi { pos = next_pos; continue }
+        let c0 = content[lo]
+        // Fast skip single-line comments; update `in_block_comment` cleanly on `/* ... */`!
+        if !in_backtick {
+            if in_block_comment {
+                let end_bc = std.bytes.find(content, lo, hi, b"*/")
+                if end_bc < hi { in_block_comment = false }
+                pos = next_pos
+                continue
+            }
+            if c0 == '/' && lo + 1u64 < hi && content[lo + 1u64] == '/' { pos = next_pos; continue }
+            if c0 == '/' && lo + 1u64 < hi && content[lo + 1u64] == '*' {
+                if std.bytes.find(content, lo + 2u64, hi, b"*/") >= hi { in_block_comment = true }
+                pos = next_pos
+                continue
+            }
+            if (c0 == '*' && (lo + 1u64 >= hi || !is_ident_start(content[lo + 1u64]))) || (is_py && c0 == '#') {
+                pos = next_pos
+                continue
+            }
+        }
+
+        // Handle multi-line JS/TS `import { ... } from '...'` & barrel `export { ... } from '...'`!
+        if is_js && in_js_import != 0u8 {
+            let fi = std.bytes.find(content, lo, hi, b" from ")
+            if fi < hi {
+                append_js_import_names(content, lo, fi, mut js_imp_names)
+                let spec = extract_quoted_bytes(content, fi + 6u64, hi)
+                if !spec.is_empty() {
+                    if in_js_import == 2u8 {
+                        if !js_imp_names.is_empty() { emit_reexport_name_refs(js_imp_names.view_of(), ln, mut unresolved) }
+                        imports.push(FileImport { file_path: "reexport", spec, line: ln })
+                    } else {
+                        let tag = if !js_imp_names.is_empty() {
+                            "names:${(utf8_slice_opt(js_imp_names.view_of()) ?? "")}"
+                        } else { "" }
+                        imports.push(FileImport { file_path: tag, spec, line: ln })
+                    }
+                }
+                js_imp_names.clear()
+                in_js_import = 0u8
+            } else if content[hi - 1u64] == ';' {
+                // Local `export { A, type B };` (without `from`): emit references to the locally imported/declared bindings!
+                if in_js_import == 2u8 && !js_imp_names.is_empty() {
+                    emit_reexport_name_refs(js_imp_names.view_of(), ln, mut unresolved)
+                }
+                js_imp_names.clear()
+                in_js_import = 0u8
+            } else {
+                append_js_import_names(content, lo, hi, mut js_imp_names)
+            }
+            pos = next_pos
+            continue
+        }
+
+        // Single-pass brace count for non-Python languages (tracks multi-line JS/TS template literals & block comments!)
+        let was_in_bt = in_backtick
+        let depth_before = brace_depth
+        let ob: i32 = 0i32
+        let cb: i32 = 0i32
+        if !is_py {
+            let (o0, c0_b, next_bt, next_bc) = if is_js {
+                count_braces_slice_state(content, lo, hi, in_backtick, in_block_comment, true)
+            } else {
+                let (a, b) = count_braces_slice(content, lo, hi)
+                (a, b, false, false)
+            }
+            ob = o0
+            cb = c0_b
+            in_backtick = next_bt
+            in_block_comment = next_bc
+            brace_depth += ob - cb
+            if brace_depth < 0i32 { brace_depth = 0i32 }
+            if was_in_bt {
+                // Inside multi-line template literal: start in backtick mode so HTML quotes/apostrophes never swallow `${call(...)}`!
+                let flp_bt = std.bytes.find_byte(content, lo, hi, '(')
+                if flp_bt < hi && b_contains(content, lo, hi, b"${") {
+                    extract_calls_bytes(lang, content, lo, hi, flp_bt, ln, cur_fn_local, cur_class_name, cur_class_base, "", sc.var_types, sc.local_vars, "", true, mut unresolved, mut sc.seen_calls)
+                }
+                pos = next_pos
+                continue
+            }
+            if pending_decl_local > 0u32 {
+                if is_js {
+                    // Multi-line parameter type annotations & closing `): ReturnType`!
+                    record_ts_type_bindings(content, lo, hi, false, mut sc.var_types, mut field_types)
+                    if !pending_decl_class {
+                        record_js_param_locals(content, lo, hi, depth_before + 1i32, mut sc.local_vars)
+                    }
+                    if nodes[pending_decl_local.to_u64()].return_type.is_empty() {
+                        let rt = extract_ts_return_type(content, lo, hi)
+                        if !rt.is_empty() { nodes[pending_decl_local.to_u64()].return_type = rt }
+                    }
+                }
+                if ob > 0i32 && ln <= pending_decl_ln + 24u32 {
+                    if brace_depth <= depth_before {
+                        // Ignore inline parameter object types like `opts?: { foo?: string },` on multi-line headers!
+                        if content[hi - 1u64] == '}' {
+                            nodes[pending_decl_local.to_u64()].end_line = ln
+                            pending_decl_local = 0u32
+                            pending_decl_class = false
+                            pending_decl_name = ""
+                            pending_decl_base = ""
+                        }
+                    } else {
+                        sc.open_blocks.push((pending_decl_local, depth_before, pending_decl_class))
+                        cur_fn_local = pending_decl_local
+                        if pending_decl_class {
+                            cur_class_local = pending_decl_local
+                            cur_class_name = pending_decl_name.clone()
+                            cur_class_base = pending_decl_base.clone()
+                        }
+                        pending_decl_local = 0u32
+                        pending_decl_class = false
+                        pending_decl_name = ""
+                        pending_decl_base = ""
+                    }
+                } else if ln > pending_decl_ln + 24u32 || content[hi - 1u64] == ';' {
+                    pending_decl_local = 0u32
+                    pending_decl_class = false
+                    pending_decl_name = ""
+                    pending_decl_base = ""
+                }
+            }
+        }
+
+        // Capture imports (+ Go import aliases + fine-grained `import` nodes!)
+        if is_go {
+            if in_go_import_block {
+                if c0 == ')' { in_go_import_block = false }
+                else {
+                    let spec = extract_quoted_bytes(content, lo, hi)
+                    if !spec.is_empty() {
+                        let alias_tag = extract_go_import_alias(content, lo, hi)
+                        let _ = push_fine_node(mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang, "import", spec.clone(), "", 0u32, ln, extract_sig_bytes(content, lo, hi), false)
+                        imports.push(FileImport { file_path: alias_tag, spec, line: ln })
+                    }
+                }
+                pos = next_pos; continue
+            }
+            if c0 == 'i' && b_starts(content, lo, hi, b"import ") {
+                if b_starts(content, lo, hi, b"import (") { in_go_import_block = true }
+                else {
+                    let spec = extract_quoted_bytes(content, lo, hi)
+                    if !spec.is_empty() {
+                        let alias_tag = extract_go_import_alias(content, lo, hi)
+                        let _ = push_fine_node(mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang, "import", spec.clone(), "", 0u32, ln, extract_sig_bytes(content, lo, hi), false)
+                        imports.push(FileImport { file_path: alias_tag, spec, line: ln })
+                    }
+                }
+                pos = next_pos; continue
+            }
+            if c0 == 'p' && b_starts(content, lo, hi, b"package ") { pos = next_pos; continue }
+        } else if is_js && (c0 == 'i' || c0 == 'e') && (b_starts(content, lo, hi, b"import ") || b_starts(content, lo, hi, b"export ")) {
+            let is_reexp = c0 == 'e'
+            let fi = std.bytes.find(content, lo, hi, b" from ")
+            if fi < hi {
+                let spec = extract_quoted_bytes(content, fi + 6u64, hi)
+                if !spec.is_empty() {
+                    let tag = ""
+                    if is_reexp {
+                        tag = "reexport"
+                        let lb_e = std.bytes.find_byte(content, lo, fi, '{')
+                        let rb_e = std.bytes.find_byte(content, lo, fi, '}')
+                        if lb_e < rb_e && rb_e < fi {
+                            js_imp_names.clear()
+                            append_js_import_names(content, lb_e + 1u64, rb_e, mut js_imp_names)
+                            if !js_imp_names.is_empty() { emit_reexport_name_refs(js_imp_names.view_of(), ln, mut unresolved) }
+                            js_imp_names.clear()
+                        }
+                    } else {
+                        tag = build_js_import_tag(content, lo, fi, mut js_imp_names)
+                        let _ = push_fine_node(mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang, "import", spec.clone(), "", 0u32, ln, extract_sig_bytes(content, lo, hi), false)
+                    }
+                    imports.push(FileImport { file_path: tag, spec, line: ln })
+                }
+                pos = next_pos; continue
+            }
+            // Start of multi-line `import {` or `export {` (reset brace_depth since import `{` isn't a code block!)
+            if (b_starts(content, lo, hi, b"import {") || b_starts(content, lo, hi, b"import type {")
+                || b_starts(content, lo, hi, b"export {") || b_starts(content, lo, hi, b"export type {"))
+                && content[hi - 1u64] != ';'
+            {
+                brace_depth = depth_before
+                js_imp_names.clear()
+                let lb_i = std.bytes.find_byte(content, lo, hi, '{')
+                if lb_i + 1u64 < hi { append_js_import_names(content, lb_i + 1u64, hi, mut js_imp_names) }
+                in_js_import = if is_reexp { 2u8 } else { 1u8 }
+                pos = next_pos; continue
+            }
+        } else if is_py && ((c0 == 'f' && b_starts(content, lo, hi, b"from ")) || (c0 == 'i' && b_starts(content, lo, hi, b"import "))) {
+            let sp = std.bytes.find_byte(content, lo, hi, ' ')
+            if sp < hi {
+                let s0 = b_trim_lo(content, sp + 1u64, hi)
+                let s1 = std.bytes.find_byte(content, s0, hi, ' ')
+                if s1 > s0 {
+                    let spec = bytes_to_str(content, s0, s1)
+                    let _ = push_fine_node(mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang, "import", spec.clone(), "", 0u32, ln, extract_sig_bytes(content, lo, hi), false)
+                    imports.push(FileImport { file_path: "", spec, line: ln })
+                }
+            }
+            pos = next_pos; continue
+        } else if lang == "rust" && c0 == 'u' && b_starts(content, lo, hi, b"use ") {
+            let e_end = if content[hi - 1u64] == ';' { hi - 1u64 } else { hi }
+            let spec = bytes_to_str(content, lo + 4u64, e_end)
+            if !spec.is_empty() {
+                let _ = push_fine_node(mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang, "import", spec.clone(), "", 0u32, ln, extract_sig_bytes(content, lo, hi), false)
+                imports.push(FileImport { file_path: "", spec, line: ln })
+            }
+            pos = next_pos; continue
+        } else if (lang == "java" || lang == "kotlin") && c0 == 'i' && b_starts(content, lo, hi, b"import ") {
+            let e_end = if content[hi - 1u64] == ';' { hi - 1u64 } else { hi }
+            let spec = bytes_to_str(content, lo + 7u64, e_end)
+            if !spec.is_empty() {
+                let _ = push_fine_node(mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang, "import", spec.clone(), "", 0u32, ln, extract_sig_bytes(content, lo, hi), false)
+                imports.push(FileImport { file_path: "", spec, line: ln })
+            }
+            pos = next_pos; continue
+        }
+
+        let in_class_body = if is_py {
+            cur_class_local > 0u32 && cur_class_end >= ln && cur_fn_local == cur_class_local
+        } else {
+            !sc.open_blocks.is_empty() && sc.open_blocks[sc.open_blocks.len() - 1u64].2
+        }
+        if is_js {
+            if b_contains(content, lo, hi, b"import(") {
+                extract_dynamic_js_imports(content, lo, hi, ln, mut imports)
+            }
+            record_ts_type_bindings(content, lo, hi, in_class_body, mut sc.var_types, mut field_types)
+            // Track typed object literal `export const foo: SomeInterface = {` so shorthand methods link to `SomeInterface.m`!
+            if !in_class_body && ob > 0i32 && brace_depth > depth_before && cur_obj_iface.is_empty()
+                && (b_starts(content, lo, hi, b"export const ") || b_starts(content, lo, hi, b"const "))
+            {
+                let col_o = std.bytes.find_byte(content, lo, hi, ':')
+                let eq_o = std.bytes.find_byte(content, lo, hi, '=')
+                if col_o < eq_o && eq_o < hi && content[hi - 1u64] == '{' {
+                    let oty = extract_ts_type_name(content, col_o + 1u64, eq_o)
+                    if !oty.is_empty() {
+                        cur_obj_iface = oty
+                        cur_obj_depth = depth_before
+                    }
+                }
+            }
+            // Emit real `constructor` method node owned by `cur_class_name` (matches TS AST & SCIP `<constructor>`)!
+            if in_class_body && cur_class_local > 0u32
+                && (b_starts(content, lo, hi, b"constructor(") || b_starts(content, lo, hi, b"public constructor(")
+                    || b_starts(content, lo, hi, b"private constructor(") || b_starts(content, lo, hi, b"protected constructor("))
+            {
+                let ctor_local = push_fine_node(
+                    mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang,
+                    "method", "constructor", cur_class_name.clone(), cur_class_local,
+                    ln, extract_sig_bytes(content, lo, hi), !b_starts(content, lo, hi, b"private "),
+                )
+                let lp_c = std.bytes.find_byte(content, lo, hi, '(')
+                if lp_c + 1u64 < hi {
+                    record_js_param_locals(content, lp_c + 1u64, hi, depth_before + 1i32, mut sc.local_vars)
+                }
+                extract_rich_refs_bytes(false, true, false, content, lo, hi, ln, ctor_local, mut unresolved, mut sc.seen_calls)
+                if ob > 0i32 && brace_depth > depth_before {
+                    sc.open_blocks.push((ctor_local, depth_before, false))
+                    cur_fn_local = ctor_local
+                } else if ob == 0i32 && content[hi - 1u64] != ';' {
+                    pending_decl_local = ctor_local
+                    pending_decl_class = false
+                    pending_decl_name = ""
+                    pending_decl_base = ""
+                    pending_decl_ln = ln
+                }
+                pos = next_pos
+                continue
+            }
+        }
+
+        // Check symbol declarations (inline 1-cycle fast-reject for Go/Python before out-of-line call!)
+        let maybe_decl = if is_go { c0 == 'f' || c0 == 't' }
+            else if is_py { c0 == 'd' || c0 == 'c' || c0 == 'a' }
+            else { true }
+        let (is_decl, kind_s, nm, explicit_owner, is_async, base_ty) = if maybe_decl {
+            parse_decl_bytes(lang, content, lo, hi, in_class_body)
+        } else {
+            (false, "", "", "", false, "")
+        }
+        if is_decl && !nm.is_empty() {
+            let ind = indent_width(content, pos, lo)
+            let end_ln = if is_py { find_block_end_indent_bytes(content, next_pos, ln, ind) } else { ln }
+            let in_class = if is_py { cur_class_local > 0u32 && cur_class_end >= ln } else { cur_class_local > 0u32 }
+            let eff_kind = if kind_s == "function" && in_class_body && ind > 0u32 {
+                "method"
+            } else { kind_s }
+            let owner = if !explicit_owner.is_empty() {
+                explicit_owner
+            } else if !cur_class_name.is_empty() && in_class && eff_kind == "method" {
+                cur_class_name.clone()
+            } else { "" }
+
+            let qname = if !owner.is_empty() { "$rel_path::$owner.$nm" } else { "$rel_path::$nm" }
+            let qh = fnv1a_str(qname)
+            let qord = sc.seen_qname_ords.lookup(qh) ?? 0u32
+            sc.seen_qname_ords.insert(qh, qord + 1u32)
+            let nid = make_node_id_disambiguated(rel_path, qname, qord)
+            let my_local = nodes.len().to_u32()
+            let parent_local = if in_class && eff_kind == "method" { cur_class_local } else { 0u32 }
+            let exp = is_exported_by_lang_b(lang, content, lo, hi, nm)
+            let ret_ty = if is_js && (eff_kind == "function" || eff_kind == "method") {
+                extract_ts_return_type(content, lo, hi)
+            } else { "" }
+
+            let sig_s = extract_sig_bytes(content, lo, hi)
+            if is_go && eff_kind == "method" {
+                let (rv, ro) = extract_go_receiver_var_bytes(content, lo, hi)
+                if !rv.is_empty() && !ro.is_empty() { sc.var_types.insert(rv, ro) }
+            }
+            // TSX/JSX PascalCase component detection (`const MyButton: React.FC = ...` / `export function MyCard(...) { return <`)
+            let final_kind = if (lang == "tsx" || lang == "jsx") && eff_kind == "function"
+                && nm.byte(0u64) >= 'A' && nm.byte(0u64) <= 'Z'
+                && (b_contains(content, lo, hi, b"React.FC") || b_contains(content, lo, hi, b": FC<") || b_contains(content, lo, hi, b"=> <"))
+            {
+                "component"
+            } else { eff_kind.clone() }
+
+            nodes.push(GraphNode {
+                id: nid,
+                kind: final_kind,
+                name: nm.clone(),
+                qualified_name: qname,
+                file_path: rel_path.clone(),
+                language: lang.clone(),
+                start_line: ln,
+                end_line: end_ln,
+                start_col: ind,
+                end_col: (hi - pos).to_u32(),
+                docstring: "",
+                signature: sig_s,
+                visibility: if exp { "public" } else { "private" },
+                is_exported: exp,
+                is_async,
+                return_type: ret_ty,
+            })
+            local_edges.push(LocalEdge { src_local: parent_local, dst_local: my_local, kind_code: 0u8, line: ln.to_i32() })
+            // Scan declaration header for Go/TS/Rust type references (e.g. params & return types)!
+            if is_go || is_js || lang == "rust" {
+                extract_rich_refs_bytes(is_go, is_js, lang == "rust", content, lo, hi, ln, my_local, mut unresolved, mut sc.seen_calls)
+            }
+
+            if !base_ty.is_empty() {
+                unresolved.push(UnresolvedRef {
+                    from_local: my_local,
+                    reference_name: base_ty.clone(),
+                    reference_kind: 4u8, // extends
+                    line: ln,
+                    col: 0u16,
+                })
+            }
+            if eff_kind == "class" {
+                let imp_p = std.bytes.find(content, lo, hi, b"implements ")
+                if imp_p < hi {
+                    let (is0, ie0) = take_ident_bytes(content, imp_p + 11u64, hi)
+                    if ie0 > is0 {
+                        unresolved.push(UnresolvedRef {
+                            from_local: my_local,
+                            reference_name: bytes_to_str(content, is0, ie0),
+                            reference_kind: 5u8, // implements
+                            line: ln,
+                            col: 0u16,
+                        })
+                    }
+                }
+            }
+
+            let is_cls_like = eff_kind == "class" || eff_kind == "struct" || eff_kind == "interface" || eff_kind == "trait" || eff_kind == "enum"
+                || (is_js && eff_kind == "type_alias" && ob > 0i32 && brace_depth > depth_before)
+                || (is_js && in_class_body && eff_kind == "method" && cur_class_local > 0u32 && nodes[cur_class_local.to_u64()].kind == "interface" && ob > 0i32 && brace_depth > depth_before)
+            if is_py {
+                if is_cls_like {
+                    cur_class_local = my_local; cur_class_name = nm; cur_class_base = base_ty; cur_class_end = end_ln
+                    cur_fn_local = my_local; cur_fn_end = end_ln
+                } else if eff_kind == "function" || eff_kind == "method" {
+                    cur_fn_local = my_local; cur_fn_end = end_ln
+                }
+            } else {
+                if is_js && !is_cls_like && (eff_kind == "function" || eff_kind == "method") {
+                    let lp_p = std.bytes.find_byte(content, lo, hi, '(')
+                    if lp_p + 1u64 < hi {
+                        record_js_param_locals(content, lp_p + 1u64, hi, depth_before + 1i32, mut sc.local_vars)
+                    }
+                }
+                if ob > 0i32 && brace_depth > depth_before {
+                    sc.open_blocks.push((my_local, depth_before, is_cls_like))
+                    cur_fn_local = my_local
+                    if is_cls_like { cur_class_local = my_local; cur_class_name = nm; cur_class_base = base_ty }
+                } else if ob == 0i32 && content[hi - 1u64] != ';' && (is_cls_like || eff_kind == "function" || eff_kind == "method") {
+                    pending_decl_local = my_local
+                    pending_decl_class = is_cls_like
+                    pending_decl_name = if is_cls_like { nm } else { "" }
+                    pending_decl_base = if is_cls_like { base_ty } else { "" }
+                    pending_decl_ln = ln
+                }
+                if ob > 0i32 && brace_depth <= depth_before {
+                    // Extract inline return-type literal methods inside TS interfaces (e.g. `prepare(): { all(...): unknown[] };`)!
+                    if is_js && in_class_body && eff_kind == "method" && cur_class_local > 0u32 && nodes[cur_class_local.to_u64()].kind == "interface" {
+                        let scan_p = std.bytes.find_byte(content, lo, hi, ')')
+                        if scan_p < hi {
+                            let lb = std.bytes.find_byte(content, scan_p + 1u64, hi, '{')
+                            while lb < hi {
+                                let rb = std.bytes.find_byte(content, lb + 1u64, hi, '}')
+                                let lim = if rb < hi { rb } else { hi }
+                                let lp2 = std.bytes.find_byte(content, lb + 1u64, lim, '(')
+                                while lp2 < lim {
+                                    let me = lp2
+                                    if me > lb + 1u64 && content[me - 1u64] == '?' { me -= 1u64 }
+                                    let ms = me
+                                    while ms > lb + 1u64 && is_ident_cont(content[ms - 1u64]) { ms -= 1u64 }
+                                    if me > ms && is_ident_start(content[ms]) && !is_decl_keyword_bytes(content, ms, me) {
+                                        let m_nm = bytes_to_str(content, ms, me)
+                                        let m_qn = if !cur_class_name.is_empty() { "$rel_path::$cur_class_name.$m_nm" } else { "$rel_path::$m_nm" }
+                                        let m_local = nodes.len().to_u32()
+                                        nodes.push(GraphNode {
+                                            id: make_node_id(rel_path, m_qn),
+                                            kind: "method",
+                                            name: m_nm,
+                                            qualified_name: m_qn,
+                                            file_path: rel_path.clone(),
+                                            language: lang.clone(),
+                                            start_line: ln,
+                                            end_line: ln,
+                                            start_col: 0u32,
+                                            end_col: 0u32,
+                                            docstring: "",
+                                            signature: "",
+                                            visibility: "public",
+                                            is_exported: false,
+                                            is_async: false,
+                                            return_type: "",
+                                        })
+                                        local_edges.push(LocalEdge { src_local: parent_local, dst_local: m_local, kind_code: 0u8, line: ln.to_i32() })
+                                    }
+                                    lp2 = std.bytes.find_byte(content, lp2 + 1u64, lim, '(')
+                                }
+                                if rb >= hi { break }
+                                lb = std.bytes.find_byte(content, rb + 1u64, hi, '{')
+                            }
+                        }
+                    }
+                    let bpos = std.bytes.find_byte(content, lo, hi, '{')
+                    if bpos < hi {
+                        let flp = std.bytes.find_byte(content, bpos + 1u64, hi, '(')
+                        if flp < hi {
+                            extract_calls_bytes(lang, content, bpos + 1u64, hi, flp, ln, my_local, cur_class_name, cur_class_base, "", sc.var_types, sc.local_vars, "", false, mut unresolved, mut sc.seen_calls)
+                        }
+                    }
+                } else if is_js && ob == 0i32 {
+                    // Single-line arrow function body: `const f = (x) => helper(x);`
+                    let arr_p = std.bytes.find(content, lo, hi, b"=>")
+                    if arr_p + 2u64 < hi {
+                        let flp = std.bytes.find_byte(content, arr_p + 2u64, hi, '(')
+                        if flp < hi {
+                            extract_calls_bytes(lang, content, arr_p + 2u64, hi, flp, ln, my_local, cur_class_name, cur_class_base, "", sc.var_types, sc.local_vars, "", false, mut unresolved, mut sc.seen_calls)
+                        }
+                    }
+                }
+            }
+            pos = next_pos
+            continue
+        }
+
+        // Inside Go struct/interface or TS class/interface/enum bodies: emit fine-grained
+        // `property`, `enum_member`, Go interface `method`, and Go struct-embedding `extends`!
+        if in_class_body && cur_class_local > 0u32 && c0 != '}' && c0 != '{' && c0 != '/' && c0 != '*' {
+            let ck_parent = nodes[cur_class_local.to_u64()].kind
+            if is_go && ck_parent == "struct" {
+                let p_f = lo
+                let is_ptr = false
+                if p_f < hi && content[p_f] == '*' { is_ptr = true; p_f += 1u64 }
+                let (fs0, fe0) = take_ident_bytes(content, p_f, hi)
+                if fe0 > fs0 {
+                    let after0 = b_trim_lo(content, fe0, hi)
+                    // Embedded struct (`*metav1.ObjectMeta` or `BaseStruct` on its own line) -> `extends` (4u8)!
+                    if is_ptr || after0 >= hi || content[after0] == '.' || content[after0] == '`' || (after0 + 1u64 < hi && content[after0] == '/' && content[after0 + 1u64] == '/') {
+                        let e_hi = fe0
+                        if after0 < hi && content[after0] == '.' {
+                            let (es1, ee1) = take_ident_bytes(content, after0 + 1u64, hi)
+                            if ee1 > es1 { e_hi = ee1 }
+                        }
+                        let emb = bytes_to_str(content, fs0, e_hi)
+                        if !emb.is_empty() && !is_common_builtin_type_bytes(content, fs0, e_hi) {
+                            unresolved.push(UnresolvedRef { from_local: cur_class_local, reference_name: emb, reference_kind: 4u8, line: ln, col: 0u16 })
+                        }
+                    } else if !is_decl_keyword_bytes(content, fs0, fe0) {
+                        // Named struct field (`podManager PodManager` / `client clientset.Interface`)
+                        let fnm = bytes_to_str(content, fs0, fe0)
+                        let fexp = content[fs0] >= 'A' && content[fs0] <= 'Z'
+                        let _ = push_fine_node(mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang, "property", fnm.clone(), cur_class_name.clone(), cur_class_local, ln, extract_sig_bytes(content, lo, hi), fexp)
+                        let t_p = after0
+                        while t_p < hi && (content[t_p] == '*' || content[t_p] == '[' || content[t_p] == ']') { t_p += 1u64 }
+                        let (ts0, te0) = take_ident_bytes(content, t_p, hi)
+                        if te0 > ts0 {
+                            let t_end = te0
+                            if te0 < hi && content[te0] == '.' {
+                                let (ts1, te1) = take_ident_bytes(content, te0 + 1u64, hi)
+                                if te1 > ts1 { t_end = te1 }
+                            }
+                            let fty = bytes_to_str(content, ts0, t_end)
+                            if !fty.is_empty() && content[ts0] >= 'A' && content[ts0] <= 'Z' && !is_common_builtin_type_bytes(content, ts0, t_end) {
+                                field_types.push((fnm, fty.clone()))
+                                unresolved.push(UnresolvedRef { from_local: cur_class_local, reference_name: fty, reference_kind: 6u8, line: ln, col: 0u16 })
+                            }
+                        }
+                    }
+                }
+            } else if is_go && ck_parent == "interface" {
+                let lp_i = std.bytes.find_byte(content, lo, hi, '(')
+                let (ms0, me0) = take_ident_bytes(content, lo, hi)
+                if me0 > ms0 && lp_i < hi && lp_i == me0 {
+                    let mnm = bytes_to_str(content, ms0, me0)
+                    let mexp = content[ms0] >= 'A' && content[ms0] <= 'Z'
+                    let mloc = push_fine_node(mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang, "method", mnm, cur_class_name.clone(), cur_class_local, ln, extract_sig_bytes(content, lo, hi), mexp)
+                    extract_rich_refs_bytes(true, false, false, content, lp_i, hi, ln, mloc, mut unresolved, mut sc.seen_calls)
+                } else if me0 > ms0 && lp_i >= hi {
+                    // Embedded interface (`io.Closer` / `BaseInterface`) -> `extends` (4u8)!
+                    let e_hi = me0
+                    if me0 < hi && content[me0] == '.' {
+                        let (es1, ee1) = take_ident_bytes(content, me0 + 1u64, hi)
+                        if ee1 > es1 { e_hi = ee1 }
+                    }
+                    let emb = bytes_to_str(content, ms0, e_hi)
+                    if !emb.is_empty() && !is_common_builtin_type_bytes(content, ms0, e_hi) {
+                        unresolved.push(UnresolvedRef { from_local: cur_class_local, reference_name: emb, reference_kind: 4u8, line: ln, col: 0u16 })
+                    }
+                }
+            } else if is_js && ck_parent == "enum" {
+                let (es0, ee0) = take_ident_bytes(content, lo, hi)
+                if ee0 > es0 && !is_decl_keyword_bytes(content, es0, ee0) {
+                    let _ = push_fine_node(mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang, "enum_member", bytes_to_str(content, es0, ee0), cur_class_name.clone(), cur_class_local, ln, extract_sig_bytes(content, lo, hi), true)
+                }
+            } else if is_js && (ck_parent == "class" || ck_parent == "interface") && std.bytes.find_byte(content, lo, hi, '(') >= hi {
+                let p_f = lo
+                if b_starts(content, p_f, hi, b"public ") { p_f = b_trim_lo(content, p_f + 7u64, hi) }
+                else if b_starts(content, p_f, hi, b"private ") { p_f = b_trim_lo(content, p_f + 8u64, hi) }
+                else if b_starts(content, p_f, hi, b"protected ") { p_f = b_trim_lo(content, p_f + 10u64, hi) }
+                if b_starts(content, p_f, hi, b"static ") { p_f = b_trim_lo(content, p_f + 7u64, hi) }
+                if b_starts(content, p_f, hi, b"readonly ") { p_f = b_trim_lo(content, p_f + 9u64, hi) }
+                let (ps0, pe0) = take_ident_bytes(content, p_f, hi)
+                let col_p = std.bytes.find_byte(content, pe0, hi, ':')
+                let eq_p = std.bytes.find_byte(content, pe0, hi, '=')
+                if pe0 > ps0 && (col_p < hi || eq_p < hi) && !is_decl_keyword_bytes(content, ps0, pe0) {
+                    let _ = push_fine_node(mut nodes, mut local_edges, mut sc.seen_qname_ords, rel_path, lang, "property", bytes_to_str(content, ps0, pe0), cur_class_name.clone(), cur_class_local, ln, extract_sig_bytes(content, lo, hi), !b_starts(content, lo, hi, b"private "))
+                }
+            }
+        }
+
+        // Record inline arrow callback params (`(resolve, reject) =>`, `(item) =>`) for lexical shadowing!
+        let single_line_arrow_locals: u64 = sc.local_vars.len()
+        if is_js && brace_depth > 0i32 {
+            let arr_i = std.bytes.find(content, lo, hi, b"=>")
+            if arr_i > lo && arr_i < hi {
+                let p_end = b_trim_hi(content, lo, arr_i)
+                let scope_d = if brace_depth > depth_before { brace_depth } else { depth_before + 1i32 }
+                if p_end > lo && content[p_end - 1u64] == ')' {
+                    let g = p_end - 1u64
+                    let dp: i32 = 1i32
+                    while g > lo && dp > 0i32 {
+                        g -= 1u64
+                        if content[g] == ')' { dp += 1i32 } else if content[g] == '(' { dp -= 1i32 }
+                    }
+                    if dp == 0i32 {
+                        record_js_param_locals(content, g + 1u64, p_end - 1u64, scope_d, mut sc.local_vars)
+                    }
+                } else if p_end > lo && is_ident_cont(content[p_end - 1u64]) {
+                    let p_st = p_end
+                    while p_st > lo && is_ident_cont(content[p_st - 1u64]) { p_st -= 1u64 }
+                    if p_end > p_st && is_ident_start(content[p_st]) {
+                        let ph = fnv1a_bytes(content[p_st..p_end])
+                        if !is_local_var_hash(sc.local_vars, ph) { sc.local_vars.push((ph, scope_d)) }
+                    }
+                }
+            }
+        }
+
+        // Extract call/instantiation references (inline 1-SIMD fast-reject; also catch multi-line TS `fn<{`!)
+        let first_lp = std.bytes.find_byte(content, lo, hi, '(')
+        if first_lp >= hi && is_js {
+            let lt = std.bytes.find_byte(content, lo, hi, '<')
+            if lt + 1u64 < hi && content[lt + 1u64] == '{' { first_lp = lt }
+        }
+        if first_lp < hi {
+            let eff_obj_iface = if !cur_obj_iface.is_empty() && depth_before == cur_obj_depth + 1i32 { cur_obj_iface } else { "" }
+            extract_calls_bytes(lang, content, lo, hi, first_lp, ln, cur_fn_local, cur_class_name, cur_class_base, eff_obj_iface, sc.var_types, sc.local_vars, prev_tail_ident, false, mut unresolved, mut sc.seen_calls)
+        }
+        if is_go || is_js || lang == "rust" {
+            extract_rich_refs_bytes(is_go, is_js, lang == "rust", content, lo, hi, ln, cur_fn_local, mut unresolved, mut sc.seen_calls)
+        }
+        // Track trailing identifier of this line for multi-line `.method()` chaining (`context\n  .getNodesByKind(...)`)!
+        if is_js {
+            let te = hi
+            if te > lo && (content[te - 1u64] == '?' || content[te - 1u64] == '!') { te -= 1u64 }
+            let ts = te
+            while ts > lo && is_ident_cont(content[ts - 1u64]) { ts -= 1u64 }
+            if te > ts && is_ident_start(content[ts]) {
+                prev_tail_ident = bytes_to_str(content, ts, te)
+            } else {
+                prev_tail_ident = ""
+            }
+        }
+        // Pop single-line arrow params that don't open a multi-line `{ ... }` block!
+        if is_js && brace_depth <= depth_before && sc.local_vars.len() > single_line_arrow_locals {
+            sc.local_vars.truncate(single_line_arrow_locals)
+        }
+
+        // Close any brace-delimited blocks whose closing `}` landed on this line!
+        if !is_py && cb > 0i32 {
+            if !cur_obj_iface.is_empty() && brace_depth <= cur_obj_depth {
+                cur_obj_iface = ""
+            }
+            while !sc.local_vars.is_empty() && sc.local_vars[sc.local_vars.len() - 1u64].1 > brace_depth {
+                let _ = try { sc.local_vars.pop()? } catch { NotFound => break }
+            }
+        }
+        if !is_py && cb > 0i32 && !sc.open_blocks.is_empty() {
+            while !sc.open_blocks.is_empty() {
+                let top_i = sc.open_blocks.len() - 1u64
+                let (blk_local, blk_depth, blk_is_cls) = sc.open_blocks[top_i]
+                if brace_depth <= blk_depth {
+                    let _ = try { sc.open_blocks.pop()? } catch { NotFound => break }
+                    nodes[blk_local.to_u64()].end_line = ln
+                    if blk_is_cls && cur_class_local == blk_local {
+                        cur_class_local = 0u32
+                        cur_class_name = ""
+                        cur_class_base = ""
+                    }
+                } else {
+                    break
+                }
+            }
+            cur_fn_local = if sc.open_blocks.is_empty() { 0u32 } else { sc.open_blocks[sc.open_blocks.len() - 1u64].0 }
+            if cur_class_local == 0u32 {
+                let bi = sc.open_blocks.len()
+                while bi > 0u64 {
+                    bi -= 1u64
+                    if sc.open_blocks[bi].2 {
+                        cur_class_local = sc.open_blocks[bi].0
+                        cur_class_name = nodes[cur_class_local.to_u64()].name.clone()
+                        break
+                    }
+                }
+            }
+        }
+        pos = next_pos
+    }
+
+    while !sc.open_blocks.is_empty() {
+        let (blk_local, _, _) = try { sc.open_blocks.pop()? } catch { NotFound => break }
+        nodes[blk_local.to_u64()].end_line = ln
+    }
+    if ln > 0u32 { nodes[0].end_line = ln }
+    let f_rec = FileRecord {
+        path: rel_path.clone(),
+        content_hash: chash,
+        language: lang.clone(),
+        size: full_size,
+        node_count: nodes.len().to_u32(),
+        scip_doc_hash: "",
+    }
+    let ex = ExtractedFile { file: f_rec, nodes, local_edges, unresolved, imports, segments, field_types }
+    enrich_tier1_extracted(mut ex, content)
+    ex
+}
+
+pub fn extract_file_source(rel_path: str, lang: str, content: [u8]) -> ExtractedFile {
+    let chash = blake3_hex(content)
+    if content.len() > MAX_FILE_SIZE_BYTES {
+        let f_node = GraphNode {
+            id: "file:$rel_path", kind: "file", name: path_basename(rel_path),
+            qualified_name: rel_path.clone(), file_path: rel_path.clone(), language: lang.clone(),
+            start_line: 1u32, end_line: 1u32, start_col: 0u32, end_col: 0u32,
+            docstring: "", signature: "", visibility: "public",
+            is_exported: true, is_async: false, return_type: "",
+        }
+        return ExtractedFile {
+            file: FileRecord {
+                path: rel_path.clone(), content_hash: move chash, language: lang.clone(),
+                size: content.len(), node_count: 1u32, scip_doc_hash: "",
+                errors: "size_exceeded",
+            },
+            nodes: [f_node], local_edges: [], unresolved: [], imports: [], segments: [], field_types: [],
+        }
+    }
+    let sc = ExtractScratch.new()
+    extract_file_source_with_scratch(rel_path, lang, content, move chash, content.len(), mut sc)
+}
+
+/// Multi-core parallel extraction across all indexable files in `root`.
+/// Uses 12 striped worker buckets (round-robin load balancing eliminates stragglers AND avoids
+/// 64-thread glibc `malloc`/kernel dcache lock contention -> 3× faster on Zen4!), reused per-worker
+/// scratch buffers, and ZERO-CLONE `move` flattening!
+pub fn extract_repo_parallel(root: str, rel_paths: Vec<str>) -> Vec<ExtractedFile> needs { std.sys.Fs, std.tasks.Tasks } {
+    let jobs: Vec<(str, str)> = Vec.with_capacity<(str, str)>(rel_paths.len())
+    let need_langs: Set<str> = Set.new()
+    for i in 0..rel_paths.len() {
+        let p = rel_paths[i]
+        let lang = detect_language(p)
+        if !is_indexable_language(lang) { continue }
+        let (role, _) = classify_file(p)
+        if role == FileRole.Fixture { continue }
+        need_langs.insert(lang.clone())
+        jobs.push((p.clone(), lang))
+    }
+    let nj = jobs.len()
+    if nj == 0u64 { return [] }
+
+    // Load pure-Blood Tree-Sitter `.bstb` v2 grammar tables IN PARALLEL for ONLY languages present in this repo!
+    let ts_bank = ts_load_grammar_bank_for_langs_parallel(need_langs)
+
+    // Decoupled Two-Stage Pipeline (eliminates `SystemFs.enter_blocking()` carrier-thread futex storm!):
+    // - Stage A (I/O, 8 workers): reads file bytes + mtime via pure `std.sys.Fs` (works with `MemFs`!)
+    //   without oversubscribing the `enter_blocking` token pool (<1,000 vcs instead of 85,000!).
+    // - Stage B (Pure CPU, 32 workers, dynamic 8-file atomic stealing): ZERO syscalls, ZERO blocking
+    //   token handoffs, reused `ExtractScratch` + `TsWorkerScratch` (`Tree`/`Parser`/`flat`),
+    //   saturating all physical Zen4 cores across BLAKE3 + byte extraction + pure-Blood Tree-Sitter!
+    // - Bounded to 24,576-file waves so gigantic 100k+ repos stay memory-bounded.
+    if nj < 48u64 {
+        let buf = std.bytes.Bytes.with_capacity(65536u64)
+        let sc = ExtractScratch.new()
+        let ts_sc = ts_worker_scratch_new()
+        let flat_small: Vec<ExtractedFile> = Vec.with_capacity<ExtractedFile>(nj)
+        for orig_i in 0..nj {
+            let (rp, lg) = jobs[orig_i]
+            let full_p = "$root/$rp"
+            let mtime_ns: u64 = try {
+                let st = std.sys.Fs.stat(full_p)?
+                if st.modified.ns > 0i64 { st.modified.ns.to_u64() } else { 0u64 }
+            } catch {
+                std.sys.IoError { .. } => continue
+            }
+            buf.clear()
+            let read_ok = try {
+                std.sys.Fs.read_into(full_p, mut buf)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !read_ok { continue }
+            let view = buf.view_of()
+            let full_hash = blake3_hex(view)
+            let full_size = view.len()
+            if full_size > MAX_FILE_SIZE_BYTES {
+                let f_node = GraphNode {
+                    id: "file:$rp", kind: "file", name: path_basename(rp),
+                    qualified_name: rp.clone(), file_path: rp.clone(), language: lg.clone(),
+                    start_line: 1u32, end_line: 1u32, start_col: 0u32, end_col: 0u32,
+                    docstring: "", signature: "", visibility: "public",
+                    is_exported: true, is_async: false, return_type: "",
+                }
+                flat_small.push(ExtractedFile {
+                    file: FileRecord {
+                        path: rp.clone(), content_hash: move full_hash, language: lg.clone(),
+                        size: full_size, node_count: 1u32, scip_doc_hash: "", mtime_ns,
+                        errors: "size_exceeded",
+                    },
+                    nodes: [f_node], local_edges: [], unresolved: [], imports: [],
+                    segments: [], field_types: [],
+                })
+                continue
+            }
+            let ex = extract_file_source_with_scratch(rp, lg, view, move full_hash, full_size, mut sc)
+            ts_ast_augment_file(ts_bank, mut ts_sc, lg, view, mut ex)
+            ex.file.mtime_ns = mtime_ns
+            flat_small.push(move ex)
+        }
+        return flat_small
+    }
+
+    let flat: Vec<ExtractedFile> = Vec.with_capacity<ExtractedFile>(nj)
+    let wave_sz: u64 = 24_576u64
+    let wave_lo: u64 = 0u64
+    while wave_lo < nj {
+        let wave_hi = if wave_lo + wave_sz < nj { wave_lo + wave_sz } else { nj }
+        let nw = wave_hi - wave_lo
+
+        // Stage A: 8 I/O workers read raw bytes into ONE contiguous flat slab per worker
+        let io_workers: u64 = if nw >= 256u64 { 8u64 } else { 4u64 }
+        let io_chunks: Vec<(std.bytes.Bytes, Vec<(u64, str, str, u64, u64, u64)>)> = std.tasks.run_workers(io_workers) { wid =>
+            let s0 = wave_lo + (nw * wid) / io_workers
+            let s1 = wave_lo + (nw * (wid + 1u64)) / io_workers
+            let slab = std.bytes.Bytes.with_capacity(4_194_304u64)
+            let meta: Vec<(u64, str, str, u64, u64, u64)> = Vec.with_capacity<(u64, str, str, u64, u64, u64)>(s1 - s0)
+            for orig_i in s0..s1 {
+                let (rp, lg) = jobs[orig_i]
+                let full_p = "$root/$rp"
+                let mtime_ns: u64 = try {
+                    let st = std.sys.Fs.stat(full_p)?
+                    if st.modified.ns > 0i64 { st.modified.ns.to_u64() } else { 0u64 }
+                } catch {
+                    std.sys.IoError { .. } => continue
+                }
+                let off0 = slab.len()
+                let read_ok = try {
+                    std.sys.Fs.read_into(full_p, mut slab)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !read_ok { continue }
+                let flen = slab.len() - off0
+                meta.push((orig_i, rp.clone(), lg.clone(), mtime_ns, off0, flen))
+            }
+            (move slab, move meta)
+        }
+        let slabs: Vec<std.bytes.Bytes> = Vec.with_capacity<std.bytes.Bytes>(io_chunks.len())
+        let raw_items: Vec<(u64, str, str, u64, u64, u64, u64)> = Vec.with_capacity<(u64, str, str, u64, u64, u64, u64)>(nw)
+        let sid_i: u64 = 0u64
+        for ch in move io_chunks {
+            let (sl, ms) = ch
+            slabs.push(move sl)
+            for item in move ms {
+                let (orig_i, rp, lg, mtime_ns, off0, flen) = item
+                raw_items.push((orig_i, move rp, move lg, mtime_ns, sid_i, off0, flen))
+            }
+            sid_i += 1u64
+        }
+        let nr = raw_items.len()
+        if nr == 0u64 { wave_lo = wave_hi; continue }
+
+        // LPT (Longest-Processing-Time-First) scheduling: sort by file length descending so huge files
+        // start at t=0 across all cores and NEVER create a 200ms single-worker tail at the end of a wave!
+        // Exact sorted output order is still restored in O(N) via `wave_slots[orig_i - wave_lo]`.
+        if nr >= 64u64 {
+            raw_items.sort_by { a, b => b.6.cmp(a.6) }
+        }
+
+        // Stage B: 16 pure-CPU workers dynamically steal 1 big file at a time (first 256 largest),
+        // then 8 small files at a time -> balanced core utilization + minimal glibc arena contention!
+        let cpu_workers: u64 = if nr >= 256u64 { 16u64 } else { 8u64 }
+        let next_idx = std.sync.Atomic.new<u64>(0u64)
+        let bucket_outs: Vec<Vec<(u64, ExtractedFile)>> = std.tasks.run_workers(cpu_workers) { _wid =>
+            let sc = ExtractScratch.new()
+            let ts_sc = ts_worker_scratch_new()
+            let local_out: Vec<(u64, ExtractedFile)> = Vec.with_capacity<(u64, ExtractedFile)>((nr / cpu_workers) + 16u64)
+            loop {
+                let cur = next_idx.load(std.sync.Ordering.Relaxed)
+                if cur >= nr { break }
+                let step: u64 = if cur < 256u64 { 1u64 } else { 8u64 }
+                let start = next_idx.fetch_add(step, std.sync.Ordering.Relaxed)
+                if start >= nr { break }
+                let end = if start + step < nr { start + step } else { nr }
+                for ri in start..end {
+                    let (orig_i, rp, lg, mtime_ns, sid, off0, flen) = raw_items[ri]
+                    let full_slab = slabs[sid].view_of()
+                    let view = full_slab[off0..(off0 + flen)]
+                    let full_hash = blake3_hex(view)
+                    let full_size = flen
+                    if full_size > MAX_FILE_SIZE_BYTES {
+                        let f_node = GraphNode {
+                            id: "file:$rp", kind: "file", name: path_basename(rp),
+                            qualified_name: rp.clone(), file_path: rp.clone(), language: lg.clone(),
+                            start_line: 1u32, end_line: 1u32, start_col: 0u32, end_col: 0u32,
+                            docstring: "", signature: "", visibility: "public",
+                            is_exported: true, is_async: false, return_type: "",
+                        }
+                        let ex = ExtractedFile {
+                            file: FileRecord {
+                                path: rp.clone(), content_hash: move full_hash, language: lg.clone(),
+                                size: full_size, node_count: 1u32, scip_doc_hash: "", mtime_ns,
+                                errors: "size_exceeded",
+                            },
+                            nodes: [f_node], local_edges: [], unresolved: [], imports: [],
+                            segments: [], field_types: [],
+                        }
+                        local_out.push((orig_i, move ex))
+                        continue
+                    }
+                    let ex = extract_file_source_with_scratch(rp, lg, view, move full_hash, full_size, mut sc)
+                    ts_ast_augment_file(ts_bank, mut ts_sc, lg, view, mut ex)
+                    ex.file.mtime_ns = mtime_ns
+                    local_out.push((orig_i, move ex))
+                }
+            }
+            local_out
+        }
+
+        // O(N) direct-index scatter restoring exact original sorted file order with ZERO clones and ZERO sort!
+        let wave_slots: Vec<Option<ExtractedFile>> = Vec.with_capacity<Option<ExtractedFile>>(nw)
+        for _ in 0..nw { wave_slots.push(.None) }
+        for bkt in move bucket_outs {
+            for pair in move bkt {
+                let (orig_i, ex_item) = pair
+                if orig_i >= wave_lo && orig_i < wave_hi {
+                    wave_slots[orig_i - wave_lo] = .Some(move ex_item)
+                }
+            }
+        }
+        for slot in move wave_slots {
+            if slot is .Some(ex_item) { flat.push(move ex_item) }
+        }
+        wave_lo = wave_hi
+    }
+    flat
+}

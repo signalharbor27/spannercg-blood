@@ -1,0 +1,728 @@
+/// Core SpannerCG data model with Blood `@derive(std.SoA)` columnar tables,
+/// 16-byte `CompactEdge` integer adjacency records for 50k+ repo scale, and
+/// `@derive(std.Json)` CLI / MCP serialization.
+namespace spannercg_blood
+
+/// Wire-compatible node kinds matching `NODE_KINDS` order in SpannerCG.
+@derive(Copy, Eq, Ord, Hash)
+pub enum NodeKind {
+    File,
+    Module,
+    Class,
+    Struct,
+    Interface,
+    Trait,
+    Protocol,
+    Function,
+    Method,
+    Property,
+    Field,
+    Variable,
+    Constant,
+    Enum,
+    EnumMember,
+    TypeAlias,
+    Namespace,
+    Parameter,
+    Import,
+    Export,
+    Route,
+    Component,
+}
+
+pub fn parse_node_kind(s: str) -> NodeKind {
+    match s {
+        "file" => .File,
+        "module" => .Module,
+        "class" => .Class,
+        "struct" => .Struct,
+        "interface" => .Interface,
+        "trait" => .Trait,
+        "protocol" => .Protocol,
+        "function" => .Function,
+        "method" => .Method,
+        "property" => .Property,
+        "field" => .Field,
+        "variable" => .Variable,
+        "constant" => .Constant,
+        "enum" => .Enum,
+        "enum_member" => .EnumMember,
+        "type_alias" => .TypeAlias,
+        "namespace" => .Namespace,
+        "parameter" => .Parameter,
+        "import" => .Import,
+        "export" => .Export,
+        "route" => .Route,
+        "component" => .Component,
+        _ => .Function,
+    }
+}
+
+pub fn node_kind_from_code(c: u8) -> str {
+    match c {
+        0u8 => "file",
+        1u8 => "module",
+        2u8 => "class",
+        3u8 => "struct",
+        4u8 => "interface",
+        5u8 => "trait",
+        6u8 => "protocol",
+        7u8 => "function",
+        8u8 => "method",
+        9u8 => "property",
+        10u8 => "field",
+        11u8 => "variable",
+        12u8 => "constant",
+        13u8 => "enum",
+        14u8 => "enum_member",
+        15u8 => "type_alias",
+        16u8 => "namespace",
+        17u8 => "parameter",
+        18u8 => "import",
+        19u8 => "export",
+        20u8 => "route",
+        21u8 => "component",
+        _ => "function",
+    }
+}
+
+pub fn node_kind_code(s: str) -> u8 {
+    match s {
+        "file" => 0u8,
+        "module" => 1u8,
+        "class" => 2u8,
+        "struct" => 3u8,
+        "interface" => 4u8,
+        "trait" => 5u8,
+        "protocol" => 6u8,
+        "function" => 7u8,
+        "method" => 8u8,
+        "property" => 9u8,
+        "field" => 10u8,
+        "variable" => 11u8,
+        "constant" => 12u8,
+        "enum" => 13u8,
+        "enum_member" => 14u8,
+        "type_alias" => 15u8,
+        "namespace" => 16u8,
+        "parameter" => 17u8,
+        "import" => 18u8,
+        "export" => 19u8,
+        "route" => 20u8,
+        "component" => 21u8,
+        _ => 7u8,
+    }
+}
+
+pub fn is_container_kind(k: NodeKind) -> bool {
+    match k {
+        .Function | .Method | .Property | .Constant | .Variable | .Class
+        | .Struct | .Interface | .Trait | .Protocol | .Enum | .Component => true,
+        _ => false,
+    }
+}
+
+pub fn is_callable_kind(k: NodeKind) -> bool {
+    match k {
+        .Function | .Method => true,
+        _ => false,
+    }
+}
+
+pub fn is_interface_kind(k: NodeKind) -> bool {
+    match k {
+        .Interface | .Trait | .Protocol => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum EdgeKind {
+    Contains,
+    Calls,
+    Imports,
+    Exports,
+    Extends,
+    Implements,
+    References,
+    TypeOf,
+    Returns,
+    Instantiates,
+    Overrides,
+    Decorates,
+}
+
+pub fn edge_kind_code(s: str) -> u8 {
+    match s {
+        "contains" => 0u8,
+        "calls" => 1u8,
+        "imports" => 2u8,
+        "exports" => 3u8,
+        "extends" => 4u8,
+        "implements" => 5u8,
+        "references" => 6u8,
+        "type_of" => 7u8,
+        "returns" => 8u8,
+        "instantiates" => 9u8,
+        "overrides" => 10u8,
+        "decorates" => 11u8,
+        _ => 6u8,
+    }
+}
+
+pub fn edge_kind_from_code(c: u8) -> str {
+    match c {
+        0u8 => "contains",
+        1u8 => "calls",
+        2u8 => "imports",
+        3u8 => "exports",
+        4u8 => "extends",
+        5u8 => "implements",
+        6u8 => "references",
+        7u8 => "type_of",
+        8u8 => "returns",
+        9u8 => "instantiates",
+        10u8 => "overrides",
+        11u8 => "decorates",
+        _ => "references",
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum Provenance {
+    TreeSitter,
+    Scip,
+    Heuristic,
+}
+
+pub fn prov_code(s: str) -> u8 {
+    match s {
+        "scip" => 1u8,
+        "heuristic" => 2u8,
+        _ => 0u8,
+    }
+}
+
+pub fn prov_from_code(c: u8) -> str {
+    match c {
+        1u8 => "scip",
+        2u8 => "heuristic",
+        _ => "tree-sitter",
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum FileRole {
+    Code,
+    Test,
+    Fixture,
+    Generated,
+}
+
+/// Columnar Structure-of-Arrays (SoA) node span record for cache-hot SCIP
+/// enclosing-container lookup and 50k+ repo graph traversal.
+@derive(Copy, std.SoA)
+pub struct NodeSpan {
+    pub node_idx: u32
+    pub kind_code: u8
+    pub start_line: u32
+    pub end_line: u32
+}
+
+/// 16-byte integer-indexed edge record (`@derive(Copy, std.SoA)`):
+/// Zero heap strings per edge -> 15× faster serialization, 10× smaller RAM, <2ms load on 300k edges!
+@derive(Copy, std.SoA)
+pub struct CompactEdge {
+    pub src_idx: u32
+    pub dst_idx: u32
+    pub line: i32
+    pub col: u16
+    pub kind_code: u8
+    pub prov_code: u8
+}
+
+/// Full symbol node stored in the graph and serialized to JSON / bsqlite.
+@derive(std.Json)
+pub struct GraphNode {
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub qualified_name: str
+    pub file_path: str
+    pub language: str
+    pub start_line: u32
+    pub end_line: u32
+    pub start_col: u32
+    pub end_col: u32
+    pub docstring: str
+    pub signature: str
+    pub visibility: str
+    pub is_exported: bool
+    pub is_async: bool
+    pub return_type: str
+    pub is_static: bool = false
+    pub is_abstract: bool = false
+    pub decorators: Vec<str> = []
+    pub type_parameters: str = ""
+    pub updated_at: i64 = 0i64
+}
+
+/// Full string-keyed directed edge (used for JSON/SQLite/test interop).
+@derive(std.Json)
+pub struct GraphEdge {
+    pub source: str
+    pub target: str
+    pub kind: str
+    pub line: i32
+    pub col: i32
+    pub provenance: str
+    pub metadata: str = ""
+}
+
+/// Local structural edge inside one extracted file (integer indices local to that file's `nodes`).
+@derive(Copy)
+pub struct LocalEdge {
+    pub src_local: u32
+    pub dst_local: u32
+    pub kind_code: u8
+    pub line: i32
+}
+
+/// Pending cross-file reference discovered during extraction (integer local caller index!).
+/// Deliberately omits redundant `file_path`/`language` strings (owned once by parent `ExtractedFile`)
+/// to save 600k+ string allocations & ~150 MB RSS at 50k+ scale!
+pub struct UnresolvedRef {
+    pub from_local: u32
+    pub reference_name: str
+    pub reference_kind: u8
+    pub line: u32
+    pub col: u16
+    pub is_function_ref: bool = false
+    pub is_type_ref: bool = false
+    pub candidates: Vec<str> = []
+}
+
+/// Persisted unresolved reference row (mirrors upstream `unresolved_refs` table for #1240 retry queue).
+@derive(std.Json)
+pub struct PersistedUnresolvedRef {
+    pub from_node_id: str
+    pub file_path: str
+    pub reference_name: str
+    pub name_tail: str
+    pub reference_kind: u8
+    pub line: u32
+    pub col: u16
+    pub status: str = "failed"
+    pub from_node_idx: u32 = std.u32.MAX
+}
+
+/// Extracted import directive used by the cross-file import resolver.
+pub struct FileImport {
+    pub file_path: str
+    pub spec: str
+    pub line: u32
+}
+
+/// Tracked file metadata (mirrors SpannerCG `files` table, plus `mtime_ns` for stat-first `sync`).
+@derive(std.Json)
+pub struct FileRecord {
+    pub path: str
+    pub content_hash: str
+    pub language: str
+    pub size: u64
+    pub node_count: u32
+    pub scip_doc_hash: str
+    pub mtime_ns: u64 = 0u64
+    pub modified_at: i64 = 0i64
+    pub indexed_at: i64 = 0i64
+    pub errors: str = ""
+    pub extractor_version: u32 = 25u32
+    pub source_content: str = ""
+}
+
+/// SCIP global symbol definition bound to an in-corpus graph node.
+@derive(std.Json)
+pub struct ScipDefRecord {
+    pub file_path: str
+    pub symbol_full: str
+    pub node_id: str
+    pub kind: str
+}
+
+/// SCIP reference whose target symbol is external (stdlib / third-party / other repo).
+@derive(std.Json)
+pub struct ScipExtRefRecord {
+    pub file_path: str
+    pub symbol_full: str
+    pub node_id: str
+    pub edge_kind: str
+    pub first_line: i32
+    pub occ_count: u32
+}
+
+/// Per-file extraction output (produced concurrently per worker chunk).
+pub struct ExtractedFile {
+    pub file: FileRecord
+    pub nodes: Vec<GraphNode>
+    pub local_edges: Vec<LocalEdge>
+    pub unresolved: Vec<UnresolvedRef>
+    pub imports: Vec<FileImport>
+    pub segments: Vec<(str, str)>
+    pub field_types: Vec<(str, str)>
+}
+
+/// Complete in-memory graph snapshot using 16-byte `CompactEdge`s for 50k+ scale!
+pub struct CodeGraphData {
+    pub root: str
+    pub files: Vec<FileRecord>
+    pub nodes: Vec<GraphNode>
+    pub edges: Vec<CompactEdge>
+    pub unresolved_count: u32
+    pub segments: Vec<(str, str)>
+    pub scip_defs: Vec<ScipDefRecord>
+    pub scip_ext_refs: Vec<ScipExtRefRecord>
+    pub scip_covered_files: u32
+    pub scip_edges: u32
+    pub heuristic_edges: u32
+    pub scip_corpus_hash: str
+    pub unresolved_refs: Vec<PersistedUnresolvedRef> = []
+    pub extraction_version: u32 = 25u32
+    pub schema_version: u32 = 10u32
+}
+
+@derive(std.Json)
+pub struct LanguageBreakdown {
+    pub language: str
+    pub files: u32
+    pub code: u32
+    pub fixture: u32
+    pub generated: u32
+    pub tests: u32
+    pub scip_tool: str
+    pub scip_note: str
+}
+
+@derive(std.Json)
+pub struct RecommendedExclude {
+    pub pattern: str
+    pub files: u32
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct DirCount {
+    pub dir: str
+    pub files: u32
+}
+
+@derive(std.Json)
+pub struct CensusReport {
+    pub root: str
+    pub total_files: u32
+    pub indexable_files: u32
+    pub total_code: u32
+    pub total_test: u32
+    pub total_fixture: u32
+    pub total_generated: u32
+    pub languages: Vec<LanguageBreakdown>
+    pub recommended_excludes: Vec<RecommendedExclude>
+    pub top_dirs: Vec<DirCount>
+    pub elapsed_ms: u64
+}
+
+@derive(std.Json)
+pub struct IndexStats {
+    pub root: str
+    pub db_path: str
+    pub files_indexed: u32
+    pub nodes_count: u32
+    pub edges_count: u32
+    pub scip_covered_files: u32
+    pub scip_edges: u32
+    pub heuristic_edges: u32
+    pub unresolved_remaining: u32
+    pub segments_count: u32
+    pub walk_ms: u64
+    pub extract_ms: u64
+    pub scip_ms: u64
+    pub resolve_ms: u64
+    pub store_ms: u64
+    pub total_ms: u64
+}
+
+@derive(std.Json)
+pub struct SearchHit {
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub qualified_name: str
+    pub file_path: str
+    pub start_line: u32
+    pub end_line: u32
+    pub signature: str
+    pub score: i32
+}
+
+@derive(std.Json)
+pub struct HopHit {
+    pub depth: u32
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub file_path: str
+    pub start_line: u32
+    pub edge_kind: str
+    pub edge_line: i32
+    pub provenance: str
+}
+
+@derive(std.Json)
+pub struct ImpactReport {
+    pub target_id: str
+    pub target_name: str
+    pub target_file: str
+    pub target_line: u32
+    pub max_depth: u32
+    pub total_impacted_nodes: u32
+    pub total_impacted_files: u32
+    pub impacted_tests: Vec<str>
+    pub hops: Vec<HopHit>
+    pub elapsed_us: u64
+}
+
+@derive(std.Json)
+pub struct FileSymbolSummary {
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub start_line: u32
+    pub end_line: u32
+    pub is_exported: bool
+}
+
+@derive(std.Json)
+pub struct FileEdgeSummary {
+    pub kind: str
+    pub src_name: str
+    pub dst_name: str
+    pub other_file: str
+    pub line: i32
+    pub provenance: str
+}
+
+/// Result of an O(log F) zero-copy `mmap` exact-file point lookup (`spannercg-blood file <path>`).
+@derive(std.Json)
+pub struct FileLookupReport {
+    pub path: str
+    pub language: str
+    pub size: u64
+    pub content_hash: str
+    pub scip_doc_hash: str
+    pub node_count: u32
+    pub symbols: Vec<FileSymbolSummary>
+    pub outgoing: Vec<FileEdgeSummary>
+    pub incoming: Vec<FileEdgeSummary>
+    pub elapsed_us: u64
+}
+
+/// Spanner BatchWrite-compatible coalesced mutation group (interleaved by file / parent node).
+/// Enforces SpannerCG's BatchWrite idempotency invariant: ONLY `upsert` / `delete_rows` (NEVER `.insert()`!).
+@derive(std.Json)
+pub struct MutationGroup {
+    pub group_key: str          // Coalescing key (file_path or shard key)
+    pub op_kind: str            // "upsert_file" | "delete_file" | "upsert_segments"
+    pub file_mutations: u32     // 1 file row
+    pub node_mutations: u32     // N node rows (deleting cascades outgoing edges in Spanner!)
+    pub edge_mutations: u32     // Interleaved outgoing edge rows + incoming cleanup
+    pub segment_mutations: u32  // name_segment_vocab rows
+    pub total_mutations: u32
+    pub est_bytes: u64          // UTF-8 byte estimate for Spanner 32MiB/100MiB gRPC cap
+    pub idempotent: bool        // Always true (upsert/deleteRows only)
+}
+
+/// Complete Spanner-scale mutation plan comparing coalesced delta vs naive row-by-row writes.
+@derive(std.Json)
+pub struct MutationPlan {
+    pub changed_files: u32
+    pub deleted_files: u32
+    pub unchanged_files: u32
+    pub total_mutations: u32
+    pub mutation_groups: u32
+    pub rpc_chunks: u32
+    pub est_bytes: u64
+    pub naive_row_groups: u32        // What per-row / uncoalesced writes would cost
+    pub cascaded_edge_deletes: u32   // Outgoing edge deletes eliminated via INTERLEAVE ON DELETE CASCADE
+    pub full_reindex_mutations: u32  // What a full re-index would have written
+    pub groups: Vec<MutationGroup>
+}
+
+@derive(std.Json)
+pub struct SyncStats {
+    pub mode: str                    // "cold" | "up-to-date" | "delta"
+    pub total_files: u32
+    pub changed_files: u32
+    pub added_files: u32
+    pub deleted_files: u32
+    pub unchanged_files: u32
+    pub nodes_count: u32
+    pub edges_count: u32
+    pub mutations_emitted: u32
+    pub mutation_groups: u32
+    pub rpc_chunks: u32
+    pub cascaded_edge_deletes: u32
+    pub naive_groups_saved: u32
+    pub walk_ms: u64
+    pub extract_ms: u64
+    pub splice_ms: u64
+    pub store_ms: u64
+    pub total_ms: u64
+}
+
+/// Ultra-fast 64-bit FNV-1a hash (`@overflow(wrap)`, zero allocations!).
+@inline @overflow(wrap)
+pub fn fnv1a_bytes(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@inline @overflow(wrap)
+pub fn fnv1a_str(s: str) -> u64 {
+    let b: [u8] = s
+    fnv1a_bytes(b)
+}
+
+/// Zero-allocation ASCII-lowercased FNV-1a hash (eliminates 250k+ lowercase `str` heap allocs!).
+@inline @overflow(wrap)
+pub fn fnv1a_lower_bytes(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..b.len() {
+        let c = b[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        h = (h ^ lc.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@inline @overflow(wrap)
+pub fn fnv1a_lower_str(s: str) -> u64 {
+    let b: [u8] = s
+    fnv1a_lower_bytes(b)
+}
+
+/// Bijective 64-bit SplitMix64 pair mixer: strictly 1-to-1 in `a` for fixed `b` (and in `b` for fixed `a`),
+/// eliminating boost::hash_combine carry-cancellation collisions between nearby `file_idx` values!
+@inline @overflow(wrap)
+pub fn mix_u64(a: u64, b: u64) -> u64 {
+    let x = (a * 0x9e3779b97f4a7c15u64) ^ (b + 0x9e3779b97f4a7c15u64)
+    let y = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let z = (y ^ (y >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Fast 64-bit edge-identity hash `(src_idx, dst_idx, kind_code, line, col)` — ZERO string formatting!
+@inline @overflow(wrap)
+priv fn compact_edge_key(e: CompactEdge) -> u64 {
+    let a = ((e.src_idx.to_u64()) << 32u64) | (e.dst_idx.to_u64())
+    let b = ((e.line.to_u64()) << 24u64) | ((e.col.to_u64()) << 8u64) | (e.kind_code.to_u64())
+    mix_u64(a, b)
+}
+
+/// Lossless 128-bit exact edge-identity tuple `(src_idx|dst_idx, line|col|kind)` — ZERO collisions at ANY scale!
+@inline @overflow(wrap)
+pub fn compact_edge_exact_key(e: CompactEdge) -> (u64, u64) {
+    let a = ((e.src_idx.to_u64()) << 32u64) | (e.dst_idx.to_u64())
+    let b = ((e.line.to_u32().to_u64()) << 24u64) | ((e.col.to_u64()) << 8u64) | (e.kind_code.to_u64())
+    (a, b)
+}
+
+/// Cryptographic 128-bit BLAKE3 deterministic node ID encoded as 22 URL-safe base64 chars
+/// (`22 <= 23`-byte Blood inline SSO -> ZERO heap allocations, ZERO collisions even at 10B+ nodes!).
+@overflow(wrap)
+pub fn make_node_id(file_path: str, qualified_name: str) -> str {
+    make_node_id_disambiguated(file_path, qualified_name, 0u32)
+}
+
+/// Overload-safe coordinate-free node ID: ordinal 0 matches `make_node_id` 1:1;
+/// ordinal > 0 appends `\0#<ordinal>` so overloads & multiple `init()` funcs never collapse!
+@overflow(wrap)
+pub fn make_node_id_disambiguated(file_path: str, qualified_name: str, ordinal: u32) -> str {
+    let h = std.hash.Blake3.new()
+    let fp_b: [u8] = file_path
+    let qn_b: [u8] = qualified_name
+    h.update(fp_b)
+    h.update(b"\0")
+    h.update(qn_b)
+    if ordinal > 0u32 {
+        let ord_s = "\0#$ordinal"
+        let ob: [u8] = ord_s
+        h.update(ob)
+    }
+    let d = h.finish()
+    let alpha: [u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let buf: [u8; 22] = [0u8; 22]
+    // Encode 16 bytes (128 bits) -> 22 base64url chars (132 bits) on stack!
+    let bit_pos: u64 = 0u64
+    for i in 0..22u64 {
+        let byte_i = bit_pos >> 3u64
+        let bit_off = bit_pos & 7u64
+        let b0 = if byte_i < 16u64 { d[byte_i].to_u64() } else { 0u64 }
+        let b1 = if byte_i + 1u64 < 16u64 { d[byte_i + 1u64].to_u64() } else { 0u64 }
+        let w = (b0 << 8u64) | b1
+        let idx = (w >> (10u64 - bit_off)) & 63u64
+        buf[i] = alpha[idx]
+        bit_pos += 6u64
+    }
+    try { std.text.from_utf8_slice(buf)? } catch { std.Malformed { .. } => "AAAAAAAAAAAAAAAAAAAAAA" }
+}
+
+/// Lowercase 64-hex SHA-256 helper (upstream SpannerCG interop for `symbol_hash` & upstream IDs).
+@overflow(wrap)
+priv fn sha256_hex_bytes(data: [u8]) -> str {
+    let d = std.crypto.sha256(data)
+    let hex_tbl: [u8] = b"0123456789abcdef"
+    let buf: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 {
+        let v = d[i].to_u64()
+        buf[i * 2u64] = hex_tbl[(v >> 4u64) & 15u64]
+        buf[i * 2u64 + 1u64] = hex_tbl[v & 15u64]
+    }
+    (utf8_slice_opt(buf) ?? "")
+}
+
+priv fn sha256_hex(s: str) -> str {
+    let sb: [u8] = s
+    sha256_hex_bytes(sb)
+}
+
+/// Extracts the last identifier tail after `.` / `::` / `->` / `/` for #1240 unresolved-ref retry index.
+pub fn reference_name_tail(ref_name: str) -> str {
+    let b: [u8] = ref_name
+    let n = b.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let c = b[i]
+        if c == '.' || c == ':' || c == '>' || c == '/' {
+            return if i + 1u64 < n { ref_name[(i + 1u64)..n].clone() } else { ref_name.clone() }
+        }
+    }
+    ref_name.clone()
+}
+
+/// Native SIMD BLAKE3 hex digest (32 hex chars) built on stack `[u8; 32]` (zero temp Vec!).
+pub fn blake3_hex(data: [u8]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(data)
+    let digest = h.finish()
+    let hex_chars: [u8] = b"0123456789abcdef"
+    let buf: [u8; 32] = [0u8; 32]
+    for i in 0..16u64 {
+        let v = digest[i]
+        buf[i * 2u64] = hex_chars[((v >> 4u8) & 15u8).to_u64()]
+        buf[i * 2u64 + 1u64] = hex_chars[(v & 15u8).to_u64()]
+    }
+    try { std.text.from_utf8_slice(buf)? } catch { std.Malformed { .. } => "0000000000000000" }
+}

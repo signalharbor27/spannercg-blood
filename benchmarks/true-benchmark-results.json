@@ -1,0 +1,1050 @@
+{
+  "host": {
+    "os": "Linux 5.4.0-216-generic (x86_64)",
+    "cpu_model": "AMD EPYC 9354P 32-Core Processor",
+    "cpu_cores": 64,
+    "ram_gb": 125.4,
+    "node_version": "v22.23.4",
+    "orig_version": "0.1.19",
+    "orig_rust_kernel_active": true,
+    "blood_version": "spannercg-blood 0.1.0 (extraction=v25 schema=v10)",
+    "kubernetes_sha": "9480e9938f",
+    "grafana_sha": "ff0e715aec",
+    "scip_artifact_mb": 14.65
+  },
+  "corpora": {
+    "spannercg_orig_heuristic": {
+      "t1_index": {
+        "orig_rust_kernel": {
+          "median_s": 4.849,
+          "min_s": 4.615,
+          "max_s": 5.083,
+          "median_rss_mb": 1331.53,
+          "disk_mb": 54.47,
+          "files_per_sec": 112.6,
+          "stats": {
+            "files": 546,
+            "nodes": 11074,
+            "edges": 46195,
+            "scip_defs": 0,
+            "scip_ext_refs": 0,
+            "unresolved_refs": 63669,
+            "nodes_by_kind": {
+              "import": 2600,
+              "function": 2578,
+              "method": 2052,
+              "constant": 1165,
+              "file": 546,
+              "property": 464,
+              "variable": 373,
+              "enum_member": 312,
+              "interface": 311,
+              "class": 242,
+              "struct": 171,
+              "type_alias": 127,
+              "field": 53,
+              "enum": 45,
+              "route": 11,
+              "trait": 10,
+              "namespace": 6,
+              "component": 4,
+              "module": 4
+            },
+            "edges_by_prov": {
+              "null": 46175,
+              "heuristic": 20
+            },
+            "edges_by_kind": {
+              "calls": 23133,
+              "contains": 11077,
+              "references": 6431,
+              "imports": 4635,
+              "instantiates": 797,
+              "extends": 84,
+              "implements": 31,
+              "decorates": 7
+            }
+          }
+        },
+        "blood_bcg": {
+          "median_s": 0.204,
+          "min_s": 0.173,
+          "max_s": 0.236,
+          "median_rss_mb": 174.955,
+          "disk_mb": 4.44,
+          "files_per_sec": 2529.4,
+          "stats": {
+            "files": 516,
+            "nodes": 13256,
+            "edges": 48959,
+            "scip_covered": 0,
+            "scip_edges": 0,
+            "heuristic_edges": 34817
+          }
+        },
+        "blood_sqlite": {
+          "median_s": 0.175,
+          "min_s": 0.169,
+          "max_s": 0.181,
+          "median_rss_mb": 173.365,
+          "disk_mb": 17.53,
+          "files_per_sec": 2948.6,
+          "stats": {
+            "files": 516,
+            "nodes": 13248,
+            "edges": 48959,
+            "scip_defs": 0,
+            "scip_ext_refs": 0,
+            "unresolved_refs": null,
+            "nodes_by_kind": {
+              "function": 3513,
+              "method": 2603,
+              "import": 2364,
+              "property": 2161,
+              "constant": 1169,
+              "file": 516,
+              "interface": 303,
+              "variable": 160,
+              "class": 124,
+              "struct": 109,
+              "type_alias": 79,
+              "field": 67,
+              "route": 32,
+              "module": 31,
+              "enum": 17
+            },
+            "edges_by_prov": {
+              "heuristic": 34817,
+              "tree-sitter": 14142
+            },
+            "edges_by_kind": {
+              "calls": 20710,
+              "references": 13140,
+              "contains": 12740,
+              "imports": 1402,
+              "instantiates": 794,
+              "overrides": 101,
+              "decorates": 44,
+              "implements": 17,
+              "extends": 11
+            }
+          }
+        }
+      },
+      "t4_accuracy": {
+        "orig_core_decls": 5431,
+        "blood_core_decls": 5975,
+        "core_overlap": 4528,
+        "core_decl_recall_pct": 83.4,
+        "core_decl_precision_pct": 75.8,
+        "golden_symbols_tested": 25,
+        "golden_symbol_found_pct": 100.0,
+        "golden_caller_file_recall_pct": 84.3,
+        "orig_nodes_by_kind": {
+          "class": 242,
+          "component": 4,
+          "constant": 1165,
+          "enum": 45,
+          "enum_member": 312,
+          "field": 53,
+          "file": 546,
+          "function": 2578,
+          "import": 2600,
+          "interface": 311,
+          "method": 2052,
+          "module": 4,
+          "namespace": 6,
+          "property": 464,
+          "route": 11,
+          "struct": 171,
+          "trait": 10,
+          "type_alias": 127,
+          "variable": 373
+        },
+        "blood_nodes_by_kind": {
+          "class": 124,
+          "constant": 1169,
+          "enum": 17,
+          "field": 67,
+          "file": 516,
+          "function": 3513,
+          "import": 2364,
+          "interface": 303,
+          "method": 2603,
+          "module": 31,
+          "property": 2161,
+          "route": 32,
+          "struct": 109,
+          "type_alias": 79,
+          "variable": 160
+        }
+      }
+    },
+    "spannercg_orig_scip": {
+      "t1_index": {
+        "orig_rust_kernel": {
+          "median_s": 4.978,
+          "min_s": 4.787,
+          "max_s": 5.17,
+          "median_rss_mb": 1284.565,
+          "disk_mb": 50.85,
+          "files_per_sec": 109.7,
+          "stats": {
+            "files": 546,
+            "nodes": 11074,
+            "edges": 48280,
+            "scip_defs": 3905,
+            "scip_ext_refs": 8606,
+            "unresolved_refs": 46567,
+            "nodes_by_kind": {
+              "import": 2600,
+              "function": 2578,
+              "method": 2052,
+              "constant": 1165,
+              "file": 546,
+              "property": 464,
+              "variable": 373,
+              "enum_member": 312,
+              "interface": 311,
+              "class": 242,
+              "struct": 171,
+              "type_alias": 127,
+              "field": 53,
+              "enum": 45,
+              "route": 11,
+              "trait": 10,
+              "namespace": 6,
+              "component": 4,
+              "module": 4
+            },
+            "edges_by_prov": {
+              "null": 33465,
+              "heuristic": 20,
+              "scip": 14795
+            },
+            "edges_by_kind": {
+              "calls": 19804,
+              "references": 12025,
+              "contains": 11077,
+              "imports": 4635,
+              "instantiates": 619,
+              "extends": 84,
+              "implements": 29,
+              "decorates": 7
+            }
+          }
+        },
+        "blood_bcg": {
+          "median_s": 0.264,
+          "min_s": 0.258,
+          "max_s": 0.271,
+          "median_rss_mb": 175.52,
+          "disk_mb": 9.3,
+          "files_per_sec": 1954.5,
+          "stats": {
+            "files": 516,
+            "nodes": 14154,
+            "edges": 66938,
+            "scip_covered": 218,
+            "scip_edges": 33558,
+            "heuristic_edges": 18340
+          }
+        },
+        "blood_sqlite": {
+          "median_s": 0.289,
+          "min_s": 0.264,
+          "max_s": 0.314,
+          "median_rss_mb": 174.155,
+          "disk_mb": 31.06,
+          "files_per_sec": 1785.5,
+          "stats": {
+            "files": 516,
+            "nodes": 14146,
+            "edges": 66938,
+            "scip_defs": 6060,
+            "scip_ext_refs": 25411,
+            "unresolved_refs": null,
+            "nodes_by_kind": {
+              "function": 3513,
+              "property": 2976,
+              "method": 2686,
+              "import": 2364,
+              "constant": 1169,
+              "file": 516,
+              "interface": 303,
+              "variable": 160,
+              "class": 124,
+              "struct": 109,
+              "type_alias": 79,
+              "field": 67,
+              "route": 32,
+              "module": 31,
+              "enum": 17
+            },
+            "edges_by_prov": {
+              "heuristic": 18340,
+              "scip": 33558,
+              "tree-sitter": 15040
+            },
+            "edges_by_kind": {
+              "references": 27975,
+              "calls": 22966,
+              "contains": 13638,
+              "imports": 1402,
+              "instantiates": 763,
+              "overrides": 105,
+              "decorates": 39,
+              "extends": 35,
+              "implements": 15
+            }
+          }
+        }
+      },
+      "t4_accuracy": {
+        "orig_core_decls": 5431,
+        "blood_core_decls": 6055,
+        "core_overlap": 4528,
+        "core_decl_recall_pct": 83.4,
+        "core_decl_precision_pct": 74.8,
+        "golden_symbols_tested": 25,
+        "golden_symbol_found_pct": 100.0,
+        "golden_caller_file_recall_pct": 90.5,
+        "orig_nodes_by_kind": {
+          "class": 242,
+          "component": 4,
+          "constant": 1165,
+          "enum": 45,
+          "enum_member": 312,
+          "field": 53,
+          "file": 546,
+          "function": 2578,
+          "import": 2600,
+          "interface": 311,
+          "method": 2052,
+          "module": 4,
+          "namespace": 6,
+          "property": 464,
+          "route": 11,
+          "struct": 171,
+          "trait": 10,
+          "type_alias": 127,
+          "variable": 373
+        },
+        "blood_nodes_by_kind": {
+          "class": 124,
+          "constant": 1169,
+          "enum": 17,
+          "field": 67,
+          "file": 516,
+          "function": 3513,
+          "import": 2364,
+          "interface": 303,
+          "method": 2686,
+          "module": 31,
+          "property": 2976,
+          "route": 32,
+          "struct": 109,
+          "type_alias": 79,
+          "variable": 160
+        }
+      },
+      "t4b_scip_oracle": {
+        "scip_covered_files": 216,
+        "ground_truth_edges": 2373,
+        "orig_heuristic": {
+          "precision_pct": 78.72,
+          "recall_pct": 68.44,
+          "f1_pct": 73.22,
+          "tp": 1624,
+          "fp": 439,
+          "fn": 749,
+          "predicted": 2063
+        },
+        "blood_heuristic": {
+          "precision_pct": 96.53,
+          "recall_pct": 96.17,
+          "f1_pct": 96.35,
+          "tp": 2282,
+          "fp": 82,
+          "fn": 91,
+          "predicted": 2364
+        },
+        "orig_with_scip": {
+          "precision_pct": 100.0,
+          "recall_pct": 74.97,
+          "f1_pct": 85.69,
+          "tp": 1779,
+          "fp": 0,
+          "fn": 594,
+          "predicted": 1779
+        },
+        "blood_with_scip": {
+          "precision_pct": 99.57,
+          "recall_pct": 97.56,
+          "f1_pct": 98.55,
+          "tp": 2315,
+          "fp": 10,
+          "fn": 58,
+          "predicted": 2325
+        }
+      }
+    },
+    "kubernetes": {
+      "t1_index": {
+        "orig_rust_kernel": {
+          "median_s": 85.77,
+          "min_s": 82.934,
+          "max_s": 88.606,
+          "median_rss_mb": 5878.765,
+          "disk_mb": 1078.85,
+          "files_per_sec": 240.9,
+          "stats": {
+            "files": 20663,
+            "nodes": 277279,
+            "edges": 1259375,
+            "scip_defs": 0,
+            "scip_ext_refs": 0,
+            "unresolved_refs": 655282,
+            "nodes_by_kind": {
+              "import": 99172,
+              "method": 68067,
+              "function": 58326,
+              "struct": 14227,
+              "file": 13973,
+              "constant": 10602,
+              "variable": 7093,
+              "interface": 3242,
+              "type_alias": 2445,
+              "route": 128,
+              "class": 4
+            },
+            "edges_by_prov": {
+              "null": 1128089,
+              "heuristic": 131286
+            },
+            "edges_by_kind": {
+              "calls": 540736,
+              "contains": 322457,
+              "references": 177028,
+              "instantiates": 99645,
+              "imports": 76870,
+              "implements": 41995,
+              "extends": 644
+            }
+          }
+        },
+        "blood_bcg": {
+          "median_s": 2.13,
+          "min_s": 2.078,
+          "max_s": 2.182,
+          "median_rss_mb": 876.495,
+          "disk_mb": 96.68,
+          "files_per_sec": 6589.7,
+          "stats": {
+            "files": 14036,
+            "nodes": 342308,
+            "edges": 1894017,
+            "scip_covered": 0,
+            "scip_edges": 0,
+            "heuristic_edges": 1505001
+          }
+        },
+        "blood_sqlite": {
+          "median_s": 7.8,
+          "min_s": 6.681,
+          "max_s": 8.919,
+          "median_rss_mb": 1427.635,
+          "disk_mb": 581.72,
+          "files_per_sec": 1799.5,
+          "stats": {
+            "files": 14036,
+            "nodes": 342308,
+            "edges": 1894017,
+            "scip_defs": 0,
+            "scip_ext_refs": 0,
+            "unresolved_refs": null,
+            "nodes_by_kind": {
+              "import": 99317,
+              "method": 68249,
+              "function": 58417,
+              "property": 45947,
+              "variable": 23236,
+              "struct": 14883,
+              "file": 14036,
+              "constant": 10872,
+              "type_alias": 3721,
+              "interface": 3262,
+              "route": 340,
+              "enum": 24,
+              "class": 4
+            },
+            "edges_by_prov": {
+              "heuristic": 1505001,
+              "tree-sitter": 389016
+            },
+            "edges_by_kind": {
+              "references": 685079,
+              "calls": 590577,
+              "contains": 328272,
+              "instantiates": 212431,
+              "imports": 60744,
+              "implements": 12390,
+              "extends": 4524
+            }
+          }
+        }
+      },
+      "t2_sync": {
+        "orig_rust_kernel": {
+          "noop_median_ms": 1608.045,
+          "noop_rss_mb": 217.895,
+          "line_shift_median_ms": 3623.87,
+          "line_shift_rss_mb": 520.865,
+          "edit_plus_new_median_ms": 10798.41,
+          "edit_plus_new_rss_mb": 1478.885
+        },
+        "blood_bcg": {
+          "noop_median_ms": 122.105,
+          "noop_rss_mb": 22.775,
+          "line_shift_median_ms": 541.91,
+          "line_shift_rss_mb": 222.63,
+          "edit_plus_new_median_ms": 601.925,
+          "edit_plus_new_rss_mb": 224.86
+        },
+        "blood_sqlite": {
+          "noop_median_ms": 118.505,
+          "noop_rss_mb": 22.5,
+          "line_shift_median_ms": 1858.85,
+          "line_shift_rss_mb": 495.34,
+          "edit_plus_new_median_ms": 1047.485,
+          "edit_plus_new_rss_mb": 493.795
+        }
+      },
+      "t3a_cold_cli": {
+        "query": {
+          "orig_p50_ms": 649.98,
+          "orig_p95_ms": 700.04,
+          "orig_rss_mb": 353.34,
+          "blood_p50_ms": 3.635,
+          "blood_p95_ms": 8.96,
+          "blood_rss_mb": 7.0,
+          "speedup_p50_x": 178.8
+        },
+        "callers": {
+          "orig_p50_ms": 740.44,
+          "orig_p95_ms": 862.15,
+          "orig_rss_mb": 368.14,
+          "blood_p50_ms": 4.09,
+          "blood_p95_ms": 9.84,
+          "blood_rss_mb": 7.2,
+          "speedup_p50_x": 181.0
+        },
+        "impact_d2": {
+          "orig_p50_ms": 809.935,
+          "orig_p95_ms": 2098.23,
+          "orig_rss_mb": 397.42,
+          "blood_p50_ms": 4.675,
+          "blood_p95_ms": 11.73,
+          "blood_rss_mb": 12.325,
+          "speedup_p50_x": 173.2
+        },
+        "explore": {
+          "orig_p50_ms": 2926.31,
+          "orig_p95_ms": 3422.16,
+          "orig_rss_mb": 483.345,
+          "blood_p50_ms": 4.865,
+          "blood_p95_ms": 11.44,
+          "blood_rss_mb": 10.065,
+          "speedup_p50_x": 601.5
+        }
+      },
+      "t3b_warm_mcp": {
+        "orig_mcp": {
+          "init_ms": 394.28,
+          "total_calls": 126,
+          "ok_calls": 126,
+          "total_s": 57.974,
+          "calls_per_sec": 2.2,
+          "p50_ms": 53.218,
+          "p95_ms": 2077.534,
+          "p99_ms": 2492.756,
+          "steady_rss_mb": 56.62,
+          "steady_rss_anon_mb": 12.41,
+          "steady_rss_file_mb": 44.21,
+          "per_tool": {
+            "spannercg_search": {
+              "p50_ms": 37.804,
+              "p95_ms": 51.27,
+              "n": 25
+            },
+            "spannercg_node": {
+              "p50_ms": 18.718,
+              "p95_ms": 136.644,
+              "n": 25
+            },
+            "spannercg_callers": {
+              "p50_ms": 52.826,
+              "p95_ms": 163.334,
+              "n": 25
+            },
+            "spannercg_impact": {
+              "p50_ms": 74.762,
+              "p95_ms": 719.811,
+              "n": 25
+            },
+            "spannercg_explore": {
+              "p50_ms": 1934.585,
+              "p95_ms": 2492.756,
+              "n": 25
+            },
+            "spannercg_status": {
+              "p50_ms": 88.227,
+              "p95_ms": 88.227,
+              "n": 1
+            }
+          }
+        },
+        "blood_mcp": {
+          "init_ms": 0.82,
+          "total_calls": 126,
+          "ok_calls": 126,
+          "total_s": 0.044,
+          "calls_per_sec": 2895.1,
+          "p50_ms": 0.14,
+          "p95_ms": 0.939,
+          "p99_ms": 3.048,
+          "steady_rss_mb": 82.62,
+          "steady_rss_anon_mb": 1.7,
+          "steady_rss_file_mb": 80.93,
+          "per_tool": {
+            "spannercg_search": {
+              "p50_ms": 0.101,
+              "p95_ms": 0.663,
+              "n": 25
+            },
+            "spannercg_node": {
+              "p50_ms": 0.11,
+              "p95_ms": 0.806,
+              "n": 25
+            },
+            "spannercg_callers": {
+              "p50_ms": 0.125,
+              "p95_ms": 0.661,
+              "n": 25
+            },
+            "spannercg_impact": {
+              "p50_ms": 0.384,
+              "p95_ms": 0.805,
+              "n": 25
+            },
+            "spannercg_explore": {
+              "p50_ms": 0.209,
+              "p95_ms": 1.194,
+              "n": 25
+            },
+            "spannercg_status": {
+              "p50_ms": 0.03,
+              "p95_ms": 0.03,
+              "n": 1
+            }
+          }
+        }
+      },
+      "t4_accuracy": {
+        "orig_core_decls": 119052,
+        "blood_core_decls": 121049,
+        "core_overlap": 118970,
+        "core_decl_recall_pct": 99.9,
+        "core_decl_precision_pct": 98.3,
+        "golden_symbols_tested": 25,
+        "golden_symbol_found_pct": 100.0,
+        "golden_caller_file_recall_pct": 76.5,
+        "orig_nodes_by_kind": {
+          "class": 4,
+          "constant": 10602,
+          "file": 13973,
+          "function": 58326,
+          "import": 99172,
+          "interface": 3242,
+          "method": 68067,
+          "route": 128,
+          "struct": 14227,
+          "type_alias": 2445,
+          "variable": 7093
+        },
+        "blood_nodes_by_kind": {
+          "class": 4,
+          "constant": 10872,
+          "enum": 24,
+          "file": 14036,
+          "function": 58417,
+          "import": 99317,
+          "interface": 3262,
+          "method": 68249,
+          "property": 45947,
+          "route": 340,
+          "struct": 14883,
+          "type_alias": 3721,
+          "variable": 23236
+        }
+      }
+    },
+    "grafana": {
+      "t1_index": {
+        "orig_rust_kernel": {
+          "median_s": 82.815,
+          "min_s": 82.548,
+          "max_s": 83.082,
+          "median_rss_mb": 6177.795,
+          "disk_mb": 1284.52,
+          "files_per_sec": 228.9,
+          "stats": {
+            "files": 18953,
+            "nodes": 320896,
+            "edges": 1266133,
+            "scip_defs": 0,
+            "scip_ext_refs": 0,
+            "unresolved_refs": 918176,
+            "nodes_by_kind": {
+              "import": 135337,
+              "function": 59561,
+              "method": 39404,
+              "file": 18531,
+              "constant": 17840,
+              "property": 15488,
+              "struct": 10775,
+              "interface": 7928,
+              "type_alias": 7333,
+              "variable": 4322,
+              "enum_member": 2347,
+              "class": 662,
+              "route": 573,
+              "enum": 491,
+              "component": 304
+            },
+            "edges_by_prov": {
+              "null": 1221624,
+              "heuristic": 44509
+            },
+            "edges_by_kind": {
+              "calls": 484630,
+              "contains": 332651,
+              "imports": 185614,
+              "references": 162366,
+              "instantiates": 90425,
+              "implements": 9770,
+              "extends": 677
+            }
+          }
+        },
+        "blood_bcg": {
+          "median_s": 2.29,
+          "min_s": 2.268,
+          "max_s": 2.313,
+          "median_rss_mb": 1002.375,
+          "disk_mb": 105.85,
+          "files_per_sec": 8173.8,
+          "stats": {
+            "files": 18718,
+            "nodes": 383419,
+            "edges": 1441039,
+            "scip_covered": 0,
+            "scip_edges": 0,
+            "heuristic_edges": 997985
+          }
+        },
+        "blood_sqlite": {
+          "median_s": 2.948,
+          "min_s": 2.947,
+          "max_s": 2.948,
+          "median_rss_mb": 1696.305,
+          "disk_mb": 553.34,
+          "files_per_sec": 6349.4,
+          "stats": {
+            "files": 18718,
+            "nodes": 383419,
+            "edges": 1441039,
+            "scip_defs": 0,
+            "scip_ext_refs": 0,
+            "unresolved_refs": null,
+            "nodes_by_kind": {
+              "import": 132267,
+              "property": 65610,
+              "function": 56644,
+              "method": 47593,
+              "file": 18718,
+              "constant": 18420,
+              "struct": 11442,
+              "variable": 8098,
+              "interface": 7930,
+              "type_alias": 7639,
+              "component": 4190,
+              "enum_member": 2337,
+              "route": 1383,
+              "class": 640,
+              "enum": 508
+            },
+            "edges_by_prov": {
+              "heuristic": 997985,
+              "tree-sitter": 443054
+            },
+            "edges_by_kind": {
+              "calls": 469398,
+              "references": 433670,
+              "contains": 364701,
+              "instantiates": 88517,
+              "imports": 78353,
+              "implements": 4227,
+              "extends": 2173
+            }
+          }
+        }
+      },
+      "t2_sync": {
+        "orig_rust_kernel": {
+          "noop_median_ms": 1727.865,
+          "noop_rss_mb": 199.615,
+          "line_shift_median_ms": 3136.02,
+          "line_shift_rss_mb": 416.295,
+          "edit_plus_new_median_ms": 10243.275,
+          "edit_plus_new_rss_mb": 1428.015
+        },
+        "blood_bcg": {
+          "noop_median_ms": 94.79,
+          "noop_rss_mb": 28.715,
+          "line_shift_median_ms": 604.32,
+          "line_shift_rss_mb": 227.805,
+          "edit_plus_new_median_ms": 591.705,
+          "edit_plus_new_rss_mb": 227.245
+        },
+        "blood_sqlite": {
+          "noop_median_ms": 89.19,
+          "noop_rss_mb": 28.565,
+          "line_shift_median_ms": 1787.225,
+          "line_shift_rss_mb": 556.325,
+          "edit_plus_new_median_ms": 986.53,
+          "edit_plus_new_rss_mb": 555.605
+        }
+      },
+      "t3a_cold_cli": {
+        "query": {
+          "orig_p50_ms": 643.765,
+          "orig_p95_ms": 708.78,
+          "orig_rss_mb": 384.63,
+          "blood_p50_ms": 4.085,
+          "blood_p95_ms": 7.82,
+          "blood_rss_mb": 6.145,
+          "speedup_p50_x": 157.6
+        },
+        "callers": {
+          "orig_p50_ms": 693.485,
+          "orig_p95_ms": 764.27,
+          "orig_rss_mb": 389.45,
+          "blood_p50_ms": 4.44,
+          "blood_p95_ms": 10.67,
+          "blood_rss_mb": 7.175,
+          "speedup_p50_x": 156.2
+        },
+        "impact_d2": {
+          "orig_p50_ms": 738.905,
+          "orig_p95_ms": 1374.45,
+          "orig_rss_mb": 398.785,
+          "blood_p50_ms": 5.085,
+          "blood_p95_ms": 11.47,
+          "blood_rss_mb": 11.175,
+          "speedup_p50_x": 145.3
+        },
+        "explore": {
+          "orig_p50_ms": 3436.39,
+          "orig_p95_ms": 4057.15,
+          "orig_rss_mb": 491.29,
+          "blood_p50_ms": 5.435,
+          "blood_p95_ms": 33.68,
+          "blood_rss_mb": 7.405,
+          "speedup_p50_x": 632.3
+        }
+      },
+      "t3b_warm_mcp": {
+        "orig_mcp": {
+          "init_ms": 442.68,
+          "total_calls": 126,
+          "ok_calls": 126,
+          "total_s": 60.81,
+          "calls_per_sec": 2.1,
+          "p50_ms": 55.315,
+          "p95_ms": 2420.515,
+          "p99_ms": 2664.406,
+          "steady_rss_mb": 57.88,
+          "steady_rss_anon_mb": 12.46,
+          "steady_rss_file_mb": 45.42,
+          "per_tool": {
+            "spannercg_search": {
+              "p50_ms": 44.604,
+              "p95_ms": 59.552,
+              "n": 25
+            },
+            "spannercg_node": {
+              "p50_ms": 15.335,
+              "p95_ms": 72.894,
+              "n": 25
+            },
+            "spannercg_callers": {
+              "p50_ms": 50.501,
+              "p95_ms": 75.062,
+              "n": 25
+            },
+            "spannercg_impact": {
+              "p50_ms": 91.015,
+              "p95_ms": 305.71,
+              "n": 25
+            },
+            "spannercg_explore": {
+              "p50_ms": 2233.1,
+              "p95_ms": 2664.406,
+              "n": 25
+            },
+            "spannercg_status": {
+              "p50_ms": 103.956,
+              "p95_ms": 103.956,
+              "n": 1
+            }
+          }
+        },
+        "blood_mcp": {
+          "init_ms": 0.71,
+          "total_calls": 126,
+          "ok_calls": 126,
+          "total_s": 0.032,
+          "calls_per_sec": 3989.8,
+          "p50_ms": 0.105,
+          "p95_ms": 0.756,
+          "p99_ms": 2.42,
+          "steady_rss_mb": 81.98,
+          "steady_rss_anon_mb": 1.41,
+          "steady_rss_file_mb": 80.57,
+          "per_tool": {
+            "spannercg_search": {
+              "p50_ms": 0.059,
+              "p95_ms": 0.444,
+              "n": 25
+            },
+            "spannercg_node": {
+              "p50_ms": 0.091,
+              "p95_ms": 0.303,
+              "n": 25
+            },
+            "spannercg_callers": {
+              "p50_ms": 0.096,
+              "p95_ms": 0.329,
+              "n": 25
+            },
+            "spannercg_impact": {
+              "p50_ms": 0.391,
+              "p95_ms": 0.923,
+              "n": 25
+            },
+            "spannercg_explore": {
+              "p50_ms": 0.13,
+              "p95_ms": 0.427,
+              "n": 25
+            },
+            "spannercg_status": {
+              "p50_ms": 0.031,
+              "p95_ms": 0.031,
+              "n": 1
+            }
+          }
+        }
+      },
+      "t4_accuracy": {
+        "orig_core_decls": 117522,
+        "blood_core_decls": 119924,
+        "core_overlap": 109902,
+        "core_decl_recall_pct": 93.5,
+        "core_decl_precision_pct": 91.6,
+        "golden_symbols_tested": 25,
+        "golden_symbol_found_pct": 100.0,
+        "golden_caller_file_recall_pct": 64.1,
+        "orig_nodes_by_kind": {
+          "class": 662,
+          "component": 304,
+          "constant": 17840,
+          "enum": 491,
+          "enum_member": 2347,
+          "file": 18531,
+          "function": 59561,
+          "import": 135337,
+          "interface": 7928,
+          "method": 39404,
+          "property": 15488,
+          "route": 573,
+          "struct": 10775,
+          "type_alias": 7333,
+          "variable": 4322
+        },
+        "blood_nodes_by_kind": {
+          "class": 640,
+          "component": 4190,
+          "constant": 18420,
+          "enum": 508,
+          "enum_member": 2337,
+          "file": 18718,
+          "function": 56644,
+          "import": 132267,
+          "interface": 7930,
+          "method": 47593,
+          "property": 65610,
+          "route": 1383,
+          "struct": 11442,
+          "type_alias": 7639,
+          "variable": 8098
+        }
+      }
+    }
+  },
+  "t5_blood_local_arch": {
+    "semantic_diff_bench": {
+      "summary": {
+        "file_path": "pkg/kubelet/kubelet.go",
+        "total_nodes_after": 423,
+        "total_edges_after": 538,
+        "nodes_inserted": 0,
+        "nodes_updated": 0,
+        "nodes_deleted": 0,
+        "nodes_unchanged": 423,
+        "edges_inserted": 0,
+        "edges_updated_inplace": 9,
+        "edges_deleted": 0,
+        "edges_unchanged": 529,
+        "incoming_edges_spared": 120,
+        "span_blob_bytes": 20321,
+        "decoupled_row_mutations": 11,
+        "decoupled_total_mutations": 11,
+        "legacy_row_mutations": 2164,
+        "legacy_total_mutations": 7710,
+        "reduction_factor_x10": 7009
+      },
+      "proto_bytes": 28667,
+      "grpc_frame_bytes": 28672,
+      "exact_nav_verified_nodes": 423,
+      "exact_nav_verified_edges": 538,
+      "nav_mismatches": 0,
+      "diff_and_encode_us": 590
+    },
+    "local_grpc_500_repos": {
+      "endpoint": "127.0.0.1:50087",
+      "channels": 4,
+      "pipeline_depth": 8,
+      "gzip": false,
+      "phase1_rpcs": 4,
+      "phase2_rpcs": 4,
+      "responses_received": 8,
+      "wire_bytes_sent": 910810,
+      "total_rows": 4150,
+      "encode_ms": 0,
+      "rpc_ms": 2,
+      "total_ms": 2,
+      "rpc_throughput_mb_s": 379
+    }
+  }
+}

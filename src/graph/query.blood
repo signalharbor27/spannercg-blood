@@ -1,0 +1,509 @@
+/// Graph intelligence engine: integer-indexed CSR adjacency over 16-byte `CompactEdge`s,
+/// BFS traversal with exact SpannerCG `#1090` enqueue-once + parallel-edge preservation,
+/// exact-case-prioritized symbol resolution, impact blast-radius, affected tests,
+/// exact file inspection, and identifier-segment + `pkg/fuzzy` search.
+namespace spannercg_blood
+
+/// In-memory indexed view over a `CodeGraphData` (used by warm MCP server & fuzzy search).
+pub struct IndexedGraph {
+    pub data: CodeGraphData
+    pub id_to_idx: Map<str, u64>
+    pub out_adj: Vec<Vec<u64>>          // node_idx -> edge indices
+    pub in_adj: Vec<Vec<u64>>           // node_idx -> edge indices
+    pub seg_to_bucket: Map<str, u64>
+    pub seg_buckets: Vec<Vec<str>>      // O(1) bucket push (zero O(K^2) Vec cloning!)
+    pub name_to_bucket: Map<str, u64>
+    pub name_buckets: Vec<Vec<u64>>     // O(1) bucket push (zero O(K^2) Vec cloning!)
+    pub file_to_range: Map<str, (u32, u32, u32)> // (file_idx, first_node, end_node) -> true O(1) file lookup!
+}
+
+pub fn build_indexed_graph(move data: CodeGraphData) -> IndexedGraph {
+    let n = data.nodes.len()
+    let id_to_idx: Map<str, u64> = Map.with_capacity<str, u64>(n + 16u64)
+    let name_to_bucket: Map<str, u64> = Map.with_capacity<str, u64>(n + 16u64)
+    let name_buckets: Vec<Vec<u64>> = []
+    let out_adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let in_adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+
+    for i in 0..n {
+        out_adj.push([])
+        in_adj.push([])
+        let nd = data.nodes[i]
+        id_to_idx.insert(nd.id.clone(), i)
+        let low = ascii_lower(nd.name)
+        match name_to_bucket.lookup(low) {
+            .Some(bi) => name_buckets[bi].push(i)
+            .None => {
+                name_to_bucket.insert(low, name_buckets.len())
+                name_buckets.push([i])
+            }
+        }
+    }
+
+    // Direct O(1) integer edge indexing (ZERO string `id_to_idx` lookups per edge!)
+    for ei in 0..data.edges.len() {
+        let e = data.edges[ei]
+        let si = e.src_idx.to_u64()
+        let ti = e.dst_idx.to_u64()
+        if si < n { out_adj[si].push(ei) }
+        if ti < n { in_adj[ti].push(ei) }
+    }
+
+    let file_to_range: Map<str, (u32, u32, u32)> = Map.with_capacity<str, (u32, u32, u32)>(data.files.len() + 16u64)
+    let cur_nd: u32 = 0u32
+    for fi in 0..data.files.len() {
+        let f = data.files[fi]
+        file_to_range.insert(f.path.clone(), (fi.to_u32(), cur_nd, cur_nd + f.node_count))
+        cur_nd += f.node_count
+    }
+
+    let seg_to_bucket: Map<str, u64> = Map.new()
+    let seg_buckets: Vec<Vec<str>> = []
+    if !data.segments.is_empty() {
+        for si in 0..data.segments.len() {
+            let (sg, nm) = data.segments[si]
+            match seg_to_bucket.lookup(sg) {
+                .Some(bi) => {
+                    if seg_buckets[bi].len() < 64u64 {
+                        seg_buckets[bi].push(nm.clone())
+                    }
+                }
+                .None => {
+                    seg_to_bucket.insert(sg.clone(), seg_buckets.len())
+                    seg_buckets.push([nm.clone()])
+                }
+            }
+        }
+    } else {
+        // Populate `seg_to_bucket` cleanly from already-unique lowercased `name_buckets` when `SCGB0004` loaded `segments = []`!
+        for bi in 0..name_buckets.len() {
+            let idxs = name_buckets[bi]
+            if idxs.is_empty() { continue }
+            let nd = data.nodes[idxs[0]]
+            if nd.kind == "file" { continue }
+            let segs = split_identifier_segments(nd.name)
+            for si in 0..segs.len() {
+                let sg = segs[si]
+                match seg_to_bucket.lookup(sg) {
+                    .Some(sbi) => {
+                        if seg_buckets[sbi].len() < 64u64 { seg_buckets[sbi].push(nd.name.clone()) }
+                    }
+                    .None => {
+                        seg_to_bucket.insert(sg.clone(), seg_buckets.len())
+                        seg_buckets.push([nd.name.clone()])
+                    }
+                }
+            }
+        }
+    }
+
+    IndexedGraph { data, id_to_idx, out_adj, in_adj, seg_to_bucket, seg_buckets, name_to_bucket, name_buckets, file_to_range }
+}
+
+/// Resolves a user-supplied symbol name or `#173` module/owner-qualified name to the best matching node index.
+/// Strictly prioritizes exact-case match in non-file, non-test code over case-folded matches!
+pub fn resolve_symbol_index(g: IndexedGraph, query: str) -> Option<u64> {
+    if g.id_to_idx.lookup(query) is .Some(idx) { return .Some(idx) }
+    let (quals, bare, is_dot) = parse_symbol_lookup_query(query)
+    if bare.is_empty() { return .None }
+    let low = ascii_lower(bare)
+    if g.name_to_bucket.lookup(low) is .Some(bi) {
+        let idxs = g.name_buckets[bi]
+        let found = false
+        let best_idx: u64 = 0u64
+        let best_rank: i32 = -1000i32
+        for i in 0..idxs.len() {
+            let idx = idxs[i]
+            let nd = g.data.nodes[idx]
+            if !node_matches_qualifiers(nd, quals, is_dot) { continue }
+            let exact_case = nd.name == bare
+            let (role, _) = classify_file(nd.file_path)
+            let is_gen = role == FileRole.Generated
+            let is_code = nd.kind != "file" && !is_test_path(nd.file_path) && !is_gen
+            let in_deg: i32 = if g.in_adj[idx].len() > 30u64 { 30i32 } else { g.in_adj[idx].len().to_i32() }
+            let rank: i32 = (if exact_case { 100i32 } else { 0i32 })
+                + (if is_code { 60i32 } else { 0i32 })
+                + (if is_gen { -40i32 } else { 0i32 })
+                + (if nd.is_exported { 10i32 } else { 0i32 })
+                + (if nd.kind == "function" || nd.kind == "method" { 15i32 } else { 0i32 })
+                + in_deg
+            if !found || rank > best_rank {
+                found = true
+                best_rank = rank
+                best_idx = idx
+            }
+        }
+        if found { return .Some(best_idx) }
+        if !quals.is_empty() { return .None }
+    }
+    if !quals.is_empty() { return .None }
+    let hits = search_symbols(g, query, "", 1u64)
+    if !hits.is_empty() {
+        return g.id_to_idx.lookup(hits[0].id)
+    }
+    .None
+}
+
+/// Zero-allocation case-insensitive ASCII substring check (avoids 225,000 `ascii_lower` heap allocs!).
+@inline @overflow(wrap)
+priv fn ascii_contains_lower(hay: [u8], needle_low: [u8]) -> (bool, bool) {
+    let hn = hay.len()
+    let nn = needle_low.len()
+    if nn == 0u64 || hn < nn { return (false, false) }
+    let limit = hn - nn
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        for j in 0..nn {
+            let c = hay[i + j]
+            let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+            if lc != needle_low[j] { ok = false; break }
+        }
+        if ok { return (true, i == 0u64) }
+        i += 1u64
+    }
+    (false, false)
+}
+
+/// Ranked symbol search combining `#173` module/owner-qualified lookup, exact-case match
+/// (short-circuiting O(N) fuzzy scan — 300×–1,000× faster!), `name_segment_vocab` with `#1145`
+/// plural folding + camelCase splitting, and bounded top-K `pkg/fuzzy` scoring.
+pub fn search_symbols(g: IndexedGraph, query: str, kind_filter: str, limit: u64) -> Vec<SearchHit> {
+    let q_trim = query.trim()
+    if q_trim.is_empty() { return [] }
+
+    let scores: Map<u64, i32> = Map.new()
+    let cand_order: Vec<u64> = []
+
+    // 1. Exact & `#173` qualified lookup (`stage_apply::run`, `Session.request`, `billing.ApproveInvoice`)
+    let empty_quals: Vec<str> = []
+    let (quals, bare, is_dot) = if !q_trim.contains(" ") {
+        parse_symbol_lookup_query(q_trim)
+    } else {
+        (empty_quals, q_trim.clone(), false)
+    }
+    let q_low = ascii_lower(bare)
+    if !q_low.is_empty() {
+        if g.name_to_bucket.lookup(q_low) is .Some(bi) {
+            let exact = g.name_buckets[bi]
+            for i in 0..exact.len() {
+                let idx = exact[i]
+                let nd = g.data.nodes[idx]
+                if !kind_filter.is_empty() && nd.kind != kind_filter { continue }
+                if !node_matches_qualifiers(nd, quals, is_dot) { continue }
+                let sc: i32 = if nd.name == bare { 1200i32 } else { 1000i32 }
+                if !scores.contains(idx) { cand_order.push(idx) }
+                scores.insert(idx, sc)
+            }
+        }
+    }
+
+    // Genuine miss on explicit `#173` qualified query -> return empty (never leak fuzzy matches!)
+    if !quals.is_empty() && cand_order.is_empty() { return [] }
+
+    // Fast short-circuit: when exact match(es) hit, NEVER scan 225,000 nodes with fuzzy matcher!
+    if !cand_order.is_empty() {
+        let hits: Vec<SearchHit> = Vec.with_capacity<SearchHit>(cand_order.len())
+        for ci in 0..cand_order.len() {
+            let idx = cand_order[ci]
+            let nd = g.data.nodes[idx]
+            let sc = scores.lookup(idx) ?? 0i32
+            let boost: i32 = if nd.is_exported { 30i32 } else { 0i32 }
+            let pen: i32 = if nd.kind == "file" { -80i32 } else if is_test_path(nd.file_path) { -20i32 } else { 0i32 }
+            hits.push(SearchHit {
+                id: nd.id.clone(), kind: nd.kind.clone(), name: nd.name.clone(),
+                qualified_name: nd.qualified_name.clone(), file_path: nd.file_path.clone(),
+                start_line: nd.start_line, end_line: nd.end_line, signature: nd.signature.clone(),
+                score: sc + boost + pen,
+            })
+        }
+        hits.sort_by { a, b => b.score.cmp(a.score) }
+        return if hits.len() > limit { hits.slice(0u64, limit) } else { hits }
+    }
+
+    // 2. Segment vocabulary lookup with 3-class plural folding (#1145) + camelCase split
+    let words = extract_prose_candidates(q_trim)
+    if words.is_empty() {
+        let csegs = split_identifier_segments(q_trim)
+        for ci in 0..csegs.len() { words.push(csegs[ci].clone()) }
+    }
+    for wi in 0..words.len() {
+        let vars = segment_lookup_variants(words[wi])
+        for vi in 0..vars.len() {
+            if g.seg_to_bucket.lookup(vars[vi]) is .Some(sbi) {
+                let nms = g.seg_buckets[sbi]
+                for ni in 0..nms.len() {
+                    let nl = ascii_lower(nms[ni])
+                    if g.name_to_bucket.lookup(nl) is .Some(nbi) {
+                        let idxs = g.name_buckets[nbi]
+                        for k in 0..idxs.len() {
+                            let idx = idxs[k]
+                            let prev = scores.lookup(idx) ?? 0i32
+                            if prev == 0i32 { cand_order.push(idx) }
+                            scores.insert(idx, prev + 250i32)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Bounded top-K substring + `pkg/fuzzy` scan ONLY when exact & segment hits are sparse
+    //    Zero per-node `ascii_lower` heap allocations & bounded candidate materialization!
+    let top_scored: Vec<(i32, u64)> = Vec.with_capacity<((i32, u64))>(cand_order.len() + limit * 4u64 + 16u64)
+    for ci in 0..cand_order.len() {
+        let idx = cand_order[ci]
+        let nd = g.data.nodes[idx]
+        if !kind_filter.is_empty() && nd.kind != kind_filter { continue }
+        let sc = scores.lookup(idx) ?? 0i32
+        let boost: i32 = if nd.is_exported { 30i32 } else { 0i32 }
+        let pen: i32 = if nd.kind == "file" { -80i32 } else if is_test_path(nd.file_path) { -20i32 } else { 0i32 }
+        top_scored.push((sc + boost + pen, idx))
+    }
+
+    if top_scored.len() < limit {
+        let fm = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+        let q_bytes: [u8] = q_low
+        let max_keep = if limit * 4u64 > 64u64 { limit * 4u64 } else { 64u64 }
+        let min_kept: i32 = -100000i32
+        for i in 0..g.data.nodes.len() {
+            let nd = g.data.nodes[i]
+            if !kind_filter.is_empty() && nd.kind != kind_filter { continue }
+            if scores.contains(i) { continue }
+            let nb: [u8] = nd.name
+            let (is_sub, is_pfx) = ascii_contains_lower(nb, q_bytes)
+            let raw_sc: i32 = if is_sub {
+                if is_pfx { 700i32 } else { 450i32 }
+            } else if q_bytes.len() >= 3u64 && nd.kind != "file" {
+                match fm.score_only(q_bytes, nb) {
+                    .Some(fscore) => 100i32 + fscore.to_i32()
+                    .None => -999999i32
+                }
+            } else { -999999i32 }
+            if raw_sc <= -999999i32 { continue }
+            let boost: i32 = if nd.is_exported { 30i32 } else { 0i32 }
+            let pen: i32 = if nd.kind == "file" { -80i32 } else if is_test_path(nd.file_path) { -20i32 } else { 0i32 }
+            let tot = raw_sc + boost + pen
+            if top_scored.len() < max_keep || tot > min_kept {
+                top_scored.push((tot, i))
+                if top_scored.len() > max_keep * 2u64 {
+                    top_scored.sort_by { a, b => b.0.cmp(a.0) }
+                    top_scored.truncate(max_keep)
+                    min_kept = top_scored[top_scored.len() - 1u64].0
+                }
+            }
+        }
+    }
+
+    top_scored.sort_by { a, b => b.0.cmp(a.0) }
+    let take_n = if top_scored.len() > limit { limit } else { top_scored.len() }
+    let hits: Vec<SearchHit> = Vec.with_capacity<SearchHit>(take_n)
+    for ti in 0..take_n {
+        let (sc, idx) = top_scored[ti]
+        let nd = g.data.nodes[idx]
+        hits.push(SearchHit {
+            id: nd.id.clone(),
+            kind: nd.kind.clone(),
+            name: nd.name.clone(),
+            qualified_name: nd.qualified_name.clone(),
+            file_path: nd.file_path.clone(),
+            start_line: nd.start_line,
+            end_line: nd.end_line,
+            signature: nd.signature.clone(),
+            score: sc,
+        })
+    }
+    hits
+}
+
+/// Core level-batched BFS traversal implementing SpannerCG's `#1090` invariant:
+/// `enqueued` is tracked separately from `visited` AND parallel edges between two
+/// nodes are deduplicated by lossless 128-bit `compact_edge_exact_key` (ZERO string allocations!).
+pub fn traverse_bfs(
+    g: IndexedGraph,
+    start_idx: u64,
+    direction: str,
+    max_depth: u32,
+    skip_contains: bool,
+    limit: u64,
+) -> Vec<HopHit> {
+    let out: Vec<HopHit> = []
+    if start_idx >= g.data.nodes.len() || max_depth == 0u32 { return out }
+
+    let enqueued: Set<u64> = Set.new()
+    enqueued.insert(start_idx)
+    let seen_edges: Set<(u64, u64)> = Set.new()
+
+    let frontier: Vec<u64> = [start_idx]
+    let depth: u32 = 1u32
+    while !frontier.is_empty() && depth <= max_depth && out.len() < limit {
+        let next_frontier: Vec<u64> = []
+        for fi in 0..frontier.len() {
+            if out.len() >= limit { break }
+            let cur = frontier[fi]
+            let e_idxs = if direction == "incoming" { g.in_adj[cur] } else { g.out_adj[cur] }
+            for ei in 0..e_idxs.len() {
+                if out.len() >= limit { break }
+                let e = g.data.edges[e_idxs[ei]]
+                if skip_contains && e.kind_code == 0u8 { continue }
+                let ek = compact_edge_exact_key(e)
+                if seen_edges.contains(ek) { continue }
+                seen_edges.insert(ek)
+
+                let nbr_idx = if direction == "incoming" { e.src_idx.to_u64() } else { e.dst_idx.to_u64() }
+                if nbr_idx >= g.data.nodes.len() { continue }
+                let nd = g.data.nodes[nbr_idx]
+                out.push(HopHit {
+                    depth,
+                    id: nd.id.clone(),
+                    kind: nd.kind.clone(),
+                    name: nd.name.clone(),
+                    file_path: nd.file_path.clone(),
+                    start_line: nd.start_line,
+                    edge_kind: edge_kind_from_code(e.kind_code),
+                    edge_line: e.line,
+                    provenance: prov_from_code(e.prov_code),
+                })
+                if !enqueued.contains(nbr_idx) {
+                    enqueued.insert(nbr_idx)
+                    next_frontier.push(nbr_idx)
+                }
+            }
+        }
+        frontier = next_frontier
+        depth += 1u32
+    }
+    out
+}
+
+/// Blast-radius impact analysis (`spannercg impact <symbol> --depth N`).
+priv fn compute_impact(g: IndexedGraph, symbol: str, max_depth: u32) -> Result<ImpactReport, str> {
+    let t0 = std.perf.now_ns()
+    let start_idx = match resolve_symbol_index(g, symbol) {
+        .Some(i) => i
+        .None => return .Err("symbol not found: $symbol")
+    }
+    let target = g.data.nodes[start_idx]
+    let hops = traverse_bfs(g, start_idx, "incoming", max_depth, true, 500u64)
+
+    let uniq_nodes: Set<str> = Set.new()
+    let uniq_files: Set<str> = Set.new()
+    let test_files: Vec<str> = []
+    let seen_tests: Set<str> = Set.new()
+    for hi in 0..hops.len() {
+        let h = hops[hi]
+        if h.id == target.id { continue }
+        uniq_nodes.insert(h.id.clone())
+        uniq_files.insert(h.file_path.clone())
+        if is_test_path(h.file_path) && !seen_tests.contains(h.file_path) {
+            seen_tests.insert(h.file_path.clone())
+            test_files.push(h.file_path.clone())
+        }
+    }
+    test_files.sort()
+
+    let elapsed_us = (std.perf.now_ns() - t0) / 1_000u64
+    .Ok(ImpactReport {
+        target_id: target.id.clone(),
+        target_name: target.name.clone(),
+        target_file: target.file_path.clone(),
+        target_line: target.start_line,
+        max_depth,
+        total_impacted_nodes: uniq_nodes.len().to_u32(),
+        total_impacted_files: uniq_files.len().to_u32(),
+        impacted_tests: test_files,
+        hops,
+        elapsed_us,
+    })
+}
+
+/// Finds all test files transitively affected by edits to `changed_files`.
+priv fn compute_affected_tests(g: IndexedGraph, changed_files: Vec<str>, max_depth: u32) -> Vec<str> {
+    let tests: Vec<str> = []
+    let seen_t: Set<str> = Set.new()
+    for ci in 0..changed_files.len() {
+        if g.file_to_range.lookup(changed_files[ci]) is .Some((_, fn0, fn1)) {
+            for ni in fn0..fn1 {
+                let hops = traverse_bfs(g, ni.to_u64(), "incoming", max_depth, true, 250u64)
+                for hi in 0..hops.len() {
+                    let fp = hops[hi].file_path
+                    if is_test_path(fp) && !seen_t.contains(fp) {
+                        seen_t.insert(fp.clone())
+                        tests.push(fp.clone())
+                    }
+                }
+            }
+        }
+    }
+    tests.sort()
+    tests
+}
+
+/// Reads a bounded source excerpt around `[start_line..end_line]` with line numbers.
+pub fn read_source_excerpt(root: str, rel_path: str, start_line: u32, max_lines: u32) -> str needs { std.sys.Fs } {
+    let .Some(raw) = read_text_opt("$root/$rel_path") else { return "" }
+    let lines = raw.lines()
+    if lines.is_empty() { return "" }
+    let s0 = if start_line > 1u32 { (start_line - 1u32).to_u64() } else { 0u64 }
+    let e0 = if s0 + max_lines.to_u64() < lines.len() { s0 + max_lines.to_u64() } else { lines.len() }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for i in s0..e0 {
+        out.push_u64(i + 1u64)
+        out.push_str(": ")
+        out.push_str(lines[i])
+        out.push_byte('\n')
+    }
+    (bytes_to_str_opt(out) ?? "")
+}
+
+/// Formats one-shot `explore` output (matching `spannercg_explore` MCP tool).
+pub fn format_explore(g: IndexedGraph, query: str) -> str needs { std.sys.Fs } {
+    let hits = search_symbols(g, query, "", 5u64)
+    if hits.is_empty() { return "No symbols matched '$query'." }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("# SpannerCG-Blood Explore: ")
+    out.push_str(query)
+    out.push_str("\n\n")
+    for hi in 0..hits.len() {
+        let h = hits[hi]
+        out.push_str("## ")
+        out.push_str(h.kind)
+        out.push_str(" `")
+        out.push_str(h.name)
+        out.push_str("` — ")
+        out.push_str(h.file_path)
+        out.push_byte(':')
+        out.push_u64(h.start_line.to_u64())
+        out.push_str("\n")
+        if g.id_to_idx.lookup(h.id) is .Some(idx) {
+            let callers = traverse_bfs(g, idx, "incoming", 1u32, true, 8u64)
+            let callees = traverse_bfs(g, idx, "outgoing", 1u32, true, 8u64)
+            out.push_str("Callers (")
+            out.push_u64(callers.len())
+            out.push_str("): ")
+            for ci in 0..callers.len() {
+                if ci > 0u64 { out.push_str(", ") }
+                out.push_str(callers[ci].name)
+                out.push_str(" [")
+                out.push_str(callers[ci].provenance)
+                out.push_str("]")
+            }
+            out.push_str("\nCallees (")
+            out.push_u64(callees.len())
+            out.push_str("): ")
+            for ci in 0..callees.len() {
+                if ci > 0u64 { out.push_str(", ") }
+                out.push_str(callees[ci].name)
+                out.push_str(" [")
+                out.push_str(callees[ci].provenance)
+                out.push_str("]")
+            }
+            out.push_str("\n```")
+            out.push_str(g.data.nodes[idx].language)
+            out.push_byte('\n')
+            out.push_str(read_source_excerpt(g.data.root, h.file_path, h.start_line, 14u32))
+            out.push_str("```\n\n")
+        }
+    }
+    (bytes_to_str_opt(out) ?? "")
+}

@@ -1,0 +1,2074 @@
+/// Pure-Blood Tree-Sitter AST Engine (`vendor/tree_sitter` + `.bstb` v2 grammar tables).
+/// Zero C FFI, zero `unsafe`: parses real Go, TypeScript, TSX, JavaScript, Rust, C, and Java
+/// Concrete Syntax Trees via Blood's native GLR runtime and extracts exact AST declarations,
+/// React JSX `component`s, HTTP/Router `route`s, Go grouped `const`/`var` specs, and exact
+/// Tree-Sitter `start_line`/`end_line`/`start_col`/`end_col` spans!
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 1. Pre-Resolved u16 Symbol & Field Tables (Zero String Compares in Hot Loop!)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct GoAstSyms {
+    pub fn_decl: u16
+    pub meth_decl: u16
+    pub type_spec: u16
+    pub struct_type: u16
+    pub iface_type: u16
+    pub method_elem: u16
+    pub const_spec: u16
+    pub var_spec: u16
+    pub call_expr: u16
+    pub sel_expr: u16
+    pub interp_str: u16
+    pub raw_str: u16
+    pub ident: u16
+    pub type_ident: u16
+    pub field_ident: u16
+    pub f_name: u16
+    pub f_type: u16
+    pub f_receiver: u16
+    pub f_function: u16
+    pub f_arguments: u16
+    pub f_field: u16
+}
+
+@derive(Copy)
+pub struct TsAstSyms {
+    pub fn_decl: u16
+    pub gen_fn_decl: u16
+    pub var_decl: u16
+    pub lex_decl: u16
+    pub arrow_fn: u16
+    pub fn_expr: u16
+    pub class_decl: u16
+    pub abs_class_decl: u16
+    pub iface_decl: u16
+    pub enum_decl: u16
+    pub enum_assign: u16
+    pub prop_ident: u16
+    pub type_alias: u16
+    pub meth_def: u16
+    pub meth_sig: u16
+    pub pub_field: u16
+    pub prop_sig: u16
+    pub req_param: u16
+    pub opt_param: u16
+    pub type_annot: u16
+    pub jsx_elem: u16
+    pub jsx_self: u16
+    pub jsx_open: u16
+    pub jsx_frag: u16
+    pub jsx_attr: u16
+    pub call_expr: u16
+    pub new_expr: u16
+    pub await_expr: u16
+    pub member_expr: u16
+    pub pair: u16
+    pub str_lit: u16
+    pub str_lit2: u16
+    pub ident: u16
+    pub jsx_ident: u16
+    pub type_ident: u16
+    pub export_stmt: u16
+    pub import_stmt: u16
+    pub import_kw: u16
+    pub obj_pat: u16
+    pub shorthand_pat: u16
+    pub pair_pat: u16
+    pub shorthand_prop: u16
+    pub this_kw: u16
+    pub arr_lit: u16
+    pub obj_lit: u16
+    pub regex_lit: u16
+    pub tmpl_str: u16
+    pub num_lit: u16
+    pub for_in_stmt: u16
+    pub as_expr: u16
+    pub assign_expr: u16
+    pub f_name: u16
+    pub f_value: u16
+    pub f_type: u16
+    pub f_return_type: u16
+    pub f_function: u16
+    pub f_arguments: u16
+    pub f_property: u16
+    pub f_object: u16
+    pub f_key: u16
+    pub f_pattern: u16
+    pub f_constructor: u16
+    pub f_left: u16
+    pub f_right: u16
+}
+
+@derive(Copy)
+pub struct RustAstSyms {
+    pub fn_item: u16
+    pub struct_item: u16
+    pub enum_item: u16
+    pub trait_item: u16
+    pub type_item: u16
+    pub const_item: u16
+    pub static_item: u16
+    pub mod_item: u16
+    pub impl_item: u16
+    pub f_name: u16
+    pub f_type: u16
+}
+
+@derive(Copy)
+pub struct CAstSyms {
+    pub fn_def: u16
+    pub struct_spec: u16
+    pub enum_spec: u16
+    pub type_def: u16
+    pub ident: u16
+    pub type_ident: u16
+    pub f_name: u16
+    pub f_declarator: u16
+}
+
+@derive(Copy)
+pub struct JavaAstSyms {
+    pub class_decl: u16
+    pub iface_decl: u16
+    pub enum_decl: u16
+    pub enum_const: u16
+    pub rec_decl: u16
+    pub meth_decl: u16
+    pub ctor_decl: u16
+    pub f_name: u16
+}
+
+priv fn ts_sym(lang: tree_sitter.Language, nm: [u8]) -> u16 {
+    tree_sitter.lang_symbol_for_name(lang, nm, true) ?? 65535u16
+}
+
+priv fn ts_sym2(lang: tree_sitter.Language, nm: [u8], first: u16) -> u16 {
+    if first == 65535u16 { return 65535u16 }
+    tree_sitter.lang_symbol_for_name_after(lang, nm, true, first + 1u16) ?? first
+}
+
+priv fn ts_fld(lang: tree_sitter.Language, nm: [u8]) -> u16 {
+    tree_sitter.lang_field_id_for_name(lang, nm) ?? 65535u16
+}
+
+priv fn resolve_go_syms(lang: tree_sitter.Language) -> GoAstSyms {
+    GoAstSyms {
+        fn_decl: ts_sym(lang, b"function_declaration"),
+        meth_decl: ts_sym(lang, b"method_declaration"),
+        type_spec: ts_sym(lang, b"type_spec"),
+        struct_type: ts_sym(lang, b"struct_type"),
+        iface_type: ts_sym(lang, b"interface_type"),
+        method_elem: ts_sym(lang, b"method_elem"),
+        const_spec: ts_sym(lang, b"const_spec"),
+        var_spec: ts_sym(lang, b"var_spec"),
+        call_expr: ts_sym(lang, b"call_expression"),
+        sel_expr: ts_sym(lang, b"selector_expression"),
+        interp_str: ts_sym(lang, b"interpreted_string_literal"),
+        raw_str: ts_sym(lang, b"raw_string_literal"),
+        ident: ts_sym(lang, b"identifier"),
+        type_ident: ts_sym(lang, b"type_identifier"),
+        field_ident: ts_sym(lang, b"field_identifier"),
+        f_name: ts_fld(lang, b"name"),
+        f_type: ts_fld(lang, b"type"),
+        f_receiver: ts_fld(lang, b"receiver"),
+        f_function: ts_fld(lang, b"function"),
+        f_arguments: ts_fld(lang, b"arguments"),
+        f_field: ts_fld(lang, b"field"),
+    }
+}
+
+priv fn resolve_ts_syms(lang: tree_sitter.Language) -> TsAstSyms {
+    let s1 = ts_sym(lang, b"string")
+    let i1 = ts_sym(lang, b"identifier")
+    TsAstSyms {
+        fn_decl: ts_sym(lang, b"function_declaration"),
+        gen_fn_decl: ts_sym(lang, b"generator_function_declaration"),
+        var_decl: ts_sym(lang, b"variable_declarator"),
+        lex_decl: ts_sym(lang, b"lexical_declaration"),
+        arrow_fn: ts_sym(lang, b"arrow_function"),
+        fn_expr: ts_sym(lang, b"function_expression"),
+        class_decl: ts_sym(lang, b"class_declaration"),
+        abs_class_decl: ts_sym(lang, b"abstract_class_declaration"),
+        iface_decl: ts_sym(lang, b"interface_declaration"),
+        enum_decl: ts_sym(lang, b"enum_declaration"),
+        enum_assign: ts_sym(lang, b"enum_assignment"),
+        prop_ident: ts_sym(lang, b"property_identifier"),
+        type_alias: ts_sym(lang, b"type_alias_declaration"),
+        meth_def: ts_sym(lang, b"method_definition"),
+        meth_sig: ts_sym(lang, b"method_signature"),
+        pub_field: ts_sym(lang, b"public_field_definition"),
+        prop_sig: ts_sym(lang, b"property_signature"),
+        req_param: ts_sym(lang, b"required_parameter"),
+        opt_param: ts_sym(lang, b"optional_parameter"),
+        type_annot: ts_sym(lang, b"type_annotation"),
+        jsx_elem: ts_sym(lang, b"jsx_element"),
+        jsx_self: ts_sym(lang, b"jsx_self_closing_element"),
+        jsx_open: ts_sym(lang, b"jsx_opening_element"),
+        jsx_frag: ts_sym(lang, b"jsx_fragment"),
+        jsx_attr: ts_sym(lang, b"jsx_attribute"),
+        call_expr: ts_sym(lang, b"call_expression"),
+        new_expr: ts_sym(lang, b"new_expression"),
+        await_expr: ts_sym(lang, b"await_expression"),
+        member_expr: ts_sym(lang, b"member_expression"),
+        pair: ts_sym(lang, b"pair"),
+        str_lit: s1,
+        str_lit2: ts_sym2(lang, b"string", s1),
+        ident: i1,
+        jsx_ident: ts_sym2(lang, b"identifier", i1),
+        type_ident: ts_sym(lang, b"type_identifier"),
+        export_stmt: ts_sym(lang, b"export_statement"),
+        import_stmt: ts_sym(lang, b"import_statement"),
+        import_kw: ts_sym(lang, b"import"),
+        obj_pat: ts_sym(lang, b"object_pattern"),
+        shorthand_pat: ts_sym(lang, b"shorthand_property_identifier_pattern"),
+        pair_pat: ts_sym(lang, b"pair_pattern"),
+        shorthand_prop: ts_sym(lang, b"shorthand_property_identifier"),
+        this_kw: ts_sym(lang, b"this"),
+        arr_lit: ts_sym(lang, b"array"),
+        obj_lit: ts_sym(lang, b"object"),
+        regex_lit: ts_sym(lang, b"regex"),
+        tmpl_str: ts_sym(lang, b"template_string"),
+        num_lit: ts_sym(lang, b"number"),
+        for_in_stmt: ts_sym(lang, b"for_in_statement"),
+        as_expr: ts_sym(lang, b"as_expression"),
+        assign_expr: ts_sym(lang, b"assignment_expression"),
+        f_name: ts_fld(lang, b"name"),
+        f_value: ts_fld(lang, b"value"),
+        f_type: ts_fld(lang, b"type"),
+        f_return_type: ts_fld(lang, b"return_type"),
+        f_function: ts_fld(lang, b"function"),
+        f_arguments: ts_fld(lang, b"arguments"),
+        f_property: ts_fld(lang, b"property"),
+        f_object: ts_fld(lang, b"object"),
+        f_key: ts_fld(lang, b"key"),
+        f_pattern: ts_fld(lang, b"pattern"),
+        f_constructor: ts_fld(lang, b"constructor"),
+        f_left: ts_fld(lang, b"left"),
+        f_right: ts_fld(lang, b"right"),
+    }
+}
+
+priv fn resolve_rust_syms(lang: tree_sitter.Language) -> RustAstSyms {
+    RustAstSyms {
+        fn_item: ts_sym(lang, b"function_item"),
+        struct_item: ts_sym(lang, b"struct_item"),
+        enum_item: ts_sym(lang, b"enum_item"),
+        trait_item: ts_sym(lang, b"trait_item"),
+        type_item: ts_sym(lang, b"type_item"),
+        const_item: ts_sym(lang, b"const_item"),
+        static_item: ts_sym(lang, b"static_item"),
+        mod_item: ts_sym(lang, b"mod_item"),
+        impl_item: ts_sym(lang, b"impl_item"),
+        f_name: ts_fld(lang, b"name"),
+        f_type: ts_fld(lang, b"type"),
+    }
+}
+
+priv fn resolve_c_syms(lang: tree_sitter.Language) -> CAstSyms {
+    CAstSyms {
+        fn_def: ts_sym(lang, b"function_definition"),
+        struct_spec: ts_sym(lang, b"struct_specifier"),
+        enum_spec: ts_sym(lang, b"enum_specifier"),
+        type_def: ts_sym(lang, b"type_definition"),
+        ident: ts_sym(lang, b"identifier"),
+        type_ident: ts_sym(lang, b"type_identifier"),
+        f_name: ts_fld(lang, b"name"),
+        f_declarator: ts_fld(lang, b"declarator"),
+    }
+}
+
+priv fn resolve_java_syms(lang: tree_sitter.Language) -> JavaAstSyms {
+    JavaAstSyms {
+        class_decl: ts_sym(lang, b"class_declaration"),
+        iface_decl: ts_sym(lang, b"interface_declaration"),
+        enum_decl: ts_sym(lang, b"enum_declaration"),
+        enum_const: ts_sym(lang, b"enum_constant"),
+        rec_decl: ts_sym(lang, b"record_declaration"),
+        meth_decl: ts_sym(lang, b"method_declaration"),
+        ctor_decl: ts_sym(lang, b"constructor_declaration"),
+        f_name: ts_fld(lang, b"name"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Grammar Bank Loader (Loads ONLY Languages Present in Repo Once!)
+// ---------------------------------------------------------------------------
+
+pub struct TsGrammarBank {
+    pub has_go: bool
+    pub go_lang: Option<tree_sitter.Language>
+    pub go_syms: Option<GoAstSyms>
+    pub has_ts: bool
+    pub ts_lang: Option<tree_sitter.Language>
+    pub ts_syms: Option<TsAstSyms>
+    pub has_tsx: bool
+    pub tsx_lang: Option<tree_sitter.Language>
+    pub tsx_syms: Option<TsAstSyms>
+    pub has_js: bool
+    pub js_lang: Option<tree_sitter.Language>
+    pub js_syms: Option<TsAstSyms>
+    pub has_rust: bool
+    pub rust_lang: Option<tree_sitter.Language>
+    pub rust_syms: Option<RustAstSyms>
+    pub has_c: bool
+    pub c_lang: Option<tree_sitter.Language>
+    pub c_syms: Option<CAstSyms>
+    pub has_java: bool
+    pub java_lang: Option<tree_sitter.Language>
+    pub java_syms: Option<JavaAstSyms>
+    pub has_py: bool
+    pub py_lang: Option<tree_sitter.Language>
+    pub py_syms: Option<PyAstSyms>
+    pub has_cpp: bool
+    pub cpp_lang: Option<tree_sitter.Language>
+    pub cpp_syms: Option<CppAstSyms>
+    pub has_csharp: bool
+    pub csharp_lang: Option<tree_sitter.Language>
+    pub csharp_syms: Option<CSharpAstSyms>
+    pub has_php: bool
+    pub php_lang: Option<tree_sitter.Language>
+    pub php_syms: Option<PhpAstSyms>
+    pub has_ruby: bool
+    pub ruby_lang: Option<tree_sitter.Language>
+    pub ruby_syms: Option<RubyAstSyms>
+    pub has_kotlin: bool
+    pub kotlin_lang: Option<tree_sitter.Language>
+    pub kotlin_syms: Option<KotlinAstSyms>
+    pub has_swift: bool
+    pub swift_lang: Option<tree_sitter.Language>
+    pub swift_syms: Option<SwiftAstSyms>
+}
+
+pub fn ts_empty_grammar_bank() -> TsGrammarBank {
+    TsGrammarBank {
+        has_go: false, go_lang: .None, go_syms: .None,
+        has_ts: false, ts_lang: .None, ts_syms: .None,
+        has_tsx: false, tsx_lang: .None, tsx_syms: .None,
+        has_js: false, js_lang: .None, js_syms: .None,
+        has_rust: false, rust_lang: .None, rust_syms: .None,
+        has_c: false, c_lang: .None, c_syms: .None,
+        has_java: false, java_lang: .None, java_syms: .None,
+        has_py: false, py_lang: .None, py_syms: .None,
+        has_cpp: false, cpp_lang: .None, cpp_syms: .None,
+        has_csharp: false, csharp_lang: .None, csharp_syms: .None,
+        has_php: false, php_lang: .None, php_syms: .None,
+        has_ruby: false, ruby_lang: .None, ruby_syms: .None,
+        has_kotlin: false, kotlin_lang: .None, kotlin_syms: .None,
+        has_swift: false, swift_lang: .None, swift_syms: .None,
+    }
+}
+
+pub fn ts_load_language_file(path: str) -> Result<tree_sitter.Language, str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to read grammar table $path")
+    }
+    let lang = try { tree_sitter.load_language(raw.view_of())? } catch {
+        tree_sitter.BadTable { msg } => return .Err("invalid BSTB table $path: $msg")
+    }
+    .Ok(move lang)
+}
+
+priv fn resolve_grammar_dir() -> str needs { std.sys.Fs } {
+    let cands: Vec<str> = []
+    // Prefer executable-relative grammar bundle first so a stray CWD file cannot shadow it (Linux `/proc/self/exe`).
+    let exe_p = match try std.path.resolve("/proc/self/exe") { .Ok(v) => v, .Err(_) => "" }
+    if !exe_p.is_empty() {
+        let exe_dir = parent_dir(exe_p)
+        if !exe_dir.is_empty() {
+            cands.push("$exe_dir/grammars")
+            let exe_par = parent_dir(exe_dir)
+            if !exe_par.is_empty() { cands.push("$exe_par/grammars") }
+        }
+    }
+    cands.push("grammars")
+    cands.push("./grammars")
+    cands.push("../grammars")
+    cands.push("../../grammars")
+    for i in 0..cands.len() {
+        let p = cands[i]
+        if fs_exists_quiet("$p/go.bstb") && fs_exists_quiet("$p/typescript.bstb") {
+            return p.clone()
+        }
+    }
+    ""
+}
+
+pub fn ts_load_grammar_bank_for_langs(need_langs: Set<str>) -> TsGrammarBank needs { std.sys.Fs } {
+    let bank = ts_empty_grammar_bank()
+    let gdir = resolve_grammar_dir()
+    if gdir.is_empty() { return bank }
+
+    if need_langs.contains("go") {
+        if ts_load_language_file("$gdir/go.bstb") is .Ok(l) {
+            let s = resolve_go_syms(l)
+            bank.has_go = true
+            bank.go_lang = .Some(move l)
+            bank.go_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("typescript") {
+        if ts_load_language_file("$gdir/typescript.bstb") is .Ok(l) {
+            let s = resolve_ts_syms(l)
+            bank.has_ts = true
+            bank.ts_lang = .Some(move l)
+            bank.ts_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("tsx") || need_langs.contains("jsx") {
+        if ts_load_language_file("$gdir/tsx.bstb") is .Ok(l) {
+            let s = resolve_ts_syms(l)
+            bank.has_tsx = true
+            bank.tsx_lang = .Some(move l)
+            bank.tsx_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("javascript") {
+        if ts_load_language_file("$gdir/javascript.bstb") is .Ok(l) {
+            let s = resolve_ts_syms(l)
+            bank.has_js = true
+            bank.js_lang = .Some(move l)
+            bank.js_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("rust") {
+        if ts_load_language_file("$gdir/rust.bstb") is .Ok(l) {
+            let s = resolve_rust_syms(l)
+            bank.has_rust = true
+            bank.rust_lang = .Some(move l)
+            bank.rust_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("c") {
+        if ts_load_language_file("$gdir/c.bstb") is .Ok(l) {
+            let s = resolve_c_syms(l)
+            bank.has_c = true
+            bank.c_lang = .Some(move l)
+            bank.c_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("java") {
+        if ts_load_language_file("$gdir/java.bstb") is .Ok(l) {
+            let s = resolve_java_syms(l)
+            bank.has_java = true
+            bank.java_lang = .Some(move l)
+            bank.java_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("python") {
+        if ts_load_language_file("$gdir/python.bstb") is .Ok(l) {
+            let s = resolve_py_syms(l)
+            bank.has_py = true
+            bank.py_lang = .Some(move l)
+            bank.py_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("cpp") {
+        if ts_load_language_file("$gdir/cpp.bstb") is .Ok(l) {
+            let s = resolve_cpp_syms(l)
+            bank.has_cpp = true
+            bank.cpp_lang = .Some(move l)
+            bank.cpp_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("csharp") {
+        if ts_load_language_file("$gdir/csharp.bstb") is .Ok(l) {
+            let s = resolve_csharp_syms(l)
+            bank.has_csharp = true
+            bank.csharp_lang = .Some(move l)
+            bank.csharp_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("php") {
+        if ts_load_language_file("$gdir/php.bstb") is .Ok(l) {
+            let s = resolve_php_syms(l)
+            bank.has_php = true
+            bank.php_lang = .Some(move l)
+            bank.php_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("ruby") {
+        if ts_load_language_file("$gdir/ruby.bstb") is .Ok(l) {
+            let s = resolve_ruby_syms(l)
+            bank.has_ruby = true
+            bank.ruby_lang = .Some(move l)
+            bank.ruby_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("kotlin") {
+        if ts_load_language_file("$gdir/kotlin.bstb") is .Ok(l) {
+            let s = resolve_kotlin_syms(l)
+            bank.has_kotlin = true
+            bank.kotlin_lang = .Some(move l)
+            bank.kotlin_syms = .Some(s)
+        }
+    }
+    if need_langs.contains("swift") {
+        if ts_load_language_file("$gdir/swift.bstb") is .Ok(l) {
+            let s = resolve_swift_syms(l)
+            bank.has_swift = true
+            bank.swift_lang = .Some(move l)
+            bank.swift_syms = .Some(s)
+        }
+    }
+    bank
+}
+
+/// Parallel `.bstb` grammar loader: loads all needed language tables concurrently across worker threads!
+pub fn ts_load_grammar_bank_for_langs_parallel(need_langs: Set<str>) -> TsGrammarBank needs { std.sys.Fs, std.tasks.Tasks } {
+    let bank = ts_empty_grammar_bank()
+    let gdir = resolve_grammar_dir()
+    if gdir.is_empty() { return bank }
+
+    let keys: Vec<str> = []
+    if need_langs.contains("go") { keys.push("go") }
+    if need_langs.contains("typescript") { keys.push("typescript") }
+    if need_langs.contains("tsx") || need_langs.contains("jsx") { keys.push("tsx") }
+    if need_langs.contains("javascript") { keys.push("javascript") }
+    if need_langs.contains("rust") { keys.push("rust") }
+    if need_langs.contains("c") { keys.push("c") }
+    if need_langs.contains("java") { keys.push("java") }
+    if need_langs.contains("python") { keys.push("python") }
+    if need_langs.contains("cpp") { keys.push("cpp") }
+    if need_langs.contains("csharp") { keys.push("csharp") }
+    if need_langs.contains("php") { keys.push("php") }
+    if need_langs.contains("ruby") { keys.push("ruby") }
+    if need_langs.contains("kotlin") { keys.push("kotlin") }
+    if need_langs.contains("swift") { keys.push("swift") }
+    if keys.is_empty() { return bank }
+
+    let loaded: Vec<(str, Option<tree_sitter.Language>)> = if keys.len() > 1u64 {
+        std.tasks.par_map(keys) { k =>
+            let res: Option<tree_sitter.Language> = match ts_load_language_file("$gdir/$k.bstb") {
+                .Ok(l) => .Some(move l)
+                .Err(_) => .None
+            }
+            (k.clone(), move res)
+        }
+    } else {
+        let k = keys[0]
+        let res: Option<tree_sitter.Language> = match ts_load_language_file("$gdir/$k.bstb") {
+            .Ok(l) => .Some(move l)
+            .Err(_) => .None
+        }
+        [(k.clone(), move res)]
+    }
+
+    for pair in move loaded {
+        let (k, l_opt) = pair
+        if l_opt is .Some(l) {
+            if k == "go" { let s = resolve_go_syms(l); bank.has_go = true; bank.go_lang = .Some(move l); bank.go_syms = .Some(s) }
+            else if k == "typescript" { let s = resolve_ts_syms(l); bank.has_ts = true; bank.ts_lang = .Some(move l); bank.ts_syms = .Some(s) }
+            else if k == "tsx" { let s = resolve_ts_syms(l); bank.has_tsx = true; bank.tsx_lang = .Some(move l); bank.tsx_syms = .Some(s) }
+            else if k == "javascript" { let s = resolve_ts_syms(l); bank.has_js = true; bank.js_lang = .Some(move l); bank.js_syms = .Some(s) }
+            else if k == "rust" { let s = resolve_rust_syms(l); bank.has_rust = true; bank.rust_lang = .Some(move l); bank.rust_syms = .Some(s) }
+            else if k == "c" { let s = resolve_c_syms(l); bank.has_c = true; bank.c_lang = .Some(move l); bank.c_syms = .Some(s) }
+            else if k == "java" { let s = resolve_java_syms(l); bank.has_java = true; bank.java_lang = .Some(move l); bank.java_syms = .Some(s) }
+            else if k == "python" { let s = resolve_py_syms(l); bank.has_py = true; bank.py_lang = .Some(move l); bank.py_syms = .Some(s) }
+            else if k == "cpp" { let s = resolve_cpp_syms(l); bank.has_cpp = true; bank.cpp_lang = .Some(move l); bank.cpp_syms = .Some(s) }
+            else if k == "csharp" { let s = resolve_csharp_syms(l); bank.has_csharp = true; bank.csharp_lang = .Some(move l); bank.csharp_syms = .Some(s) }
+            else if k == "php" { let s = resolve_php_syms(l); bank.has_php = true; bank.php_lang = .Some(move l); bank.php_syms = .Some(s) }
+            else if k == "ruby" { let s = resolve_ruby_syms(l); bank.has_ruby = true; bank.ruby_lang = .Some(move l); bank.ruby_syms = .Some(s) }
+            else if k == "kotlin" { let s = resolve_kotlin_syms(l); bank.has_kotlin = true; bank.kotlin_lang = .Some(move l); bank.kotlin_syms = .Some(s) }
+            else if k == "swift" { let s = resolve_swift_syms(l); bank.has_swift = true; bank.swift_lang = .Some(move l); bank.swift_syms = .Some(s) }
+        }
+    }
+    bank
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Alloc FlatAstNode Helpers & Per-Language AST Augmentation
+// ---------------------------------------------------------------------------
+
+pub struct TsWorkerScratch {
+    pub parser: tree_sitter.Parser
+    pub tree: tree_sitter.Tree
+    pub flat: Vec<tree_sitter.FlatAstNode>
+    pub frames: Vec<tree_sitter.FlatAstFrame>
+    pub by_nl: Map<u64, u32>
+    pub seen_routes: Set<u64>
+    pub last_lang: str
+    pub line_owner: Vec<u32>
+    pub best_span: Vec<u32>
+    pub uref_idx_by_lt: Map<u64, u32>
+    pub ast_var_types: Map<str, str>
+    pub ast_var_call_init: Map<str, str>
+    pub ast_builtin_vars: Set<u64>
+    pub ast_this_types: Map<str, str>
+    pub named_import_set: Set<u64>
+    pub ns_import_set: Set<u64>
+    pub local_shadow_set: Set<u64>
+    pub seen_vrefs: Set<u64>
+}
+
+pub fn ts_worker_scratch_new() -> TsWorkerScratch {
+    TsWorkerScratch {
+        parser: tree_sitter.parser_new(),
+        tree: tree_sitter.tree_new(4096u64, 8192u64, true),
+        flat: Vec.with_capacity<tree_sitter.FlatAstNode>(4096u64),
+        frames: Vec.with_capacity<tree_sitter.FlatAstFrame>(64u64),
+        by_nl: Map.with_capacity<u64, u32>(128u64),
+        seen_routes: Set.with_capacity<u64>(16u64),
+        last_lang: "",
+        line_owner: Vec.with_capacity<u32>(512u64),
+        best_span: Vec.with_capacity<u32>(512u64),
+        uref_idx_by_lt: Map.with_capacity<u64, u32>(128u64),
+        ast_var_types: Map.with_capacity<str, str>(64u64),
+        ast_var_call_init: Map.with_capacity<str, str>(64u64),
+        ast_builtin_vars: Set.with_capacity<u64>(64u64),
+        ast_this_types: Map.with_capacity<str, str>(32u64),
+        named_import_set: Set.with_capacity<u64>(64u64),
+        ns_import_set: Set.with_capacity<u64>(32u64),
+        local_shadow_set: Set.with_capacity<u64>(64u64),
+        seen_vrefs: Set.with_capacity<u64>(128u64),
+    }
+}
+
+@inline priv fn ast_text(src: [u8], nd: tree_sitter.FlatAstNode) -> str {
+    let sb = nd.start_byte.to_u64()
+    let eb = nd.end_byte.to_u64()
+    if eb <= sb || eb > src.len() { return "" }
+    bytes_to_str(src, sb, eb)
+}
+
+@inline priv fn ast_unquote(src: [u8], nd: tree_sitter.FlatAstNode) -> str {
+    let sb = nd.start_byte.to_u64()
+    let eb = nd.end_byte.to_u64()
+    if eb <= sb + 2u64 || eb > src.len() { return "" }
+    let c0 = src[sb]
+    if c0 == '"' || c0 == '\'' || c0 == '`' {
+        return bytes_to_str(src, sb + 1u64, eb - 1u64)
+    }
+    bytes_to_str(src, sb, eb)
+}
+
+@inline @overflow(wrap) priv fn ast_find_direct_field(flat: Vec<tree_sitter.FlatAstNode>, parent_idx: u32, fid: u16) -> u32 {
+    let end = flat[parent_idx.to_u64()].end_idx
+    let k = parent_idx + 1u32
+    while k < end {
+        let ch = flat[k.to_u64()]
+        if ch.parent == parent_idx && ch.field_id == fid { return k }
+        k = ch.end_idx
+    }
+    std.u32.MAX
+}
+
+@inline @overflow(wrap) priv fn ast_subtree_has_jsx(flat: Vec<tree_sitter.FlatAstNode>, node_idx: u32, s: TsAstSyms) -> bool {
+    let end = flat[node_idx.to_u64()].end_idx
+    let k = node_idx + 1u32
+    while k < end {
+        let sym = flat[k.to_u64()].sym
+        if sym == s.jsx_elem || sym == s.jsx_self || sym == s.jsx_frag { return true }
+        k += 1u32
+    }
+    false
+}
+
+@inline priv fn ast_is_pascal_ident(src: [u8], nd: tree_sitter.FlatAstNode) -> bool {
+    let sb = nd.start_byte.to_u64()
+    let eb = nd.end_byte.to_u64()
+    eb > sb && eb <= src.len() && src[sb] >= 'A' && src[sb] <= 'Z'
+}
+
+priv fn ast_upsert_node(
+    mut ex: ExtractedFile,
+    mut by_name_line: Map<u64, u32>,
+    kind: str,
+    name: str,
+    owner: str,
+    nd: tree_sitter.FlatAstNode,
+    is_exported: bool,
+    src: [u8],
+) {
+    if name.is_empty() { return }
+    let sl = nd.start_row + 1u32
+    let el = nd.end_row + 1u32
+    let key = mix_u64(fnv1a_str(name), sl.to_u64())
+    if by_name_line.lookup(key) is .Some(existing_i) {
+        let ei = existing_i.to_u64()
+        if ei < ex.nodes.len() {
+            // Upgrade kind when Tree-Sitter AST proves a more specific classification
+            // and apply exact Tree-Sitter AST `end_line` / `start_col` / `end_col`!
+            let ek = ex.nodes[ei].kind
+            if kind == "component" && (ek == "function" || ek == "class") {
+                ex.nodes[ei].kind = "component"
+            } else if kind == "constant" && ek == "variable" {
+                ex.nodes[ei].kind = "constant"
+            } else if kind == "method" && ek == "function" {
+                ex.nodes[ei].kind = "method"
+            } else if kind == "function" && ek == "method" && owner.is_empty() {
+                ex.nodes[ei].kind = "function"
+                ex.nodes[ei].qualified_name = "${ex.file.path}::$name"
+            } else if (kind == "interface" || kind == "struct" || kind == "enum" || kind == "trait" || kind == "module" || kind == "namespace")
+                && (ek == "class" || ek == "type_alias" || ek == "variable")
+            {
+                ex.nodes[ei].kind = kind.clone()
+            }
+            if !owner.is_empty() && !ex.nodes[ei].qualified_name.contains("$owner.") {
+                ex.nodes[ei].qualified_name = "${ex.file.path}::$owner.$name"
+            }
+            ex.nodes[ei].end_line = el
+            ex.nodes[ei].start_col = nd.start_col
+            ex.nodes[ei].end_col = nd.end_col
+            return
+        }
+    }
+    let rel = ex.file.path
+    let qn = if owner.is_empty() { "$rel::$name" } else { "$rel::$owner.$name" }
+    let nid = make_node_id(rel, qn)
+    let new_local = ex.nodes.len().to_u32()
+    let sig_end = if nd.end_byte > nd.start_byte + 140u32 { nd.start_byte + 140u32 } else { nd.end_byte }
+    let sig_raw = if sig_end > nd.start_byte && sig_end.to_u64() <= src.len() {
+        let nl = std.bytes.find_byte(src, nd.start_byte.to_u64(), sig_end.to_u64(), '\n')
+        extract_sig_bytes(src, nd.start_byte.to_u64(), nl)
+    } else { "" }
+    ex.nodes.push(GraphNode {
+        id: nid,
+        kind: kind.clone(),
+        name: name.clone(),
+        qualified_name: qn,
+        file_path: rel.clone(),
+        language: ex.file.language.clone(),
+        start_line: sl,
+        end_line: el,
+        start_col: nd.start_col,
+        end_col: nd.end_col,
+        docstring: "",
+        signature: sig_raw,
+        visibility: if is_exported { "public" } else { "private" },
+        is_exported,
+        is_async: false,
+        return_type: "",
+    })
+    ex.local_edges.push(LocalEdge { src_local: 0u32, dst_local: new_local, kind_code: 0u8, line: sl.to_i32() })
+    by_name_line.insert(key, new_local)
+}
+
+priv fn ast_emit_route(
+    mut ex: ExtractedFile,
+    mut seen_routes: Set<u64>,
+    method: str,
+    rpath: str,
+    handler: str,
+    nd: tree_sitter.FlatAstNode,
+) {
+    if rpath.is_empty() { return }
+    let sl = nd.start_row + 1u32
+    let rk = mix_u64(fnv1a_str(rpath), sl.to_u64())
+    if seen_routes.contains(rk) { return }
+    seen_routes.insert(rk)
+    let rname = if method.is_empty() { rpath.clone() } else { "$method $rpath" }
+    let rel = ex.file.path
+    let qn = "$rel::route:$rname@$sl"
+    let nid = make_node_id(rel, qn)
+    let new_local = ex.nodes.len().to_u32()
+    ex.nodes.push(GraphNode {
+        id: nid,
+        kind: "route",
+        name: rname,
+        qualified_name: qn,
+        file_path: rel.clone(),
+        language: ex.file.language.clone(),
+        start_line: sl,
+        end_line: nd.end_row + 1u32,
+        start_col: nd.start_col,
+        end_col: nd.end_col,
+        docstring: "",
+        signature: "$method $rpath",
+        visibility: "public",
+        is_exported: true,
+        is_async: false,
+        return_type: "",
+    })
+    ex.local_edges.push(LocalEdge { src_local: 0u32, dst_local: new_local, kind_code: 0u8, line: sl.to_i32() })
+    if !handler.is_empty() {
+        ex.unresolved.push(UnresolvedRef {
+            from_local: new_local,
+            reference_name: handler.clone(),
+            reference_kind: 1u8,
+            line: sl,
+            col: nd.start_col.to_u16(),
+        })
+    }
+}
+
+@overflow(wrap) priv fn ts_augment_go(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: GoAstSyms,
+    mut by_nl: Map<u64, u32>,
+    mut seen_routes: Set<u64>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        if sym == s.fn_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let nm = ast_text(src, flat[nm_i.to_u64()])
+                let exp = !nm.is_empty() && nm.byte(0u64) >= 'A' && nm.byte(0u64) <= 'Z'
+                ast_upsert_node(mut ex, mut by_nl, "function", nm, "", nd, exp, src)
+            }
+        } else if sym == s.meth_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let nm = ast_text(src, flat[nm_i.to_u64()])
+                let own = ""
+                let rv_i = ast_find_direct_field(flat, i.to_u32(), s.f_receiver)
+                if rv_i != std.u32.MAX {
+                    let rend = flat[rv_i.to_u64()].end_idx
+                    let rk = rv_i + 1u32
+                    while rk < rend {
+                        if flat[rk.to_u64()].sym == s.type_ident {
+                            own = ast_text(src, flat[rk.to_u64()])
+                            break
+                        }
+                        rk += 1u32
+                    }
+                }
+                let exp = !nm.is_empty() && nm.byte(0u64) >= 'A' && nm.byte(0u64) <= 'Z'
+                ast_upsert_node(mut ex, mut by_nl, "method", nm, own, nd, exp, src)
+            }
+        } else if sym == s.type_spec {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            let ty_i = ast_find_direct_field(flat, i.to_u32(), s.f_type)
+            if nm_i != std.u32.MAX {
+                let nm = ast_text(src, flat[nm_i.to_u64()])
+                let k = if ty_i != std.u32.MAX && flat[ty_i.to_u64()].sym == s.struct_type {
+                    "struct"
+                } else if ty_i != std.u32.MAX && flat[ty_i.to_u64()].sym == s.iface_type {
+                    "interface"
+                } else { "type_alias" }
+                let exp = !nm.is_empty() && nm.byte(0u64) >= 'A' && nm.byte(0u64) <= 'Z'
+                ast_upsert_node(mut ex, mut by_nl, k, nm.clone(), "", nd, exp, src)
+                // Interface method elements (`type Store interface { Get(id string) error }`)
+                if k == "interface" && ty_i != std.u32.MAX {
+                    let iend = flat[ty_i.to_u64()].end_idx
+                    let ik = ty_i + 1u32
+                    while ik < iend {
+                        if flat[ik.to_u64()].sym == s.method_elem {
+                            let mn_i = ast_find_direct_field(flat, ik, s.f_name)
+                            if mn_i != std.u32.MAX {
+                                let mnm = ast_text(src, flat[mn_i.to_u64()])
+                                let mexp = !mnm.is_empty() && mnm.byte(0u64) >= 'A' && mnm.byte(0u64) <= 'Z'
+                                ast_upsert_node(mut ex, mut by_nl, "method", mnm, nm, flat[ik.to_u64()], mexp, src)
+                            }
+                        }
+                        ik += 1u32
+                    }
+                }
+            }
+        } else if sym == s.const_spec || sym == s.var_spec {
+            // Only package-level `const_spec` / `var_spec` (parent is `const_declaration`/`var_declaration` whose parent is root 0!)
+            let p1 = nd.parent
+            let top_lvl = p1 == 0u32 || (p1 != std.u32.MAX && flat[p1.to_u64()].parent == 0u32)
+            if top_lvl {
+                let k = if sym == s.const_spec { "constant" } else { "variable" }
+                let end_c = nd.end_idx
+                let ck = i.to_u32() + 1u32
+                while ck < end_c {
+                    let ch = flat[ck.to_u64()]
+                    if ch.parent == i.to_u32() && ch.field_id == s.f_name && ch.sym == s.ident {
+                        let nm = ast_text(src, ch)
+                        if nm != "_" {
+                            let exp = !nm.is_empty() && nm.byte(0u64) >= 'A' && nm.byte(0u64) <= 'Z'
+                            ast_upsert_node(mut ex, mut by_nl, k, nm, "", nd, exp, src)
+                        }
+                    }
+                    ck = ch.end_idx
+                }
+            }
+        } else if sym == s.call_expr {
+            // Exact AST HTTP route detection: `r.Get("/api/...", handler)` / `r.POST("/...", handler)` / `mux.HandleFunc("/...", h)`
+            let fn_i = ast_find_direct_field(flat, i.to_u32(), s.f_function)
+            if fn_i != std.u32.MAX && flat[fn_i.to_u64()].sym == s.sel_expr {
+                let fld_i = ast_find_direct_field(flat, fn_i, s.f_field)
+                if fld_i != std.u32.MAX {
+                    let m_nd = flat[fld_i.to_u64()]
+                    let msb = m_nd.start_byte.to_u64()
+                    let meb = m_nd.end_byte.to_u64()
+                    let method = if meb > msb && meb <= src.len() {
+                        if b_eq(src, msb, meb, b"GET") || b_eq(src, msb, meb, b"Get") { "GET" }
+                        else if b_eq(src, msb, meb, b"POST") || b_eq(src, msb, meb, b"Post") { "POST" }
+                        else if b_eq(src, msb, meb, b"PUT") || b_eq(src, msb, meb, b"Put") { "PUT" }
+                        else if b_eq(src, msb, meb, b"DELETE") || b_eq(src, msb, meb, b"Delete") { "DELETE" }
+                        else if b_eq(src, msb, meb, b"PATCH") || b_eq(src, msb, meb, b"Patch") { "PATCH" }
+                        else if b_eq(src, msb, meb, b"HandleFunc") || b_eq(src, msb, meb, b"Handle") || b_eq(src, msb, meb, b"Any") { "ANY" }
+                        else { "" }
+                    } else { "" }
+                    if !method.is_empty() {
+                        let args_i = ast_find_direct_field(flat, i.to_u32(), s.f_arguments)
+                        if args_i != std.u32.MAX {
+                            let aend = flat[args_i.to_u64()].end_idx
+                            let ak = args_i + 1u32
+                            let rpath = ""
+                            let handler = ""
+                            while ak < aend {
+                                let ach = flat[ak.to_u64()]
+                                if ach.parent == args_i {
+                                    if rpath.is_empty() && (ach.sym == s.interp_str || ach.sym == s.raw_str) {
+                                        let cand = ast_unquote(src, ach)
+                                        if cand.starts_with("/") { rpath = cand }
+                                    } else if !rpath.is_empty() && (ach.sym == s.ident || ach.sym == s.sel_expr) {
+                                        let h_raw = ast_text(src, ach)
+                                        let dot = try { h_raw.rfind(".")? } catch { std.NotFound => 0u64 }
+                                        handler = if dot > 0u64 && dot + 1u64 < h_raw.len() { h_raw[(dot + 1u64)..h_raw.len()].clone() } else { h_raw }
+                                    }
+                                }
+                                ak = ach.end_idx
+                            }
+                            if !rpath.is_empty() {
+                                ast_emit_route(mut ex, mut seen_routes, method, rpath, handler, nd)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@inline priv fn ast_is_ts_builtin_type(t: str) -> bool {
+    t == "Promise" || t == "Array" || t == "ReadonlyArray" || t == "Set" || t == "Map"
+        || t == "WeakMap" || t == "WeakSet" || t == "Record" || t == "Readonly"
+        || t == "Partial" || t == "Required" || t == "Pick" || t == "Omit"
+        || t == "ReturnType" || t == "Awaited" || t == "Parameters" || t == "Error"
+        || t == "Buffer" || t == "Date" || t == "RegExp" || t == "Uint8Array"
+        || t == "Function" || t == "Object" || t == "String" || t == "Number"
+        || t == "Boolean" || t == "Iterable" || t == "AsyncIterable" || t == "Iterator"
+        || t == "Readable" || t == "Writable" || t == "URL" || t == "AbortSignal"
+}
+
+/// Extracts the first non-builtin user `type_identifier` inside a TS type annotation / return type
+/// (transparently unwrapping `Promise<T>`, `Readonly<T>`, `T | null | undefined`!).
+@overflow(wrap) priv fn ast_extract_user_type(flat: Vec<tree_sitter.FlatAstNode>, src: [u8], type_idx: u32, s: TsAstSyms) -> str {
+    let end = flat[type_idx.to_u64()].end_idx
+    let k = type_idx
+    while k < end {
+        let nd = flat[k.to_u64()]
+        if nd.sym == s.type_ident && ast_is_pascal_ident(src, nd) {
+            let t = ast_text(src, nd)
+            if !ast_is_ts_builtin_type(t) { return t }
+        }
+        k += 1u32
+    }
+    ""
+}
+
+@overflow(wrap) priv fn ast_fill_line_owner(ex: ExtractedFile, max_line: u32, mut owner: Vec<u32>, mut best_span: Vec<u32>) {
+    let cap = (max_line + 2u32).to_u64()
+    owner.clear()
+    best_span.clear()
+    for _ in 0..cap {
+        owner.push(0u32)
+        best_span.push(std.u32.MAX)
+    }
+    for ni in 1..ex.nodes.len() {
+        let nd = ex.nodes[ni]
+        if nd.kind == "function" || nd.kind == "method" || nd.kind == "component" || nd.kind == "class" {
+            let sl = nd.start_line
+            let el = if nd.end_line <= max_line { nd.end_line } else { max_line }
+            if sl >= 1u32 && sl <= el {
+                let sp = nd.end_line - nd.start_line
+                let ni32 = ni.to_u32()
+                let ln = sl
+                while ln <= el {
+                    let li = ln.to_u64()
+                    if sp <= best_span[li] {
+                        best_span[li] = sp
+                        owner[li] = ni32
+                    }
+                    ln += 1u32
+                }
+            }
+        }
+    }
+}
+
+@inline @overflow(wrap) priv fn ast_owner_at(line_owner: Vec<u32>, line: u32) -> u32 {
+    let li = line.to_u64()
+    if li < line_owner.len() { line_owner[li] } else { 0u32 }
+}
+
+/// Computes `fnv1a` of the trailing member name (`foo` in `a.b.foo` or `foo`) for O(1) `(line, tail)` keying!
+@inline @overflow(wrap) priv fn ast_ref_tail_hash(r: str) -> u64 {
+    let b: [u8] = r
+    let n = b.len()
+    let dot = n
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '.' { dot = i; break }
+    }
+    if dot < n && dot + 1u64 < n { fnv1a_bytes(b[(dot + 1u64)..n]) } else { fnv1a_bytes(b) }
+}
+
+/// O(1) keyed upgrade of an existing `obj.prop` ref on `line` to typed `new_ref` (or append if absent)!
+@inline @overflow(wrap) priv fn ast_record_typed_ref(
+    mut ex: ExtractedFile,
+    mut uref_idx_by_lt: Map<u64, u32>,
+    from_local: u32,
+    prop_name: str,
+    new_ref: str,
+    ref_kind: u8,
+    line: u32,
+    col: u16,
+) {
+    let key = mix_u64(line.to_u64(), fnv1a_str(prop_name))
+    match uref_idx_by_lt.lookup(key) {
+        .Some(ui) => {
+            if ui.to_u64() < ex.unresolved.len() {
+                ex.unresolved[ui.to_u64()].reference_name = new_ref.clone()
+                ex.unresolved[ui.to_u64()].reference_kind = ref_kind
+            }
+        }
+        .None => {
+            let idx = ex.unresolved.len().to_u32()
+            uref_idx_by_lt.insert(key, idx)
+            ex.unresolved.push(UnresolvedRef {
+                from_local,
+                reference_name: new_ref.clone(),
+                reference_kind: ref_kind,
+                line,
+                col,
+            })
+        }
+    }
+}
+
+/// O(1) keyed suppression of a false-positive byte-scanner ref on `(line, prop_name)`.
+@inline @overflow(wrap) priv fn ast_record_suppress(
+    mut ex: ExtractedFile,
+    uref_idx_by_lt: Map<u64, u32>,
+    line: u32,
+    prop_name: str,
+    bare_only: bool,
+) {
+    let key = mix_u64(line.to_u64(), fnv1a_str(prop_name))
+    if uref_idx_by_lt.lookup(key) is .Some(ui) {
+        if ui.to_u64() < ex.unresolved.len() {
+            let cur = ex.unresolved[ui.to_u64()].reference_name
+            if !bare_only || cur == prop_name {
+                ex.unresolved[ui.to_u64()].reference_name = ""
+            }
+        }
+    }
+}
+
+@overflow(wrap) priv fn ts_augment_jsts(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: TsAstSyms,
+    mut sc: TsWorkerScratch,
+) {
+    let nf = flat.len()
+    let max_ln: u32 = if nf > 0u64 { flat[0].end_row + 2u32 } else { 2u32 }
+    ast_fill_line_owner(ex, max_ln, mut sc.line_owner, mut sc.best_span)
+    sc.uref_idx_by_lt.clear()
+    for ui in 0..ex.unresolved.len() {
+        let u = ex.unresolved[ui]
+        if !u.reference_name.is_empty() {
+            let key = mix_u64(u.line.to_u64(), ast_ref_tail_hash(u.reference_name))
+            sc.uref_idx_by_lt.insert(key, ui.to_u32())
+        }
+    }
+    sc.ast_var_types.clear()
+    sc.ast_var_call_init.clear()
+    sc.ast_builtin_vars.clear()
+    sc.ast_this_types.clear()
+    sc.named_import_set.clear()
+    sc.ns_import_set.clear()
+    sc.local_shadow_set.clear()
+    // Rebind local mut aliases to scratch? In Blood use `sc.<field>` directly in helper OR pass scratch maps!
+    // Wait: let's keep local aliases zero-overhead by binding `mut` fields directly via `sc.` below — actually let's check:
+    // passing `mut sc.by_nl, mut sc.seen_routes, mut sc.line_owner, ...` as params keeps zero churn inside the function body!
+    ts_augment_jsts_inner(
+        mut ex, src, flat, s,
+        mut sc.by_nl, mut sc.seen_routes, sc.line_owner,
+        mut sc.uref_idx_by_lt, mut sc.ast_var_types, mut sc.ast_var_call_init,
+        mut sc.ast_builtin_vars, mut sc.ast_this_types, mut sc.named_import_set,
+        mut sc.ns_import_set, mut sc.local_shadow_set, mut sc.seen_vrefs,
+    )
+}
+
+@overflow(wrap) priv fn ts_augment_jsts_inner(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: TsAstSyms,
+    mut by_nl: Map<u64, u32>,
+    mut seen_routes: Set<u64>,
+    line_owner: Vec<u32>,
+    mut uref_idx_by_lt: Map<u64, u32>,
+    mut ast_var_types: Map<str, str>,
+    mut ast_var_call_init: Map<str, str>,
+    mut ast_builtin_vars: Set<u64>,
+    mut ast_this_types: Map<str, str>,
+    mut named_import_set: Set<u64>,
+    mut ns_import_set: Set<u64>,
+    mut local_shadow_set: Set<u64>,
+    mut seen_vrefs: Set<u64>,
+) {
+    let nf = flat.len()
+
+    // Pre-seed explicit named & namespace imports from `ex.imports` (`names:local=orig,...`, `ns:alias`)
+    for ii in 0..ex.imports.len() {
+        let fp = ex.imports[ii].file_path
+        if fp.starts_with("names:") {
+            let b: [u8] = fp
+            let p: u64 = 6u64
+            let n = b.len()
+            while p < n {
+                let st = p
+                while p < n && b[p] != ',' { p += 1u64 }
+                let eq = std.bytes.find_byte(b, st, p, '=')
+                let lo_end = if eq < p { eq } else { p }
+                if lo_end > st { named_import_set.insert(fnv1a_bytes(b[st..lo_end])) }
+                if p < n { p += 1u64 }
+            }
+        } else if fp.starts_with("ns:") && fp.len() > 3u64 {
+            ns_import_set.insert(fnv1a_str(fp[3..fp.len()]))
+        }
+    }
+
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        if sym == s.fn_decl || sym == s.gen_fn_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let nm_nd = flat[nm_i.to_u64()]
+                let nm = ast_text(src, nm_nd)
+                let is_comp = ast_is_pascal_ident(src, nm_nd) && ast_subtree_has_jsx(flat, i.to_u32(), s)
+                let is_exp = nd.parent != std.u32.MAX && flat[nd.parent.to_u64()].sym == s.export_stmt
+                ast_upsert_node(mut ex, mut by_nl, if is_comp { "component" } else { "function" }, nm.clone(), "", nd, is_exp, src)
+                let rt_i = ast_find_direct_field(flat, i.to_u32(), s.f_return_type)
+                if rt_i != std.u32.MAX {
+                    let rt = ast_extract_user_type(flat, src, rt_i, s)
+                    if !rt.is_empty() {
+                        if by_nl.lookup(mix_u64(fnv1a_str(nm), (nd.start_row + 1u32).to_u64())) is .Some(ei) {
+                            if ei.to_u64() < ex.nodes.len() && ex.nodes[ei.to_u64()].return_type.is_empty() {
+                                ex.nodes[ei.to_u64()].return_type = rt
+                            }
+                        }
+                    }
+                }
+            }
+        } else if sym == s.meth_def || sym == s.meth_sig {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            let rt_i = ast_find_direct_field(flat, i.to_u32(), s.f_return_type)
+            if nm_i != std.u32.MAX && rt_i != std.u32.MAX {
+                let nm = ast_text(src, flat[nm_i.to_u64()])
+                let rt = ast_extract_user_type(flat, src, rt_i, s)
+                if !nm.is_empty() && !rt.is_empty() {
+                    if by_nl.lookup(mix_u64(fnv1a_str(nm), (nd.start_row + 1u32).to_u64())) is .Some(ei) {
+                        if ei.to_u64() < ex.nodes.len() && ex.nodes[ei.to_u64()].return_type.is_empty() {
+                            ex.nodes[ei.to_u64()].return_type = rt
+                        }
+                    }
+                }
+            }
+        } else if sym == s.req_param || sym == s.opt_param {
+            // Parameter type annotations (`store: SpannerStore`) + TS constructor parameter properties (`private readonly store: SpannerStore`)!
+            let pat_i = ast_find_direct_field(flat, i.to_u32(), s.f_pattern)
+            let ty_i = ast_find_direct_field(flat, i.to_u32(), s.f_type)
+            if pat_i != std.u32.MAX && flat[pat_i.to_u64()].sym == s.ident {
+                let pnm = ast_text(src, flat[pat_i.to_u64()])
+                if !pnm.is_empty() {
+                    let ph = fnv1a_str(pnm)
+                    if !named_import_set.contains(ph) { local_shadow_set.insert(ph) }
+                }
+                if ty_i != std.u32.MAX {
+                    let pty = ast_extract_user_type(flat, src, ty_i, s)
+                    if !pnm.is_empty() && !pty.is_empty() {
+                        if !ast_var_types.contains(pnm) { ast_var_types.insert(pnm.clone(), pty.clone()) }
+                        // Constructor parameter property (`private`/`public`/`protected`/`readonly`) -> class field type!
+                        let psb = nd.start_byte.to_u64()
+                        let pat_sb = flat[pat_i.to_u64()].start_byte.to_u64()
+                        if pat_sb > psb && pat_sb <= src.len() {
+                            if b_contains(src, psb, pat_sb, b"private") || b_contains(src, psb, pat_sb, b"readonly")
+                                || b_contains(src, psb, pat_sb, b"protected") || b_contains(src, psb, pat_sb, b"public")
+                            {
+                                ast_this_types.insert(pnm.clone(), pty.clone())
+                                ex.field_types.push((pnm, pty))
+                            }
+                        }
+                    }
+                }
+            }
+        } else if sym == s.pub_field || sym == s.prop_sig {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            let ty_i = ast_find_direct_field(flat, i.to_u32(), s.f_type)
+            if nm_i != std.u32.MAX && ty_i != std.u32.MAX {
+                let fnm = ast_text(src, flat[nm_i.to_u64()])
+                let fty = ast_extract_user_type(flat, src, ty_i, s)
+                if !fnm.is_empty() && !fty.is_empty() {
+                    ast_this_types.insert(fnm.clone(), fty.clone())
+                    ex.field_types.push((fnm, fty))
+                }
+            }
+        } else if sym == s.var_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            let val_i = ast_find_direct_field(flat, i.to_u32(), s.f_value)
+            let ty_i = ast_find_direct_field(flat, i.to_u32(), s.f_type)
+            // 1. Variable type annotation, `new ClassName()`, OR `[await] fn(...)` call-return initializer!
+            if nm_i != std.u32.MAX && flat[nm_i.to_u64()].sym == s.ident {
+                let vnm = ast_text(src, flat[nm_i.to_u64()])
+                let p_lex0 = nd.parent
+                let is_top0 = p_lex0 == 0u32 || (p_lex0 != std.u32.MAX && (flat[p_lex0.to_u64()].parent == 0u32 || (flat[p_lex0.to_u64()].parent != std.u32.MAX && flat[flat[p_lex0.to_u64()].parent.to_u64()].sym == s.export_stmt)))
+                if !is_top0 && !vnm.is_empty() {
+                    let vh = fnv1a_str(vnm)
+                    if !named_import_set.contains(vh) { local_shadow_set.insert(vh) }
+                }
+                if ty_i != std.u32.MAX {
+                    let vty = ast_extract_user_type(flat, src, ty_i, s)
+                    if !vty.is_empty() {
+                        ast_var_types.insert(vnm.clone(), vty.clone())
+                        // Typed object literal `const ctx: SomeInterface = { getNodesInFile: () => [], ... }` -> emit `SomeInterface.<key>` refs!
+                        // Skip top-level `export const ...` when `extract.blood` already emitted `cur_obj_iface` refs on `meth_def`!
+                        if val_i != std.u32.MAX && flat[val_i.to_u64()].sym == s.obj_lit {
+                            let oend0 = flat[val_i.to_u64()].end_idx
+                            let ok0 = val_i + 1u32
+                            while ok0 < oend0 {
+                                let och = flat[ok0.to_u64()]
+                                if och.parent == val_i && och.sym == s.pair {
+                                    let ki0 = ast_find_direct_field(flat, ok0, s.f_key)
+                                    let vi0 = ast_find_direct_field(flat, ok0, s.f_value)
+                                    if ki0 != std.u32.MAX && vi0 != std.u32.MAX && (flat[vi0.to_u64()].sym == s.arrow_fn || flat[vi0.to_u64()].sym == s.fn_expr) {
+                                        let knm = ast_text(src, flat[ki0.to_u64()])
+                                        if !knm.is_empty() {
+                                            let ln_k = och.start_row + 1u32
+                                            let enc_k = ast_owner_at(line_owner, ln_k)
+                                            ex.unresolved.push(UnresolvedRef {
+                                                from_local: enc_k,
+                                                reference_name: "$vty.$knm",
+                                                reference_kind: 6u8,
+                                                line: ln_k,
+                                                col: och.start_col.to_u16(),
+                                            })
+                                        }
+                                    }
+                                }
+                                ok0 = och.end_idx
+                            }
+                        }
+                    } else if !vnm.is_empty() {
+                        // Type annotation contains ONLY TS built-ins/primitives (`string[]`, `Map<K,V>`, `Set<T>`, `string`, etc.)!
+                        ast_builtin_vars.insert(fnv1a_str(vnm))
+                    }
+                } else if val_i != std.u32.MAX {
+                    let init_i = val_i
+                    if flat[init_i.to_u64()].sym == s.await_expr && init_i + 1u32 < flat[init_i.to_u64()].end_idx {
+                        init_i = init_i + 1u32
+                    }
+                    let init_sym = flat[init_i.to_u64()].sym
+                    if init_sym == s.arr_lit || init_sym == s.str_lit || init_sym == s.str_lit2 || init_sym == s.tmpl_str || init_sym == s.regex_lit || init_sym == s.num_lit {
+                        if !vnm.is_empty() { ast_builtin_vars.insert(fnv1a_str(vnm)) }
+                    } else if init_sym == s.new_expr {
+                        let ct_i = ast_find_direct_field(flat, init_i, s.f_constructor)
+                        if ct_i != std.u32.MAX && flat[ct_i.to_u64()].sym == s.ident && ast_is_pascal_ident(src, flat[ct_i.to_u64()]) {
+                            let cty = ast_text(src, flat[ct_i.to_u64()])
+                            if !ast_is_ts_builtin_type(cty) {
+                                ast_var_types.insert(vnm.clone(), cty)
+                            } else if !vnm.is_empty() {
+                                ast_builtin_vars.insert(fnv1a_str(vnm))
+                            }
+                        }
+                    } else if init_sym == s.call_expr {
+                        let cf_i0 = ast_find_direct_field(flat, init_i, s.f_function)
+                        if cf_i0 != std.u32.MAX {
+                            let cf0 = flat[cf_i0.to_u64()]
+                            if cf0.sym == s.ident {
+                                let fnm0 = ast_text(src, cf0)
+                                if !fnm0.is_empty() && fnm0 != "require" {
+                                    ast_var_call_init.insert(vnm.clone(), fnm0)
+                                }
+                            } else if cf0.sym == s.member_expr {
+                                let co0 = ast_find_direct_field(flat, cf_i0, s.f_object)
+                                let cp0 = ast_find_direct_field(flat, cf_i0, s.f_property)
+                                if co0 != std.u32.MAX && cp0 != std.u32.MAX {
+                                    let pm0 = ast_text(src, flat[cp0.to_u64()])
+                                    if !pm0.is_empty() {
+                                        if flat[co0.to_u64()].sym == s.ident {
+                                            let co_s = ast_text(src, flat[co0.to_u64()])
+                                            if ast_var_types.lookup(co_s) is .Some(co_ty) {
+                                                ast_var_call_init.insert(vnm.clone(), "$co_ty:$pm0")
+                                            } else {
+                                                // Keep explicit receiver prefix (`raw:prepare` or `RegistryStore:open`) so untyped external vars never misbind!
+                                                ast_var_call_init.insert(vnm.clone(), "$co_s:$pm0")
+                                            }
+                                        } else {
+                                            ast_var_call_init.insert(vnm.clone(), pm0)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. Dynamic `import('...')` bindings: `const up = await import('./x')` or `const { a, b: c } = await import('./x')`!
+            if nm_i != std.u32.MAX && val_i != std.u32.MAX {
+                let call_i = val_i
+                if flat[call_i.to_u64()].sym == s.await_expr && call_i + 1u32 < flat[call_i.to_u64()].end_idx {
+                    call_i = call_i + 1u32
+                }
+                if flat[call_i.to_u64()].sym == s.call_expr {
+                    let cf_i = ast_find_direct_field(flat, call_i, s.f_function)
+                    let ca_i = ast_find_direct_field(flat, call_i, s.f_arguments)
+                    if cf_i != std.u32.MAX && ca_i != std.u32.MAX && flat[cf_i.to_u64()].sym == s.import_kw {
+                        let spec = ""
+                        let ak = ca_i + 1u32
+                        let aend = flat[ca_i.to_u64()].end_idx
+                        while ak < aend {
+                            let ach = flat[ak.to_u64()]
+                            if ach.parent == ca_i && (ach.sym == s.str_lit || ach.sym == s.str_lit2) {
+                                spec = ast_unquote(src, ach)
+                                break
+                            }
+                            ak = ach.end_idx
+                        }
+                        if !spec.is_empty() {
+                            let ln = nd.start_row + 1u32
+                            let nm_nd = flat[nm_i.to_u64()]
+                            if nm_nd.sym == s.ident {
+                                let ns_nm = ast_text(src, nm_nd)
+                                if !ns_nm.is_empty() {
+                                    ns_import_set.insert(fnv1a_str(ns_nm))
+                                    ex.imports.push(FileImport { file_path: "ns:$ns_nm", spec: spec.clone(), line: ln })
+                                }
+                            } else if nm_nd.sym == s.obj_pat {
+                                let nb = std.bytes.Bytes.with_capacity(96u64)
+                                nb.push_str("names:")
+                                let n_added: u32 = 0u32
+                                let pk = nm_i + 1u32
+                                let pend = nm_nd.end_idx
+                                while pk < pend {
+                                    let pch = flat[pk.to_u64()]
+                                    if pch.parent == nm_i {
+                                        if pch.sym == s.shorthand_pat {
+                                            let bn = ast_text(src, pch)
+                                            if !bn.is_empty() {
+                                                if n_added > 0u32 { nb.push_byte(',') }
+                                                nb.push_str(bn); nb.push_byte('='); nb.push_str(bn)
+                                                named_import_set.insert(fnv1a_str(bn))
+                                                n_added += 1u32
+                                            }
+                                        } else if pch.sym == s.pair_pat {
+                                            let pk_i = ast_find_direct_field(flat, pk, s.f_key)
+                                            let pv_i = ast_find_direct_field(flat, pk, s.f_value)
+                                            if pk_i != std.u32.MAX && pv_i != std.u32.MAX && flat[pv_i.to_u64()].sym == s.ident {
+                                                let orig_n = ast_text(src, flat[pk_i.to_u64()])
+                                                let loc_n = ast_text(src, flat[pv_i.to_u64()])
+                                                if !orig_n.is_empty() && !loc_n.is_empty() {
+                                                    if n_added > 0u32 { nb.push_byte(',') }
+                                                    nb.push_str(loc_n); nb.push_byte('='); nb.push_str(orig_n)
+                                                    named_import_set.insert(fnv1a_str(loc_n))
+                                                    n_added += 1u32
+                                                }
+                                            }
+                                        }
+                                    }
+                                    pk = pch.end_idx
+                                }
+                                if n_added > 0u32 {
+                                    let fp_names = std.text.from_utf8_lossy(nb.view_of())
+                                    ex.imports.push(FileImport { file_path: fp_names, spec: spec.clone(), line: ln })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if nm_i != std.u32.MAX && val_i != std.u32.MAX && flat[nm_i.to_u64()].sym == s.ident {
+                let nm_nd = flat[nm_i.to_u64()]
+                let val_nd = flat[val_i.to_u64()]
+                let p_lex = nd.parent
+                let is_exp = p_lex != std.u32.MAX && flat[p_lex.to_u64()].parent != std.u32.MAX
+                    && flat[flat[p_lex.to_u64()].parent.to_u64()].sym == s.export_stmt
+                // Check React component: PascalCase arrow/function returning JSX, OR `React.memo(...)` / `React.forwardRef(...)` / `memo(...)` / `forwardRef(...)`!
+                let is_pascal = ast_is_pascal_ident(src, nm_nd)
+                let is_fn_val = val_nd.sym == s.arrow_fn || val_nd.sym == s.fn_expr
+                let is_hoc_comp = false
+                if is_pascal && val_nd.sym == s.call_expr {
+                    let cf_i = ast_find_direct_field(flat, val_i, s.f_function)
+                    if cf_i != std.u32.MAX {
+                        let cf_txt = ast_text(src, flat[cf_i.to_u64()])
+                        if cf_txt == "memo" || cf_txt == "forwardRef" || cf_txt.ends_with(".memo") || cf_txt.ends_with(".forwardRef") || cf_txt == "connect" || cf_txt == "withTheme2" || cf_txt == "withTheme" {
+                            is_hoc_comp = true
+                        }
+                    }
+                }
+                if is_pascal && ((is_fn_val && ast_subtree_has_jsx(flat, val_i, s)) || is_hoc_comp) {
+                    ast_upsert_node(mut ex, mut by_nl, "component", ast_text(src, nm_nd), "", nd, is_exp, src)
+                } else if is_fn_val && (p_lex == 0u32 || (p_lex != std.u32.MAX && (flat[p_lex.to_u64()].parent == 0u32 || is_exp))) {
+                    ast_upsert_node(mut ex, mut by_nl, "function", ast_text(src, nm_nd), "", nd, is_exp, src)
+                }
+            }
+        } else if sym == s.class_decl || sym == s.abs_class_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let is_exp = nd.parent != std.u32.MAX && flat[nd.parent.to_u64()].sym == s.export_stmt
+                let is_react_cls = false
+                let sb = nd.start_byte.to_u64()
+                let hd_end = if nd.end_byte.to_u64() > sb + 200u64 { sb + 200u64 } else { nd.end_byte.to_u64() }
+                if hd_end > sb && hd_end <= src.len() {
+                    let lb = std.bytes.find_byte(src, sb, hd_end, '{')
+                    if b_contains(src, sb, lb, b"extends ") && (b_contains(src, sb, lb, b"Component") || b_contains(src, sb, lb, b"PureComponent")) {
+                        is_react_cls = true
+                    }
+                }
+                ast_upsert_node(mut ex, mut by_nl, if is_react_cls { "component" } else { "class" }, ast_text(src, flat[nm_i.to_u64()]), "", nd, is_exp, src)
+            }
+        } else if sym == s.iface_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let is_exp = nd.parent != std.u32.MAX && flat[nd.parent.to_u64()].sym == s.export_stmt
+                ast_upsert_node(mut ex, mut by_nl, "interface", ast_text(src, flat[nm_i.to_u64()]), "", nd, is_exp, src)
+            }
+        } else if sym == s.enum_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let enm = ast_text(src, flat[nm_i.to_u64()])
+                let is_exp = nd.parent != std.u32.MAX && flat[nd.parent.to_u64()].sym == s.export_stmt
+                ast_upsert_node(mut ex, mut by_nl, "enum", enm.clone(), "", nd, is_exp, src)
+            }
+        } else if sym == s.type_alias {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let is_exp = nd.parent != std.u32.MAX && flat[nd.parent.to_u64()].sym == s.export_stmt
+                ast_upsert_node(mut ex, mut by_nl, "type_alias", ast_text(src, flat[nm_i.to_u64()]), "", nd, is_exp, src)
+            }
+        } else if sym == s.jsx_self || sym == s.jsx_open {
+            // React Router `<Route path="/..." element={<Comp />} />`
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let tag_nd = flat[nm_i.to_u64()]
+                if tag_nd.end_byte > tag_nd.start_byte && tag_nd.end_byte.to_u64() <= src.len()
+                    && b_eq(src, tag_nd.start_byte.to_u64(), tag_nd.end_byte.to_u64(), b"Route")
+                {
+                    let rpath = ""
+                    let handler = ""
+                    let rend = nd.end_idx
+                    let rk = i.to_u32() + 1u32
+                    while rk < rend {
+                        let attr = flat[rk.to_u64()]
+                        if attr.parent == i.to_u32() && attr.sym == s.jsx_attr {
+                            let an_i = rk + 1u32
+                            if an_i < attr.end_idx {
+                                let an = flat[an_i.to_u64()]
+                                let asb = an.start_byte.to_u64()
+                                let aeb = an.end_byte.to_u64()
+                                if aeb > asb && aeb <= src.len() {
+                                    if b_eq(src, asb, aeb, b"path") {
+                                        let vk = an.end_idx
+                                        while vk < attr.end_idx {
+                                            let vsym = flat[vk.to_u64()].sym
+                                            if vsym == s.str_lit || vsym == s.str_lit2 {
+                                                rpath = ast_unquote(src, flat[vk.to_u64()])
+                                                break
+                                            }
+                                            vk += 1u32
+                                        }
+                                    } else if b_eq(src, asb, aeb, b"element") || b_eq(src, asb, aeb, b"component") {
+                                        let vk = an.end_idx
+                                        while vk < attr.end_idx {
+                                            let vn = flat[vk.to_u64()]
+                                            if (vn.sym == s.ident || vn.sym == s.jsx_ident || vn.sym == s.type_ident) && ast_is_pascal_ident(src, vn) {
+                                                handler = ast_text(src, vn)
+                                                break
+                                            }
+                                            vk += 1u32
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        rk = attr.end_idx
+                    }
+                    if !rpath.is_empty() {
+                        ast_emit_route(mut ex, mut seen_routes, "ROUTE", rpath, handler, nd)
+                    }
+                }
+            }
+        } else if sym == s.pair {
+            // Data-router / Grafana `RouteDescriptor`: `{ path: '/...', component: ... }` or `{ path: '/...', element: ... }`
+            let k_i = ast_find_direct_field(flat, i.to_u32(), s.f_key)
+            let v_i = ast_find_direct_field(flat, i.to_u32(), s.f_value)
+            if k_i != std.u32.MAX && v_i != std.u32.MAX && (flat[v_i.to_u64()].sym == s.str_lit || flat[v_i.to_u64()].sym == s.str_lit2) {
+                let knd = flat[k_i.to_u64()]
+                if knd.end_byte > knd.start_byte && knd.end_byte.to_u64() <= src.len()
+                    && b_eq(src, knd.start_byte.to_u64(), knd.end_byte.to_u64(), b"path")
+                {
+                    let rpath = ast_unquote(src, flat[v_i.to_u64()])
+                    if rpath.starts_with("/") && nd.parent != std.u32.MAX {
+                        // Confirm sibling property (`component` / `element` / `pageNav` / `exact` / `roles`) so generic `{ path: '/tmp' }` is never misclassified!
+                        let p_obj = nd.parent
+                        let oend = flat[p_obj.to_u64()].end_idx
+                        let ok = p_obj + 1u32
+                        let is_route_obj = false
+                        let handler = ""
+                        while ok < oend {
+                            let sp = flat[ok.to_u64()]
+                            if sp.parent == p_obj && sp.sym == s.pair && ok != i.to_u32() {
+                                let sk_i = ast_find_direct_field(flat, ok, s.f_key)
+                                if sk_i != std.u32.MAX {
+                                    let skn = flat[sk_i.to_u64()]
+                                    let sb = skn.start_byte.to_u64()
+                                    let eb = skn.end_byte.to_u64()
+                                    if eb > sb && eb <= src.len() {
+                                        if b_eq(src, sb, eb, b"component") || b_eq(src, sb, eb, b"element") || b_eq(src, sb, eb, b"render") {
+                                            is_route_obj = true
+                                            let sv_i = ast_find_direct_field(flat, ok, s.f_value)
+                                            if sv_i != std.u32.MAX && flat[sv_i.to_u64()].sym == s.ident {
+                                                handler = ast_text(src, flat[sv_i.to_u64()])
+                                            }
+                                        } else if b_eq(src, sb, eb, b"exact") || b_eq(src, sb, eb, b"children") || b_eq(src, sb, eb, b"pageNav") {
+                                            is_route_obj = true
+                                        }
+                                    }
+                                }
+                            }
+                            ok = sp.end_idx
+                        }
+                        if is_route_obj {
+                            ast_emit_route(mut ex, mut seen_routes, "ROUTE", rpath, handler, nd)
+                        }
+                    }
+                }
+            }
+        } else if sym == s.for_in_stmt {
+            // `for (const target of targets)` -> propagate element type (ast_extract_user_type unwraps `T[]` / `Array<T>` -> `T`!)
+            let l_i = ast_find_direct_field(flat, i.to_u32(), s.f_left)
+            let r_i = ast_find_direct_field(flat, i.to_u32(), s.f_right)
+            if l_i != std.u32.MAX && r_i != std.u32.MAX && flat[l_i.to_u64()].sym == s.ident {
+                let lnm = ast_text(src, flat[l_i.to_u64()])
+                let r_nd = flat[r_i.to_u64()]
+                if r_nd.sym == s.ident {
+                    let rnm = ast_text(src, r_nd)
+                    if ast_var_types.lookup(rnm) is .Some(rty) {
+                        ast_var_types.insert(lnm, rty)
+                    } else if ast_var_call_init.lookup(rnm) is .Some(rcfn) {
+                        ast_var_call_init.insert(lnm, rcfn)
+                    }
+                } else if r_nd.sym == s.call_expr {
+                    let cf_r = ast_find_direct_field(flat, r_i, s.f_function)
+                    if cf_r != std.u32.MAX && flat[cf_r.to_u64()].sym == s.ident {
+                        let cfn_r = ast_text(src, flat[cf_r.to_u64()])
+                        if !cfn_r.is_empty() { ast_var_call_init.insert(lnm, cfn_r) }
+                    }
+                }
+            }
+        } else if sym == s.assign_expr {
+            // `this.field = param` inside constructor/method -> propagate param's nominal type to `ast_this_types[field]`!
+            let l_i = ast_find_direct_field(flat, i.to_u32(), s.f_left)
+            let r_i = ast_find_direct_field(flat, i.to_u32(), s.f_right)
+            if l_i != std.u32.MAX && r_i != std.u32.MAX && flat[l_i.to_u64()].sym == s.member_expr && flat[r_i.to_u64()].sym == s.ident {
+                let lo_i = ast_find_direct_field(flat, l_i, s.f_object)
+                let lp_i = ast_find_direct_field(flat, l_i, s.f_property)
+                if lo_i != std.u32.MAX && lp_i != std.u32.MAX && flat[lo_i.to_u64()].sym == s.this_kw {
+                    let rnm = ast_text(src, flat[r_i.to_u64()])
+                    if ast_var_types.lookup(rnm) is .Some(rty) {
+                        let fnm = ast_text(src, flat[lp_i.to_u64()])
+                        if !fnm.is_empty() && !ast_this_types.contains(fnm) {
+                            ast_this_types.insert(fnm.clone(), rty.clone())
+                            ex.field_types.push((fnm, rty))
+                        }
+                    }
+                }
+            }
+        } else if sym == s.call_expr {
+            // Express / Koa / Fastify / Hono: `app.get('/...', handler)` / `router.post('/...', handler)`
+            let fn_i = ast_find_direct_field(flat, i.to_u32(), s.f_function)
+            if fn_i != std.u32.MAX && flat[fn_i.to_u64()].sym == s.member_expr {
+                let pr_i = ast_find_direct_field(flat, fn_i, s.f_property)
+                if pr_i != std.u32.MAX {
+                    let pnd = flat[pr_i.to_u64()]
+                    let psb = pnd.start_byte.to_u64()
+                    let peb = pnd.end_byte.to_u64()
+                    let method = if peb > psb && peb <= src.len() {
+                        if b_eq(src, psb, peb, b"get") { "GET" }
+                        else if b_eq(src, psb, peb, b"post") { "POST" }
+                        else if b_eq(src, psb, peb, b"put") { "PUT" }
+                        else if b_eq(src, psb, peb, b"delete") { "DELETE" }
+                        else if b_eq(src, psb, peb, b"patch") { "PATCH" }
+                        else { "" }
+                    } else { "" }
+                    if !method.is_empty() {
+                        let args_i = ast_find_direct_field(flat, i.to_u32(), s.f_arguments)
+                        if args_i != std.u32.MAX {
+                            let aend = flat[args_i.to_u64()].end_idx
+                            let ak = args_i + 1u32
+                            let rpath = ""
+                            let handler = ""
+                            while ak < aend {
+                                let ach = flat[ak.to_u64()]
+                                if ach.parent == args_i {
+                                    if rpath.is_empty() && (ach.sym == s.str_lit || ach.sym == s.str_lit2) {
+                                        let cand = ast_unquote(src, ach)
+                                        if cand.starts_with("/") { rpath = cand }
+                                    } else if !rpath.is_empty() && ach.sym == s.ident {
+                                        handler = ast_text(src, ach)
+                                    }
+                                }
+                                ak = ach.end_idx
+                            }
+                            if !rpath.is_empty() {
+                                ast_emit_route(mut ex, mut seen_routes, method, rpath, handler, nd)
+                            }
+                        }
+                    }
+                }
+            }
+            // Suppress bare calls to lexically shadowed local parameters/vars (`insert()`, `log(...)`, `onProgress?.(...)`)!
+            if fn_i != std.u32.MAX && flat[fn_i.to_u64()].sym == s.ident {
+                let cnm = ast_text(src, flat[fn_i.to_u64()])
+                if !cnm.is_empty() && local_shadow_set.contains(fnv1a_str(cnm)) {
+                    ast_record_suppress(mut ex, uref_idx_by_lt, flat[fn_i.to_u64()].start_row + 1u32, cnm, true)
+                }
+            }
+            // Multi-line chained calls (`db.prepare(\n...\n).run(...)`), literal receiver suppression (`[].join()`),
+            // & AST-typed / call-initialized receiver calls (`gqlOps.getNodesByIds(...)`, `router.listRepos()`)!
+            if fn_i != std.u32.MAX && flat[fn_i.to_u64()].sym == s.member_expr {
+                let obj_i = ast_find_direct_field(flat, fn_i, s.f_object)
+                let pr_i2 = ast_find_direct_field(flat, fn_i, s.f_property)
+                if obj_i != std.u32.MAX && pr_i2 != std.u32.MAX {
+                    let pnm = ast_text(src, flat[pr_i2.to_u64()])
+                    let ln_c = flat[pr_i2.to_u64()].start_row + 1u32
+                    let col_c = flat[pr_i2.to_u64()].start_col.to_u16()
+                    let obj_nd = flat[obj_i.to_u64()]
+                    let osym = obj_nd.sym
+                    if pnm == "constructor" {
+                        ast_record_suppress(mut ex, uref_idx_by_lt, ln_c, pnm, false)
+                    } else if osym == s.arr_lit || osym == s.str_lit || osym == s.str_lit2 || osym == s.regex_lit || osym == s.tmpl_str || osym == s.num_lit {
+                        if !pnm.is_empty() { ast_record_suppress(mut ex, uref_idx_by_lt, ln_c, pnm, false) }
+                    } else if obj_nd.sym == s.call_expr {
+                        let inner_fn = ast_find_direct_field(flat, obj_i, s.f_function)
+                        if inner_fn != std.u32.MAX {
+                            let inner_nm = ""
+                            if flat[inner_fn.to_u64()].sym == s.member_expr {
+                                let ip = ast_find_direct_field(flat, inner_fn, s.f_property)
+                                let io = ast_find_direct_field(flat, inner_fn, s.f_object)
+                                if ip != std.u32.MAX {
+                                    let ip_s = ast_text(src, flat[ip.to_u64()])
+                                    if io != std.u32.MAX && flat[io.to_u64()].sym == s.ident {
+                                        let io_s = ast_text(src, flat[io.to_u64()])
+                                        if ast_var_types.lookup(io_s) is .Some(io_ty) {
+                                            inner_nm = "$io_ty:$ip_s"
+                                        } else if ast_is_pascal_ident(src, flat[io.to_u64()]) {
+                                            inner_nm = "$io_s:$ip_s"
+                                        } else {
+                                            // Keep explicit receiver tag so untyped external `raw.prepare().all()` won't misbind to `SqliteAdapter.prepare()`!
+                                            inner_nm = "$io_s:$ip_s"
+                                        }
+                                    } else {
+                                        inner_nm = ip_s
+                                    }
+                                }
+                            } else if flat[inner_fn.to_u64()].sym == s.ident {
+                                inner_nm = ast_text(src, flat[inner_fn.to_u64()])
+                            }
+                            if !inner_nm.is_empty() && !pnm.is_empty() {
+                                let enc = ast_owner_at(line_owner, ln_c)
+                                ast_record_typed_ref(mut ex, mut uref_idx_by_lt, enc, pnm.clone(), "${inner_nm}().${pnm}", 1u8, ln_c, col_c)
+                            }
+                        }
+                    } else if obj_nd.sym == s.ident && !pnm.is_empty() {
+                        let onm = ast_text(src, obj_nd)
+                        if ast_var_types.lookup(onm) is .Some(ty) {
+                            let enc = ast_owner_at(line_owner, ln_c)
+                            ast_record_typed_ref(mut ex, mut uref_idx_by_lt, enc, pnm.clone(), "$ty.$pnm", 1u8, ln_c, col_c)
+                        } else if ast_var_call_init.lookup(onm) is .Some(cfn) {
+                            let enc = ast_owner_at(line_owner, ln_c)
+                            ast_record_typed_ref(mut ex, mut uref_idx_by_lt, enc, pnm.clone(), "${cfn}().${pnm}", 1u8, ln_c, col_c)
+                        } else if ast_builtin_vars.contains(fnv1a_str(onm)) {
+                            ast_record_suppress(mut ex, uref_idx_by_lt, ln_c, pnm, false)
+                        }
+                    } else if obj_nd.sym == s.member_expr && !pnm.is_empty() {
+                        let oo = ast_find_direct_field(flat, obj_i, s.f_object)
+                        let op = ast_find_direct_field(flat, obj_i, s.f_property)
+                        if oo != std.u32.MAX && op != std.u32.MAX && flat[oo.to_u64()].sym == s.this_kw {
+                            let fnm = ast_text(src, flat[op.to_u64()])
+                            if ast_this_types.lookup(fnm) is .Some(ty) {
+                                let enc = ast_owner_at(line_owner, ln_c)
+                                ast_record_typed_ref(mut ex, mut uref_idx_by_lt, enc, pnm.clone(), "$ty.$pnm", 1u8, ln_c, col_c)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Second lightweight linear pass over `flat` (now that ALL param/var/field types & dynamic imports are known!):
+    // 1. Typed / call-initialized / namespace-imported property & getter reads (`pool.size`, `router.instanceLabel`, `up.defaultRun`)!
+    // 2. Explicit named-import value & type references (callbacks, shorthand properties, `import type`)!
+    let has_types = !ast_var_types.is_empty() || !ast_var_call_init.is_empty() || !ast_this_types.is_empty() || !ns_import_set.is_empty()
+    let has_named = !named_import_set.is_empty()
+    if has_types || has_named {
+        seen_vrefs.clear()
+        for ui in 0..ex.unresolved.len() {
+            if !ex.unresolved[ui].reference_name.is_empty() {
+                seen_vrefs.insert(mix_u64(ex.unresolved[ui].from_local.to_u64(), fnv1a_str(ex.unresolved[ui].reference_name)))
+            }
+        }
+        let i2: u64 = 1u64
+        while i2 < nf {
+            let nd = flat[i2]
+            let sym = nd.sym
+            if sym == s.import_stmt {
+                i2 = nd.end_idx.to_u64()
+                continue
+            }
+            if has_types && sym == s.member_expr {
+                let is_call_fn = nd.parent != std.u32.MAX
+                    && flat[nd.parent.to_u64()].sym == s.call_expr
+                    && nd.field_id == s.f_function
+                if !is_call_fn {
+                    let obj_i = ast_find_direct_field(flat, i2.to_u32(), s.f_object)
+                    let pr_i = ast_find_direct_field(flat, i2.to_u32(), s.f_property)
+                    if obj_i != std.u32.MAX && pr_i != std.u32.MAX {
+                        let pnm = ast_text(src, flat[pr_i.to_u64()])
+                        if !pnm.is_empty() && pnm != "constructor" {
+                            let qref = ""
+                            let obj_nd = flat[obj_i.to_u64()]
+                            if obj_nd.sym == s.ident {
+                                let onm = ast_text(src, obj_nd)
+                                if ns_import_set.contains(fnv1a_str(onm)) {
+                                    qref = "$onm.$pnm"
+                                } else if ast_var_types.lookup(onm) is .Some(ty) {
+                                    qref = "$ty.$pnm"
+                                } else if ast_var_call_init.lookup(onm) is .Some(cfn) {
+                                    qref = "${cfn}().${pnm}"
+                                }
+                            } else if obj_nd.sym == s.member_expr {
+                                let oo = ast_find_direct_field(flat, obj_i, s.f_object)
+                                let op = ast_find_direct_field(flat, obj_i, s.f_property)
+                                if oo != std.u32.MAX && op != std.u32.MAX && flat[oo.to_u64()].sym == s.this_kw {
+                                    if ast_this_types.lookup(ast_text(src, flat[op.to_u64()])) is .Some(ty) {
+                                        qref = "$ty.$pnm"
+                                    }
+                                }
+                            }
+                            if !qref.is_empty() {
+                                let ln_m = flat[pr_i.to_u64()].start_row + 1u32
+                                let enc = ast_owner_at(line_owner, ln_m)
+                                let vk = mix_u64(enc.to_u64(), fnv1a_str(qref))
+                                if !seen_vrefs.contains(vk) {
+                                    seen_vrefs.insert(vk)
+                                    ex.unresolved.push(UnresolvedRef {
+                                        from_local: enc,
+                                        reference_name: qref,
+                                        reference_kind: 6u8,
+                                        line: ln_m,
+                                        col: flat[pr_i.to_u64()].start_col.to_u16(),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if has_named && (sym == s.ident || sym == s.shorthand_prop || sym == s.type_ident) {
+                let is_non_val = nd.field_id == s.f_property || nd.field_id == s.f_name || nd.field_id == s.f_pattern
+                    || (sym == s.ident && nd.field_id == s.f_key)
+                if !is_non_val {
+                    let sb = nd.start_byte.to_u64()
+                    let eb = nd.end_byte.to_u64()
+                    if eb > sb && eb <= src.len() {
+                        let nh = fnv1a_bytes(src[sb..eb])
+                        if named_import_set.contains(nh) {
+                            let ln_v = nd.start_row + 1u32
+                            let enc = ast_owner_at(line_owner, ln_v)
+                            let vk = mix_u64(enc.to_u64(), nh)
+                            if !seen_vrefs.contains(vk) {
+                                seen_vrefs.insert(vk)
+                                ex.unresolved.push(UnresolvedRef {
+                                    from_local: enc,
+                                    reference_name: bytes_to_str(src, sb, eb),
+                                    reference_kind: 6u8,
+                                    line: ln_v,
+                                    col: nd.start_col.to_u16(),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            i2 += 1u64
+        }
+    }
+    // Strip any suppressed empty refs cleanly in-place
+    let has_empty = false
+    for ui in 0..ex.unresolved.len() { if ex.unresolved[ui].reference_name.is_empty() { has_empty = true; break } }
+    if has_empty {
+        let kept: Vec<UnresolvedRef> = Vec.with_capacity<UnresolvedRef>(ex.unresolved.len())
+        for u in move std.mem.take(mut ex.unresolved) {
+            if !u.reference_name.is_empty() { kept.push(move u) }
+        }
+        ex.unresolved = move kept
+    }
+}
+
+@overflow(wrap) priv fn ts_augment_rust(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: RustAstSyms,
+    mut by_nl: Map<u64, u32>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        let k = if sym == s.fn_item { "function" }
+            else if sym == s.struct_item { "struct" }
+            else if sym == s.enum_item { "enum" }
+            else if sym == s.trait_item { "trait" }
+            else if sym == s.type_item { "type_alias" }
+            else if sym == s.const_item { "constant" }
+            else if sym == s.static_item { "variable" }
+            else if sym == s.mod_item { "module" }
+            else { "" }
+        if !k.is_empty() {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let nm = ast_text(src, flat[nm_i.to_u64()])
+                let is_pub = nd.start_byte.to_u64() + 4u64 <= src.len() && b_starts(src, nd.start_byte.to_u64(), src.len(), b"pub ")
+                ast_upsert_node(mut ex, mut by_nl, k, nm, "", nd, is_pub, src)
+            }
+        }
+    }
+}
+
+@overflow(wrap) priv fn ts_augment_c(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: CAstSyms,
+    mut by_nl: Map<u64, u32>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        if sym == s.fn_def {
+            let dec_i = ast_find_direct_field(flat, i.to_u32(), s.f_declarator)
+            if dec_i != std.u32.MAX {
+                let dend = flat[dec_i.to_u64()].end_idx
+                let dk = dec_i + 1u32
+                while dk < dend {
+                    if flat[dk.to_u64()].sym == s.ident {
+                        ast_upsert_node(mut ex, mut by_nl, "function", ast_text(src, flat[dk.to_u64()]), "", nd, true, src)
+                        break
+                    }
+                    dk += 1u32
+                }
+            }
+        } else if sym == s.struct_spec || sym == s.enum_spec {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let k = if sym == s.struct_spec { "struct" } else { "enum" }
+                ast_upsert_node(mut ex, mut by_nl, k, ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        }
+    }
+}
+
+@overflow(wrap) priv fn ts_augment_java(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: JavaAstSyms,
+    mut by_nl: Map<u64, u32>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        let k = if sym == s.class_decl || sym == s.rec_decl { "class" }
+            else if sym == s.iface_decl { "interface" }
+            else if sym == s.enum_decl { "enum" }
+            else if sym == s.enum_const { "enum_member" }
+            else if sym == s.meth_decl || sym == s.ctor_decl { "method" }
+            else { "" }
+        if !k.is_empty() {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                ast_upsert_node(mut ex, mut by_nl, k, ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        }
+    }
+}
+
+/// Runs pure-Blood `pkg/tree_sitter` AST parsing + `flatten_named_ast` on `ex` for any
+/// grammar loaded in `bank`, upgrading node kinds (`component`, `route`, `constant`, `variable`),
+/// recovering AST-only declarations, and populating exact Tree-Sitter spans!
+pub fn ts_ast_augment_file(
+    bank: TsGrammarBank,
+    mut sc: TsWorkerScratch,
+    lang: str,
+    src: [u8],
+    mut ex: ExtractedFile,
+) {
+    // Skip gigantic generated files > 512 KB for AST pass (already extracted by byte scanner)
+    if src.is_empty() || src.len() > 524_288u64 { return }
+
+    sc.by_nl.clear()
+    sc.seen_routes.clear()
+    for ni in 1..ex.nodes.len() {
+        let nd = ex.nodes[ni]
+        sc.by_nl.insert(mix_u64(fnv1a_str(nd.name), nd.start_line.to_u64()), ni.to_u32())
+        if nd.kind == "route" {
+            sc.seen_routes.insert(mix_u64(fnv1a_str(nd.name), nd.start_line.to_u64()))
+        }
+    }
+
+    if lang == "go" && bank.has_go {
+        if bank.go_lang is .Some(l) && bank.go_syms is .Some(gs) {
+            if sc.last_lang != "go" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "go" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_go(mut ex, src, sc.flat, gs, mut sc.by_nl, mut sc.seen_routes)
+        }
+    } else if lang == "typescript" && bank.has_ts {
+        if bank.ts_lang is .Some(l) && bank.ts_syms is .Some(ts) {
+            if sc.last_lang != "typescript" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "typescript" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_jsts(mut ex, src, sc.flat, ts, mut sc)
+        }
+    } else if (lang == "tsx" || lang == "jsx") && bank.has_tsx {
+        if bank.tsx_lang is .Some(l) && bank.tsx_syms is .Some(ts) {
+            if sc.last_lang != "tsx" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "tsx" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_jsts(mut ex, src, sc.flat, ts, mut sc)
+        }
+    } else if lang == "javascript" && bank.has_js {
+        if bank.js_lang is .Some(l) && bank.js_syms is .Some(ts) {
+            if sc.last_lang != "javascript" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "javascript" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_jsts(mut ex, src, sc.flat, ts, mut sc)
+        }
+    } else if lang == "rust" && bank.has_rust {
+        if bank.rust_lang is .Some(l) && bank.rust_syms is .Some(rs) {
+            if sc.last_lang != "rust" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "rust" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_rust(mut ex, src, sc.flat, rs, mut sc.by_nl)
+        }
+    } else if lang == "c" && bank.has_c {
+        if bank.c_lang is .Some(l) && bank.c_syms is .Some(cs) {
+            if sc.last_lang != "c" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "c" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_c(mut ex, src, sc.flat, cs, mut sc.by_nl)
+        }
+    } else if lang == "java" && bank.has_java {
+        if bank.java_lang is .Some(l) && bank.java_syms is .Some(js) {
+            if sc.last_lang != "java" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "java" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_java(mut ex, src, sc.flat, js, mut sc.by_nl)
+        }
+    } else if lang == "python" && bank.has_py {
+        if bank.py_lang is .Some(l) && bank.py_syms is .Some(ps) {
+            if sc.last_lang != "python" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "python" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_python(mut ex, src, sc.flat, ps, mut sc.by_nl, mut sc.seen_routes)
+        }
+    } else if lang == "cpp" && bank.has_cpp {
+        if bank.cpp_lang is .Some(l) && bank.cpp_syms is .Some(cs) {
+            if sc.last_lang != "cpp" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "cpp" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_cpp(mut ex, src, sc.flat, cs, mut sc.by_nl)
+        }
+    } else if lang == "csharp" && bank.has_csharp {
+        if bank.csharp_lang is .Some(l) && bank.csharp_syms is .Some(cs) {
+            if sc.last_lang != "csharp" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "csharp" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_csharp(mut ex, src, sc.flat, cs, mut sc.by_nl, mut sc.seen_routes)
+        }
+    } else if lang == "php" && bank.has_php {
+        if bank.php_lang is .Some(l) && bank.php_syms is .Some(ps) {
+            if sc.last_lang != "php" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "php" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_php(mut ex, src, sc.flat, ps, mut sc.by_nl, mut sc.seen_routes)
+        }
+    } else if lang == "ruby" && bank.has_ruby {
+        if bank.ruby_lang is .Some(l) && bank.ruby_syms is .Some(rs) {
+            if sc.last_lang != "ruby" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "ruby" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_ruby(mut ex, src, sc.flat, rs, mut sc.by_nl, mut sc.seen_routes)
+        }
+    } else if lang == "kotlin" && bank.has_kotlin {
+        if bank.kotlin_lang is .Some(l) && bank.kotlin_syms is .Some(ks) {
+            if sc.last_lang != "kotlin" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "kotlin" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_kotlin(mut ex, src, sc.flat, ks, mut sc.by_nl)
+        }
+    } else if lang == "swift" && bank.has_swift {
+        if bank.swift_lang is .Some(l) && bank.swift_syms is .Some(ss) {
+            if sc.last_lang != "swift" { let _ = tree_sitter.parser_set_scanner(mut sc.parser, l); sc.last_lang = "swift" }
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, src)
+            let _ = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            ts_augment_swift(mut ex, src, sc.flat, ss, mut sc.by_nl, mut sc.seen_routes)
+        }
+    }
+    ex.file.node_count = ex.nodes.len().to_u32()
+}
+
+test "ts_ast: Pure-Blood Tree-Sitter AST extraction for Go/TS/TSX/JS/Rust/C/Java (zero FFI)" {
+    provide { std.sys.Host } {
+        let langs: Set<str> = Set.new()
+        langs.insert("go"); langs.insert("typescript"); langs.insert("tsx")
+        langs.insert("javascript"); langs.insert("rust"); langs.insert("c"); langs.insert("java")
+        let bank = ts_load_grammar_bank_for_langs(langs)
+        assert bank.has_go && bank.has_ts && bank.has_tsx && bank.has_js && bank.has_rust && bank.has_c && bank.has_java
+        let sc = ts_worker_scratch_new()
+
+        // 1. TSX React components (function returning JSX + React.memo) + <Route /> + RouteDescriptor!
+        let tsx_src = "import React from 'react';\nexport function AlertCard(p: { title: string }) {\n  return <div className=\"card\">{p.title}</div>;\n}\nexport const MemoPanel = React.memo(() => <section />);\nexport function Routes() {\n  return <Route path=\"/alerting/silences\" element={<AlertCard title=\"hi\" />} />;\n}\nexport const cfg = [{ path: '/dashboards/new', component: MemoPanel }];\n"
+        let ex_tsx = extract_file_source("src/App.tsx", "tsx", tsx_src)
+        ts_ast_augment_file(bank, mut sc, "tsx", tsx_src, mut ex_tsx)
+        let has_comp1 = false
+        let has_comp2 = false
+        let route_cnt: u32 = 0u32
+        for i in 0..ex_tsx.nodes.len() {
+            let nd = ex_tsx.nodes[i]
+            if nd.kind == "component" && nd.name == "AlertCard" { has_comp1 = true }
+            if nd.kind == "component" && nd.name == "MemoPanel" { has_comp2 = true }
+            if nd.kind == "route" { route_cnt += 1u32 }
+        }
+        assert has_comp1 && has_comp2 && route_cnt >= 2u32
+
+        // 2. Go grouped const block + interface method_elem + HTTP route (while rejecting URL.Query().Get("code"))!
+        let go_src = "package api\nconst (\n  StatusOK = 200\n  StatusFail = 500\n)\ntype Store interface {\n  FetchItem(id string) error\n}\nfunc Register(r Router, q Query) {\n  r.Get(\"/api/v1/items\", HandleItems)\n  _ = q.Get(\"code\")\n}\n"
+        let ex_go = extract_file_source("pkg/api/routes.go", "go", go_src)
+        ts_ast_augment_file(bank, mut sc, "go", go_src, mut ex_go)
+        let has_c1 = false
+        let has_c2 = false
+        let has_im = false
+        let go_routes: u32 = 0u32
+        for i in 0..ex_go.nodes.len() {
+            let nd = ex_go.nodes[i]
+            if nd.kind == "constant" && nd.name == "StatusOK" { has_c1 = true }
+            if nd.kind == "constant" && nd.name == "StatusFail" { has_c2 = true }
+            if nd.kind == "method" && nd.name == "FetchItem" { has_im = true }
+            if nd.kind == "route" { go_routes += 1u32 }
+        }
+        assert has_c1 && has_c2 && has_im && go_routes == 1u32
+    }
+}

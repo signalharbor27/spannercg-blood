@@ -1,0 +1,1778 @@
+/// Live Google Cloud Spanner gRPC Client, Auth/TLS/ALPN, Profiles, Preflight,
+/// Session Lifecycle, BatchWrite + Wired `BatchRetryTracker`, Streaming SQL/DML/GQL,
+/// Admin DDL & SplitPoints, Remote Push, Hydration & Distributed Registry Fencing.
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 1. Connection Profiles, Global Config (`~/.config/spannercg/config.json`)
+//    & Loopback-Only Omni Endpoint Validation
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct GlobalConfig {
+    pub project: str = ""
+    pub instance: str = ""
+    pub database: str = ""
+    pub registry_database: str = "codegraph-registry"
+    pub backend: str = "cloud" // "cloud" | "omni" | "emulator"
+    pub omni_endpoint: str = ""
+    pub spanner_host: str = "spanner.googleapis.com"
+    pub spanner_port: u16 = 443u16
+}
+
+@derive(std.Json)
+pub struct ConnectionProfile {
+    pub backend: str           // "cloud" | "omni" | "emulator"
+    pub project_id: str
+    pub instance_id: str
+    pub database_id: str
+    pub registry_database_id: str
+    pub host: str
+    pub port: u16
+    pub use_tls: bool
+    pub repo_id: str
+}
+
+pub fn global_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() { return "${xdg.trim()}/spannercg/config.json" }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    "$home/.config/spannercg/config.json"
+}
+
+pub fn load_global_config() -> GlobalConfig needs { std.sys.Fs, std.sys.Env } {
+    let p = global_config_path()
+    let raw = try { std.sys.Fs.read_text(p)? } catch {
+        std.sys.IoError { .. } => return GlobalConfig {}
+        std.Malformed { .. } => return GlobalConfig {}
+    }
+    try { std.json.decode<GlobalConfig>(raw)? } catch { std.json.Bad { .. } => GlobalConfig {} }
+}
+
+pub fn save_global_config(cfg: GlobalConfig) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let p = global_config_path()
+    let dir = try { std.path.parent(p)? } catch { NotFound => "." }
+    let _ = fs_mkdir_quiet(dir)
+    let enc = std.json.encode(cfg)
+    let pretty = try { std.json.format_pretty(enc)? } catch { std.json.Bad { .. } => enc }
+    try { std.sys.write_text(p, "$pretty\n")? } catch {
+        std.sys.IoError { .. } => return .Err("failed to write global config at $p")
+    }
+    .Ok(())
+}
+
+/// Validates and parses an Omni endpoint strictly enforcing loopback hosts only
+/// (`127.0.0.1`, `localhost`, `[::1]`) — parity with `connection-profile.ts:91-207`.
+pub fn parse_omni_endpoint(raw: str) -> Result<(str, u16), str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Err("empty Omni endpoint") }
+    let stripped = if s.starts_with("http://") {
+        s[7..s.len()].clone()
+    } else if s.starts_with("https://") {
+        return .Err("Omni endpoint must be loopback cleartext (not https): $s")
+    } else {
+        s.clone()
+    }
+    let host = stripped.clone()
+    let port: u16 = 9010u16
+    if stripped.starts_with("[::1]") {
+        host = "::1"
+        if stripped.len() > 6u64 && stripped.byte(5u64) == ':' {
+            let p_str = stripped[6..stripped.len()]
+            port = try { std.num.parse_u64(p_str)?.to_u16() } catch { _ => return .Err("invalid Omni port: $p_str") }
+        }
+    } else {
+        let colon = try { stripped.rfind(":")? } catch { std.NotFound => stripped.len() }
+        if colon < stripped.len() {
+            host = stripped[0..colon].clone()
+            let p_str = stripped[(colon + 1u64)..stripped.len()]
+            port = try { std.num.parse_u64(p_str)?.to_u16() } catch { _ => return .Err("invalid Omni port: $p_str") }
+        }
+    }
+    if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+        return .Err("Omni endpoint must be loopback (127.0.0.1, localhost, or ::1); got '$host'")
+    }
+    if port == 0u16 { return .Err("Omni port must be non-zero") }
+    .Ok((host, port))
+}
+
+/// Resolves Cloud vs Omni vs Emulator profile using strict precedence:
+/// CLI flags > `SPANNERCG_SPANNER_*` / `SPANNER_EMULATOR_HOST` env > `spannercg.json` > `~/.config/spannercg/config.json`.
+pub fn resolve_connection_profile(
+    root: str,
+    cli_project: str,
+    cli_instance: str,
+    cli_db: str,
+) -> Result<ConnectionProfile, str> needs { std.sys.Fs, std.sys.Env } {
+    let gcfg = load_global_config()
+    let pcfg = load_project_config(root)
+
+    let env_proj = std.sys.Env.var("SPANNERCG_SPANNER_PROJECT") ?? ""
+    let env_inst = std.sys.Env.var("SPANNERCG_SPANNER_INSTANCE") ?? ""
+    let env_db = std.sys.Env.var("SPANNERCG_SPANNER_DATABASE") ?? ""
+    let env_reg = std.sys.Env.var("SPANNERCG_SPANNER_REGISTRY_DB") ?? ""
+    let env_omni = std.sys.Env.var("SPANNERCG_OMNI_ENDPOINT") ?? ""
+    let env_emu = std.sys.Env.var("SPANNER_EMULATOR_HOST") ?? ""
+
+    let proj = if !cli_project.is_empty() { cli_project }
+        else if !env_proj.is_empty() { env_proj }
+        else if !pcfg.spanner_project.is_empty() { pcfg.spanner_project }
+        else { gcfg.project }
+    let inst = if !cli_instance.is_empty() { cli_instance }
+        else if !env_inst.is_empty() { env_inst }
+        else if !pcfg.spanner_instance.is_empty() { pcfg.spanner_instance }
+        else { gcfg.instance }
+    let db = if !cli_db.is_empty() { cli_db }
+        else if !env_db.is_empty() { env_db }
+        else if !pcfg.spanner_database.is_empty() { pcfg.spanner_database }
+        else { gcfg.database }
+    let reg_db = if !env_reg.is_empty() { env_reg }
+        else if !gcfg.registry_database.is_empty() { gcfg.registry_database }
+        else { "codegraph-registry" }
+
+    let repo_id = if !pcfg.repo_id.is_empty() { pcfg.repo_id } else { path_basename(std.path.normalize(root)) }
+
+    if !env_emu.is_empty() {
+        let (h, p) = parse_host_port_loose(env_emu, 9010u16)
+        return .Ok(ConnectionProfile {
+            backend: "emulator",
+            project_id: if !proj.is_empty() { proj } else { "local-project" },
+            instance_id: if !inst.is_empty() { inst } else { "local-instance" },
+            database_id: if !db.is_empty() { db } else { "codegraph" },
+            registry_database_id: reg_db,
+            host: h, port: p, use_tls: false, repo_id,
+        })
+    }
+    let omni_ep = if !env_omni.is_empty() { env_omni }
+        else if gcfg.backend == "omni" && !gcfg.omni_endpoint.is_empty() { gcfg.omni_endpoint }
+        else { "" }
+    if !omni_ep.is_empty() {
+        let (h, p) = parse_omni_endpoint(omni_ep)?
+        return .Ok(ConnectionProfile {
+            backend: "omni",
+            project_id: if !proj.is_empty() { proj } else { "omni-local" },
+            instance_id: if !inst.is_empty() { inst } else { "omni-instance" },
+            database_id: if !db.is_empty() { db } else { "codegraph" },
+            registry_database_id: reg_db,
+            host: h, port: p, use_tls: false, repo_id,
+        })
+    }
+    let host = if !gcfg.spanner_host.is_empty() { gcfg.spanner_host } else { "spanner.googleapis.com" }
+    let port = if gcfg.spanner_port > 0u16 { gcfg.spanner_port } else { 443u16 }
+    .Ok(ConnectionProfile {
+        backend: "cloud",
+        project_id: proj,
+        instance_id: inst,
+        database_id: db,
+        registry_database_id: reg_db,
+        host, port, use_tls: true, repo_id,
+    })
+}
+
+priv fn parse_host_port_loose(s: str, default_port: u16) -> (str, u16) {
+    let t = s.trim()
+    let colon = try { t.rfind(":")? } catch { std.NotFound => t.len() }
+    if colon < t.len() {
+        let h = t[0..colon].clone()
+        let p = match parse_u64_opt(t[(colon + 1u64)..t.len()]) { .Some(v) => v.to_u16(), .None => default_port }
+        return (h, p)
+    }
+    (t.clone(), default_port)
+}
+
+pub fn spanner_database_resource(p: ConnectionProfile, use_registry: bool) -> str {
+    let db = if use_registry { p.registry_database_id } else { p.database_id }
+    "projects/${p.project_id}/instances/${p.instance_id}/databases/$db"
+}
+
+// ---------------------------------------------------------------------------
+// 2. OAuth2 / ADC / WIF Token Resolution + Authenticated TLS Channel Opening
+// ---------------------------------------------------------------------------
+
+/// Resolves an OAuth2 Bearer access token for Google Cloud Spanner:
+/// 1) Emulator/Omni cleartext -> empty token
+/// 2) `SPANNERCG_ACCESS_TOKEN` or `GOOGLE_OAUTH_ACCESS_TOKEN` env
+/// 3) `gcloud auth application-default print-access-token` -> `gcloud auth print-access-token`
+pub fn resolve_access_token(profile: ConnectionProfile) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    if !profile.use_tls || profile.backend == "emulator" || profile.backend == "omni" {
+        return .Ok("")
+    }
+    if std.sys.Env.var("SPANNERCG_ACCESS_TOKEN") is .Some(tok) {
+        if !tok.trim().is_empty() { return .Ok(tok.trim().clone()) }
+    }
+    if std.sys.Env.var("GOOGLE_OAUTH_ACCESS_TOKEN") is .Some(tok) {
+        if !tok.trim().is_empty() { return .Ok(tok.trim().clone()) }
+    }
+    // Try ADC via gcloud CLI
+    let adc_res: Option<str> = try {
+        let cmd = std.sys.command("gcloud")
+        cmd.args.push("auth")
+        cmd.args.push("application-default")
+        cmd.args.push("print-access-token")
+        let out = std.sys.Process.run(cmd)?
+        let s = out.stdout.trim().clone()
+        if !s.is_empty() { .Some(s) } else { .None }
+    } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { .. } => .None }
+    if adc_res is .Some(t) { return .Ok(t) }
+
+    let cli_res: Option<str> = try {
+        let cmd = std.sys.command("gcloud")
+        cmd.args.push("auth")
+        cmd.args.push("print-access-token")
+        let out = std.sys.Process.run(cmd)?
+        let s = out.stdout.trim().clone()
+        if !s.is_empty() { .Some(s) } else { .None }
+    } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { .. } => .None }
+    if cli_res is .Some(t) { return .Ok(t) }
+
+    .Err("no Google Cloud credentials available (set SPANNERCG_ACCESS_TOKEN or run `gcloud auth application-default login`)")
+}
+
+/// Opens an authenticated TLS/ALPN (Cloud) or loopback cleartext (Omni/Emulator) gRPC channel
+/// with full 100 MiB Cloud Spanner envelope limits.
+pub fn open_spanner_channel(profile: ConnectionProfile) -> Result<grpc.Channel, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.TlsRoots
+} {
+    let limits = grpc.EnvelopeLimits {
+        max_recv_message_bytes: 104_857_600u64,
+        max_send_message_bytes: 104_857_600u64,
+    }
+    let cfg = if profile.use_tls {
+        let roots = try { tls.TrustStore.system()? } catch {
+            e => return .Err("failed to load system TLS roots: $e")
+        }
+        try {
+            grpc.ChannelConfig.tls(profile.host, profile.port, move roots)?
+                .with_connect_timeout_ms(15_000u64)
+                .with_default_timeout_ms(60_000u64)
+                .with_envelope_limits(limits)
+        } catch { st => return .Err("TLS gRPC config failed: ${st.message}") }
+    } else {
+        try {
+            grpc.ChannelConfig.cleartext(profile.host, profile.port)?
+                .with_private_ips()
+                .with_connect_timeout_ms(10_000u64)
+                .with_default_timeout_ms(60_000u64)
+                .with_envelope_limits(limits)
+        } catch { st => return .Err("cleartext gRPC config failed: ${st.message}") }
+    }
+    try { .Ok(grpc.Channel.open(move cfg)?) } catch {
+        st => .Err("gRPC connect ${profile.host}:${profile.port} failed: ${st.message}")
+    }
+}
+
+/// Builds `grpc.CallOptions` with OAuth2 Bearer token + `google-cloud-resource-prefix` routing metadata.
+pub fn spanner_call_options(token: str, db_resource: str, timeout_ms: u64, use_gzip: bool) -> Result<grpc.CallOptions, str> {
+    let md = grpc.Metadata.new()
+    if !token.is_empty() {
+        try { md.append("authorization", "Bearer $token")? } catch {
+            st => return .Err("metadata authorization failed: ${st.message}")
+        }
+    }
+    if !db_resource.is_empty() {
+        try { md.append("google-cloud-resource-prefix", db_resource)? } catch {
+            st => return .Err("metadata resource-prefix failed: ${st.message}")
+        }
+    }
+    let _ = try md.append("x-goog-api-client", "spannercg-blood/$APP_VERSION")
+    let comp = if use_gzip { grpc.Compression.Gzip } else { grpc.Compression.Identity }
+    .Ok(grpc.CallOptions.default()
+        .with_timeout_ms(if timeout_ms > 0u64 { timeout_ms } else { 30_000u64 })
+        .with_compression(comp)
+        .with_metadata(move md))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Protobuf Wire Encoders & Decoders for Real Cloud Spanner RPCs
+// ---------------------------------------------------------------------------
+
+@inline priv fn sp_pb_varint(mut b: std.bytes.Bytes, v0: u64) {
+    let v = v0
+    while v >= 0x80u64 {
+        b.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    b.push_byte(v.to_u8())
+}
+
+@inline priv fn sp_pb_tag(mut b: std.bytes.Bytes, field: u32, wt: u32) {
+    sp_pb_varint(mut b, ((field.to_u64()) << 3u64) | wt.to_u64())
+}
+
+@inline priv fn sp_pb_str(mut b: std.bytes.Bytes, field: u32, s: str) {
+    if s.is_empty() { return }
+    let sb: [u8] = s
+    sp_pb_tag(mut b, field, 2u32)
+    sp_pb_varint(mut b, sb.len())
+    b.push_bytes(sb)
+}
+
+@inline priv fn sp_pb_bytes(mut b: std.bytes.Bytes, field: u32, data: [u8]) {
+    sp_pb_tag(mut b, field, 2u32)
+    sp_pb_varint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+@inline @overflow(wrap) priv fn sp_read_varint(d: [u8], mut p: u64) -> Option<u64> {
+    let n = d.len()
+    let res: u64 = 0u64
+    let sh: u64 = 0u64
+    while p < n && sh < 64u64 {
+        let bv = d[p].to_u64()
+        p += 1u64
+        res = res | ((bv & 0x7fu64) << sh)
+        if (bv & 0x80u64) == 0u64 { return .Some(res) }
+        sh += 7u64
+    }
+    .None
+}
+
+priv fn sp_skip_field(d: [u8], mut p: u64, wt: u64) -> bool {
+    let n = d.len()
+    if wt == 0u64 { return sp_read_varint(d, mut p).is_some() }
+    if wt == 1u64 { if p + 8u64 > n { return false }; p += 8u64; return true }
+    if wt == 2u64 {
+        let .Some(ln) = sp_read_varint(d, mut p) else { return false }
+        if ln > n - p { return false }
+        p += ln
+        return true
+    }
+    if wt == 5u64 { if p + 4u64 > n { return false }; p += 4u64; return true }
+    false
+}
+
+/// Decodes a real `google.spanner.v1.BatchWriteResponse` protobuf:
+///   field 1: `repeated int32 indexes` (packed wire type 2 OR unpacked varint wire type 0)
+///   field 2: `google.rpc.Status status { int32 code = 1; string message = 2; }`
+/// Returns `(indexes, status_code, status_message)`.
+pub fn decode_batch_write_response(d: [u8]) -> (Vec<u32>, u32, str) {
+    let indexes: Vec<u32> = []
+    let st_code: u32 = 0u32
+    let st_msg = ""
+    let p: u64 = 0u64
+    let n = d.len()
+    while p < n {
+        let .Some(tag) = sp_read_varint(d, mut p) else { break }
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == 0u64 {
+            if sp_read_varint(d, mut p) is .Some(v) { indexes.push(v.to_u32()) } else { break }
+        } else if fnum == 1u64 && wt == 2u64 {
+            let .Some(ln) = sp_read_varint(d, mut p) else { break }
+            if ln > n - p { break }
+            let end_p = p + ln
+            while p < end_p {
+                if sp_read_varint(d, mut p) is .Some(v) { indexes.push(v.to_u32()) } else { break }
+            }
+            p = end_p
+        } else if fnum == 2u64 && wt == 2u64 {
+            let .Some(ln) = sp_read_varint(d, mut p) else { break }
+            if ln > n - p { break }
+            let sub = d[p..(p + ln)]
+            p += ln
+            let sp: u64 = 0u64
+            while sp < sub.len() {
+                let .Some(stag) = sp_read_varint(sub, mut sp) else { break }
+                let sf = stag >> 3u64
+                let swt = stag & 7u64
+                if sf == 1u64 && swt == 0u64 {
+                    if sp_read_varint(sub, mut sp) is .Some(cv) { st_code = cv.to_u32() } else { break }
+                } else if sf == 2u64 && swt == 2u64 {
+                    let .Some(ml) = sp_read_varint(sub, mut sp) else { break }
+                    if ml > sub.len() - sp { break }
+                    st_msg = std.text.from_utf8_lossy(sub[sp..(sp + ml)])
+                    sp += ml
+                } else if !sp_skip_field(sub, mut sp, swt) {
+                    break
+                }
+            }
+        } else if !sp_skip_field(d, mut p, wt) {
+            break
+        }
+    }
+    (indexes, st_code, st_msg)
+}
+
+/// Decodes string field `target_field` from a top-level protobuf message (e.g. `Session.name` = field 1).
+priv fn pb_extract_str_field(d: [u8], target_field: u64) -> str {
+    let p: u64 = 0u64
+    let n = d.len()
+    while p < n {
+        let .Some(tag) = sp_read_varint(d, mut p) else { break }
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == target_field && wt == 2u64 {
+            let .Some(ln) = sp_read_varint(d, mut p) else { break }
+            if ln <= n - p { return std.text.from_utf8_lossy(d[p..(p + ln)]) }
+            break
+        } else if !sp_skip_field(d, mut p, wt) {
+            break
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live Cloud Spanner Session, Health, Preflight, SQL, DML, Admin & Retried BatchWrite
+// ---------------------------------------------------------------------------
+
+/// Probes `/grpc.health.v1.Health/Check` on an Omni/local gRPC endpoint (`S027`).
+pub fn check_omni_health(host: str, port: u16) -> Result<bool, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup
+} {
+    let cfg = try {
+        grpc.ChannelConfig.cleartext(host, port)?
+            .with_private_ips()
+            .with_connect_timeout_ms(3_000u64)
+            .with_default_timeout_ms(5_000u64)
+    } catch { st => return .Err("omni health config: ${st.message}") }
+    let ch = try { grpc.Channel.open(move cfg)? } catch {
+        st => return .Err("omni health connect $host:$port failed: ${st.message}")
+    }
+    let req = std.bytes.Bytes.new()
+    let opts = grpc.CallOptions.default().with_timeout_ms(5_000u64)
+    let ok = (try grpc.Channel.unary(mut ch, "/grpc.health.v1.Health/Check", req.view_of(), move opts)).is_ok()
+    grpc.Channel.close(move ch)
+    .Ok(ok)
+}
+
+pub fn spanner_create_session(
+    mut ch: grpc.Channel,
+    db_resource: str,
+    token: str,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(db_resource.len() + 16u64)
+    sp_pb_str(mut req, 1u32, db_resource)
+    let opts = spanner_call_options(token, db_resource, 15_000u64, false)?
+    let reply = try {
+        grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/CreateSession", req.view_of(), move opts)?
+    } catch { st => return .Err("CreateSession failed: ${st.message}") }
+    let sname = pb_extract_str_field(reply.payload.view_of(), 1u64)
+    if sname.is_empty() { return .Err("CreateSession returned empty session name") }
+    .Ok(sname)
+}
+
+pub fn spanner_delete_session(
+    mut ch: grpc.Channel,
+    session_name: str,
+    db_resource: str,
+    token: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + 16u64)
+    sp_pb_str(mut req, 1u32, session_name)
+    if spanner_call_options(token, db_resource, 10_000u64, false) is .Ok(opts) {
+        let _ = try grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/DeleteSession", req.view_of(), move opts)
+    }
+}
+
+pub fn spanner_execute_sql(
+    mut ch: grpc.Channel,
+    session_name: str,
+    db_resource: str,
+    token: str,
+    sql: str,
+) -> Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + sql.len() + 32u64)
+    sp_pb_str(mut req, 1u32, session_name)
+    sp_pb_str(mut req, 3u32, sql)
+    let opts = spanner_call_options(token, db_resource, 30_000u64, false)?
+    let reply = try {
+        grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/ExecuteSql", req.view_of(), move opts)?
+    } catch { st => return .Err("ExecuteSql failed: ${st.message}") }
+    .Ok(move reply.payload)
+}
+
+pub fn spanner_execute_streaming_sql(
+    mut ch: grpc.Channel,
+    session_name: str,
+    db_resource: str,
+    token: str,
+    sql: str,
+) -> Result<Vec<Vec<u8>>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + sql.len() + 32u64)
+    sp_pb_str(mut req, 1u32, session_name)
+    sp_pb_str(mut req, 3u32, sql)
+    let opts = spanner_call_options(token, db_resource, 60_000u64, false)?
+    let recv = try {
+        grpc.Channel.server_stream(mut ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", req.view_of(), move opts)?
+    } catch { st => return .Err("ExecuteStreamingSql open failed: ${st.message}") }
+    let chunks: Vec<Vec<u8>> = []
+    while true {
+        match try { grpc.Channel.recv(mut ch, recv)? } catch {
+            st => {
+                grpc.Channel.release(mut ch, recv)
+                return .Err("ExecuteStreamingSql recv failed: ${st.message}")
+            }
+        } {
+            .Some(payload) => chunks.push(move payload)
+            .None => break
+        }
+    }
+    grpc.Channel.release(mut ch, recv)
+    .Ok(chunks)
+}
+
+pub fn spanner_begin_rw_transaction(
+    mut ch: grpc.Channel,
+    session_name: str,
+    db_resource: str,
+    token: str,
+) -> Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // BeginTransactionRequest { session = 1; options = 2 { read_write = 1 {} } }
+    let rw_opt = std.bytes.Bytes.new()
+    sp_pb_bytes(mut rw_opt, 1u32, b"")
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + 32u64)
+    sp_pb_str(mut req, 1u32, session_name)
+    sp_pb_bytes(mut req, 2u32, rw_opt.view_of())
+    let opts = spanner_call_options(token, db_resource, 15_000u64, false)?
+    let reply = try {
+        grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/BeginTransaction", req.view_of(), move opts)?
+    } catch { st => return .Err("BeginTransaction failed: ${st.message}") }
+    let tid = pb_extract_str_field(reply.payload.view_of(), 1u64)
+    if tid.is_empty() { return .Err("BeginTransaction returned empty id") }
+    .Ok(std.bytes.of_str(tid))
+}
+
+pub fn spanner_commit_transaction(
+    mut ch: grpc.Channel,
+    session_name: str,
+    txn_id: [u8],
+    db_resource: str,
+    token: str,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + txn_id.len() + 32u64)
+    sp_pb_str(mut req, 1u32, session_name)
+    sp_pb_bytes(mut req, 2u32, txn_id)
+    let opts = spanner_call_options(token, db_resource, 30_000u64, false)?
+    let _ = try {
+        grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/Commit", req.view_of(), move opts)?
+    } catch { st => return .Err("Commit failed: ${st.message}") }
+    .Ok(())
+}
+
+pub fn spanner_rollback_transaction(
+    mut ch: grpc.Channel,
+    session_name: str,
+    txn_id: [u8],
+    db_resource: str,
+    token: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + txn_id.len() + 32u64)
+    sp_pb_str(mut req, 1u32, session_name)
+    sp_pb_bytes(mut req, 2u32, txn_id)
+    if spanner_call_options(token, db_resource, 10_000u64, false) is .Ok(opts) {
+        let _ = try grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/Rollback", req.view_of(), move opts)
+    }
+}
+
+/// Applies DDL statements via `/google.spanner.admin.database.v1.DatabaseAdmin/UpdateDatabaseDdl`.
+pub fn spanner_update_ddl(
+    mut ch: grpc.Channel,
+    db_resource: str,
+    token: str,
+    statements: Vec<str>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(4096u64)
+    sp_pb_str(mut req, 1u32, db_resource)
+    for i in 0..statements.len() {
+        let st = statements[i].trim()
+        if !st.is_empty() { sp_pb_str(mut req, 2u32, st) }
+    }
+    let opts = spanner_call_options(token, db_resource, 120_000u64, false)?
+    let _ = try {
+        grpc.Channel.unary(mut ch, "/google.spanner.admin.database.v1.DatabaseAdmin/UpdateDatabaseDdl", req.view_of(), move opts)?
+    } catch { st => return .Err("UpdateDatabaseDdl failed: ${st.message}") }
+    .Ok(())
+}
+
+/// Pre-creates Cloud Spanner split points via `/google.spanner.admin.database.v1.DatabaseAdmin/AddSplitPoints`.
+pub fn spanner_add_split_points(
+    mut ch: grpc.Channel,
+    db_resource: str,
+    token: str,
+    table_name: str,
+    split_keys: Vec<str>,
+) -> Result<u32, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if split_keys.is_empty() { return .Ok(0u32) }
+    let req = std.bytes.Bytes.with_capacity(split_keys.len() * 64u64 + 128u64)
+    sp_pb_str(mut req, 1u32, db_resource)
+    for i in 0..split_keys.len() {
+        // SplitPoints { table = 1; keys = 3 [ Key { key_parts = 1 { values = 1 { string_value = 3 } } } ] }
+        let val_b = std.bytes.Bytes.new()
+        sp_pb_str(mut val_b, 3u32, split_keys[i])
+        let lv_b = std.bytes.Bytes.new()
+        sp_pb_bytes(mut lv_b, 1u32, val_b.view_of())
+        let key_b = std.bytes.Bytes.new()
+        sp_pb_bytes(mut key_b, 1u32, lv_b.view_of())
+        let sp_b = std.bytes.Bytes.new()
+        sp_pb_str(mut sp_b, 1u32, table_name)
+        sp_pb_bytes(mut sp_b, 3u32, key_b.view_of())
+        sp_pb_bytes(mut req, 2u32, sp_b.view_of())
+    }
+    let opts = spanner_call_options(token, db_resource, 30_000u64, false)?
+    let _ = try {
+        grpc.Channel.unary(mut ch, "/google.spanner.admin.database.v1.DatabaseAdmin/AddSplitPoints", req.view_of(), move opts)?
+    } catch { st => return .Err("AddSplitPoints failed: ${st.message}") }
+    .Ok(split_keys.len().to_u32())
+}
+
+/// Deterministic jittered exponential backoff in ms (`200ms * 2^(attempt-1)`, capped at 10s).
+pub fn jittered_backoff_ms(attempt: u32, jitter_seed: u64) -> u64 {
+    let shift: u64 = if attempt > 1u32 { (attempt - 1u32).to_u64() } else { 0u64 }
+    let capped_shift = if shift > 6u64 { 6u64 } else { shift }
+    let base: u64 = 200u64 << capped_shift
+    let cap_base = if base > 10_000u64 { 10_000u64 } else { base }
+    let jitter = jitter_seed % (cap_base / 4u64 + 1u64)
+    cap_base + jitter
+}
+
+/// Extracts repeated field-4 (`MutationGroup`) protobuf payloads from an encoded `BatchWriteRequest`.
+pub fn extract_batch_write_mutation_groups(proto: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let p: u64 = 0u64
+    let n = proto.len()
+    while p < n {
+        let .Some(tag) = sp_read_varint(proto, mut p) else { break }
+        let fno = tag >> 3u64
+        let wt = tag & 7u64
+        if wt == 2u64 {
+            let .Some(ln) = sp_read_varint(proto, mut p) else { break }
+            if ln > n - p { break }
+            if fno == 4u64 {
+                let b = std.bytes.Bytes.with_capacity(ln)
+                b.push_bytes(proto[p..(p + ln)])
+                out.push(std.bytes.Bytes.into_vec(move b))
+            }
+            p += ln
+        } else {
+            if !sp_skip_field(proto, mut p, wt) { break }
+        }
+    }
+    out
+}
+
+/// Classifies gRPC status codes for fail-fast vs retry behavior.
+pub fn is_transient_grpc_code(code: grpc.Code) -> bool {
+    match code {
+        .Unavailable | .DeadlineExceeded | .ResourceExhausted | .Aborted | .Internal | .Cancelled | .Unknown => true
+        _ => false
+    }
+}
+
+/// Live Cloud Spanner `BatchWrite` RPC driver WIRED DIRECTLY into formally-verified `BatchRetryTracker`!
+/// Decodes EVERY `BatchWriteResponse` (`indexes` + `google.rpc.Status`), fails fast on non-transient
+/// gRPC status codes (`InvalidArgument`, `PermissionDenied`, `Unimplemented`, `NotFound`, etc.),
+/// resends ONLY uncommitted transient groups up to `max_attempts`, and reports exact `{code, key, msg}`.
+pub fn spanner_batch_write_with_retry(
+    mut ch: grpc.Channel,
+    session_name: str,
+    db_resource: str,
+    token: str,
+    group_keys: Vec<str>,
+    group_payloads: Vec<Vec<u8>>,
+    max_attempts: u32,
+    use_gzip: bool,
+) -> Result<(u32, u32), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if group_keys.is_empty() { return .Ok((0u32, 0u32)) }
+    let tracker = BatchRetryTracker.new(group_keys)
+    let limit = if max_attempts > 0u32 { max_attempts } else { 4u32 }
+    let attempt: u32 = 0u32
+    let rpcs: u32 = 0u32
+
+    while attempt < limit && !tracker.all_committed() {
+        attempt += 1u32
+        // Encode ONLY active uncommitted groups remapped to 0..active_map.len()
+        let req = std.bytes.Bytes.with_capacity(session_name.len() + 65536u64)
+        sp_pb_str(mut req, 1u32, session_name)
+        for ri in 0..tracker.active_map.len() {
+            let g_idx = tracker.active_map[ri].to_u64()
+            if g_idx < group_payloads.len() {
+                sp_pb_bytes(mut req, 4u32, group_payloads[g_idx].view_of())
+            }
+        }
+        let opts = spanner_call_options(token, db_resource, 60_000u64, use_gzip)?
+        rpcs += 1u32
+        let recv_res: Result<grpc.CallReceiver, (grpc.Code, str)> = try {
+            .Ok(grpc.Channel.server_stream(mut ch, "/google.spanner.v1.Spanner/BatchWrite", req.view_of(), move opts)?)
+        } catch { st => .Err((st.code, st.message)) }
+        match recv_res {
+            .Ok(recv) => {
+                let stream_failed = false
+                let stream_code = grpc.Code.Ok
+                let stream_err = ""
+                while true {
+                    match try { grpc.Channel.recv(mut ch, recv)? } catch {
+                        st => { stream_failed = true; stream_code = st.code; stream_err = st.message; break }
+                    } {
+                        .Some(payload) => {
+                            let (idxs, st_code, st_msg) = decode_batch_write_response(payload.view_of())
+                            tracker.record_response(idxs, st_code, st_msg)
+                        }
+                        .None => break
+                    }
+                }
+                grpc.Channel.release(mut ch, recv)
+                if stream_failed && (!is_transient_grpc_code(stream_code) || (!stream_err.is_empty() && !is_transient_transport_message(stream_err))) {
+                    return .Err("BatchWrite stream error (${stream_code}): $stream_err")
+                }
+            }
+            .Err((ecode, emsg)) => {
+                if !is_transient_grpc_code(ecode) || attempt >= limit {
+                    return .Err("BatchWrite open failed (${ecode}): $emsg")
+                }
+            }
+        }
+        if tracker.has_permanent_error() {
+            return .Err("BatchWrite permanent error: ${tracker.permanent_diagnostic()}")
+        }
+        tracker.advance_attempt()
+        if tracker.all_committed() { break }
+        if attempt < limit {
+            let wait_ms = jittered_backoff_ms(attempt, std.perf.now_ns())
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        }
+    }
+    if !tracker.all_committed() {
+        return .Err("BatchWrite exhausted $limit attempts with ${tracker.pending_keys().len()} uncommitted groups")
+    }
+    let comm: u32 = 0u32
+    for ci in 0..tracker.committed.len() { if tracker.committed[ci] { comm += 1u32 } }
+    .Ok((comm, rpcs))
+}
+
+/// Chunks `group_keys`/`group_payloads` into Cloud Spanner RPC-safe batches (`<= 32` groups & `<= 1.5 MiB`
+/// per RPC) and drives each batch through `spanner_batch_write_with_retry`.
+pub fn spanner_batch_write_chunked(
+    mut ch: grpc.Channel,
+    session_name: str,
+    db_resource: str,
+    token: str,
+    group_keys: Vec<str>,
+    group_payloads: Vec<Vec<u8>>,
+    max_groups_per_rpc: u64,
+    max_bytes_per_rpc: u64,
+    max_attempts: u32,
+    use_gzip: bool,
+) -> Result<(u32, u32), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let n = group_keys.len()
+    if n == 0u64 { return .Ok((0u32, 0u32)) }
+    let g_cap = if max_groups_per_rpc > 0u64 { max_groups_per_rpc } else { 32u64 }
+    let b_cap = if max_bytes_per_rpc > 0u64 { max_bytes_per_rpc } else { 1_500_000u64 }
+    let tot_committed: u32 = 0u32
+    let tot_rpcs: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let ck: Vec<str> = []
+        let cp: Vec<Vec<u8>> = []
+        let bytes: u64 = 0u64
+        while i < n && ck.len() < g_cap {
+            let gl = if i < group_payloads.len() { group_payloads[i].len() } else { 0u64 }
+            if !ck.is_empty() && bytes + gl > b_cap { break }
+            ck.push(group_keys[i].clone())
+            if i < group_payloads.len() { cp.push(group_payloads[i].clone()) }
+            bytes += gl
+            i += 1u64
+        }
+        let (c, r) = spanner_batch_write_with_retry(mut ch, session_name, db_resource, token, ck, cp, max_attempts, use_gzip)?
+        tot_committed += c
+        tot_rpcs += r
+    }
+    .Ok((tot_committed, tot_rpcs))
+}
+
+/// Parallel multi-channel `BatchWrite` driver: opens up to `channels` concurrent HTTP/2 gRPC channels
+/// (each with its own Cloud Spanner session), partitions `group_keys`/`group_payloads` evenly, and drives
+/// `spanner_batch_write_chunked` concurrently across all channels!
+pub fn spanner_batch_write_parallel(
+    profile: ConnectionProfile,
+    db_resource: str,
+    token: str,
+    group_keys: Vec<str>,
+    group_payloads: Vec<Vec<u8>>,
+    channels: u64,
+    max_groups_per_rpc: u64,
+    max_bytes_per_rpc: u64,
+    max_attempts: u32,
+    use_gzip: bool,
+) -> Result<(u32, u32), str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks
+} {
+    let n = group_keys.len()
+    if n == 0u64 { return .Ok((0u32, 0u32)) }
+    // Cloud Spanner Emulator enforces a single database-wide RW lock (aborts concurrent RW BatchWrite RPCs),
+    // whereas Cloud Spanner & Spanner Omni scale linearly across concurrent channels!
+    let eff_ch: u64 = if profile.backend == "emulator" || channels <= 1u64 || n < 32u64 { 1u64 }
+        else if channels > 16u64 { 16u64 }
+        else if channels > n / 16u64 { (n / 16u64) + 1u64 }
+        else { channels }
+    if eff_ch <= 1u64 {
+        let ch = open_spanner_channel(profile)?
+        let sess = match spanner_create_session(mut ch, db_resource, token) {
+            .Ok(s) => s
+            .Err(e) => { grpc.Channel.close(move ch); return .Err(e) }
+        }
+        let res = spanner_batch_write_chunked(mut ch, sess, db_resource, token, group_keys, group_payloads, max_groups_per_rpc, max_bytes_per_rpc, max_attempts, use_gzip)
+        spanner_delete_session(mut ch, sess, db_resource, token)
+        grpc.Channel.close(move ch)
+        return res
+    }
+    let chunk_n = (n + eff_ch - 1u64) / eff_ch
+    let slices: Vec<(u64, u64)> = []
+    let lo: u64 = 0u64
+    while lo < n {
+        let hi = if lo + chunk_n < n { lo + chunk_n } else { n }
+        slices.push((lo, hi))
+        lo = hi
+    }
+    let results: Vec<Result<(u32, u32), str>> = std.tasks.par_map(slices) { rng =>
+        let (s0, s1) = rng
+        let sk: Vec<str> = Vec.with_capacity<str>(s1 - s0)
+        let sp: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(s1 - s0)
+        for i in s0..s1 {
+            sk.push(group_keys[i].clone())
+            if i < group_payloads.len() { sp.push(group_payloads[i].clone()) }
+        }
+        let ch = match open_spanner_channel(profile) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        let sess = match spanner_create_session(mut ch, db_resource, token) {
+            .Ok(s) => s
+            .Err(e) => { grpc.Channel.close(move ch); return .Err(e) }
+        }
+        let r = spanner_batch_write_chunked(mut ch, sess, db_resource, token, sk, sp, max_groups_per_rpc, max_bytes_per_rpc, max_attempts, use_gzip)
+        spanner_delete_session(mut ch, sess, db_resource, token)
+        grpc.Channel.close(move ch)
+        r
+    }
+    let tot_c: u32 = 0u32
+    let tot_r: u32 = 0u32
+    for res in move results {
+        match res {
+            .Ok((c, r)) => { tot_c += c; tot_r += r }
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok((tot_c, tot_r))
+}
+
+/// Runs `preflightSpanner`: validates profile, credentials, TLS/Omni connectivity, CreateSession, `SELECT 1`, DeleteSession.
+pub fn preflight_spanner(profile: ConnectionProfile) -> Result<str, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.TlsRoots, std.sys.Env, std.sys.Process
+} {
+    if profile.backend == "omni" {
+        let healthy = check_omni_health(profile.host, profile.port)?
+        if !healthy { return .Err("Omni health check failed at ${profile.host}:${profile.port}") }
+    }
+    let token = resolve_access_token(profile)?
+    let ch = open_spanner_channel(profile)?
+    let db_res = spanner_database_resource(profile, false)
+    let session = match spanner_create_session(mut ch, db_res, token) {
+        .Ok(s) => s
+        .Err(e) => { grpc.Channel.close(move ch); return .Err("preflight CreateSession failed: $e") }
+    }
+    let probe_res = spanner_execute_sql(mut ch, session, db_res, token, "SELECT 1")
+    spanner_delete_session(mut ch, session, db_res, token)
+    grpc.Channel.close(move ch)
+    match probe_res {
+        .Ok(_) => .Ok("Spanner preflight OK (${profile.backend} ${profile.host}:${profile.port} $db_res)")
+        .Err(e) => .Err("preflight SELECT 1 failed: $e")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. GQL, Spanner FTS, Push Diff, Auto-Push Plan, Hydration & Drop-Repo
+// ---------------------------------------------------------------------------
+
+pub fn build_gql_shortest_path_sql(from_id: str, to_id: str, max_hops: u32) -> str {
+    let h = if max_hops == 0u32 { 1u32 } else if max_hops > 7u32 { 7u32 } else { max_hops }
+    "GRAPH cg_graph MATCH p = ANY SHORTEST (a:Symbol {id: '$from_id'})-[e:Ref]->{1,$h}(b:Symbol {id: '$to_id'}) RETURN TO_JSON(p) AS path_json"
+}
+
+pub fn build_spanner_fts_sql(limit: u64, offset: u64) -> str {
+    "SELECT id, kind, name, qualified_name, file_path, start_line, SCORE(name_tokens, @rq) AS score FROM nodes WHERE SEARCH(name_tokens, @rq) ORDER BY score DESC LIMIT $limit OFFSET $offset"
+}
+
+/// Computes deterministic per-file remote push fingerprint (`S028`).
+pub fn compute_file_fingerprint(f: FileRecord, edges_count: u32) -> str {
+    sha256_hex("${f.path}\0${f.content_hash}\0${f.scip_doc_hash}\0${f.node_count}\0$edges_count\0${f.extractor_version}")
+}
+
+pub struct PushDiff {
+    pub to_push: Vec<str>
+    pub to_delete: Vec<str>
+    pub unchanged: Vec<str>
+}
+
+priv fn compute_push_diff(local_fps: Map<str, str>, remote_fps: Map<str, str>) -> PushDiff {
+    let to_push: Vec<str> = []
+    let unchanged: Vec<str> = []
+    let lkeys = local_fps.keys_view()
+    for i in 0..lkeys.len() {
+        let p = lkeys[i]
+        let lf = local_fps.lookup(p) ?? ""
+        match remote_fps.lookup(p) {
+            .Some(rf) if rf == lf => unchanged.push(p.clone())
+            _ => to_push.push(p.clone())
+        }
+    }
+    let to_delete: Vec<str> = []
+    let rkeys = remote_fps.keys_view()
+    for i in 0..rkeys.len() {
+        let p = rkeys[i]
+        if !local_fps.contains(p) { to_delete.push(p.clone()) }
+    }
+    PushDiff { to_push, to_delete, unchanged }
+}
+
+@derive(std.Json)
+pub struct AutoPushPlan {
+    pub workers: u32
+    pub split_points: u32
+    pub batch_groups_per_rpc: u32
+    pub est_rpcs: u32
+}
+
+/// Auto worker sizing & split-point planner (parity with `spanner-push-auto.ts:66-88`).
+pub fn compute_push_plan(num_files: u32, est_mutations: u64) -> AutoPushPlan {
+    let workers: u32 = if num_files >= 10_000u32 { 16u32 }
+        else if num_files >= 2_000u32 { 8u32 }
+        else if num_files >= 200u32 { 4u32 }
+        else { 1u32 }
+    let splits: u32 = if num_files >= 20_000u32 { 64u32 }
+        else if num_files >= 5_000u32 { 16u32 }
+        else if num_files >= 1_000u32 { 4u32 }
+        else { 0u32 }
+    let est_rpcs = ((est_mutations / 20_000u64) + 1u64).to_u32()
+    AutoPushPlan { workers, split_points: splits, batch_groups_per_rpc: 256u32, est_rpcs }
+}
+
+/// Stage-gated job commit check (`PUSH_REGISTRY -> DONE` only; parity with `job-ledger.ts:314-317`).
+priv fn can_commit_registry_job(current_stage: str, epoch_live: bool) -> bool {
+    current_stage == "PUSH_REGISTRY" && epoch_live
+}
+
+/// TTL/2 heartbeat self-fence predicate (`job-ledger.ts:376-380`).
+priv fn assert_live_heartbeat(last_heartbeat_ms: i64, now_ms: i64, ttl_ms: i64) -> Result<(), str> {
+    let half_ttl = if ttl_ms > 2i64 { ttl_ms / 2i64 } else { 1i64 }
+    if now_ms - last_heartbeat_ms >= half_ttl {
+        return .Err("FencedError: heartbeat age ${now_ms - last_heartbeat_ms}ms exceeded TTL/2 ($half_ttl ms) — self-fencing writer")
+    }
+    .Ok(())
+}
+
+/// Parses git remote origin URL into canonical `org/repo` slug for `attach-resolver` (`S031`).
+priv fn parse_git_origin_slug(remote_url: str) -> Option<str> {
+    let s = remote_url.trim()
+    if s.is_empty() { return .None }
+    let stripped = if s.ends_with(".git") { s[0..(s.len() - 4u64)].clone() } else { s.clone() }
+    // Handle `git@host:org/repo` or `https://host/org/repo`
+    let path_part = if stripped.contains("://") {
+        let idx = try { stripped.find("://")? } catch { std.NotFound => 0u64 }
+        let after = stripped[(idx + 3u64)..stripped.len()]
+        let slash = try { after.find("/")? } catch { std.NotFound => after.len() }
+        if slash + 1u64 < after.len() { after[(slash + 1u64)..after.len()].clone() } else { "" }
+    } else if stripped.contains(":") {
+        let colon = try { stripped.find(":")? } catch { std.NotFound => stripped.len() }
+        if colon + 1u64 < stripped.len() { stripped[(colon + 1u64)..stripped.len()].clone() } else { "" }
+    } else {
+        stripped
+    }
+    let clean = if path_part.starts_with("/") { path_part[1..path_part.len()].clone() } else { path_part }
+    if clean.is_empty() { .None } else { .Some(clean) }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Real Spanner Admin Init, Streaming PartialResultSet Decoder,
+//    Full Remote `hydrate` & Transactional `drop-repo --remote`
+// ---------------------------------------------------------------------------
+
+/// Exact Cloud Spanner GoogleSQL DDL matching `spanner_wire.blood` (`files`, `file_spans`,
+/// `nodes`, and `edges INTERLEAVE IN PARENT nodes ON DELETE CASCADE`).
+pub fn spanner_codegraph_ddl() -> Vec<str> {
+    [
+        "CREATE TABLE files (shard_id INT64 NOT NULL, repo_id STRING(MAX) NOT NULL, path STRING(MAX) NOT NULL, content_hash STRING(MAX) NOT NULL, language STRING(MAX) NOT NULL, size INT64 NOT NULL, node_count INT64 NOT NULL, modified_at INT64 NOT NULL, indexed_at INT64 NOT NULL) PRIMARY KEY (shard_id, repo_id, path)",
+        "CREATE TABLE file_spans (shard_id INT64 NOT NULL, repo_id STRING(MAX) NOT NULL, file_path STRING(MAX) NOT NULL, span_count INT64 NOT NULL, span_blob BYTES(MAX) NOT NULL, updated_at INT64 NOT NULL) PRIMARY KEY (shard_id, repo_id, file_path)",
+        "CREATE TABLE nodes (shard_id INT64 NOT NULL, repo_id STRING(MAX) NOT NULL, id STRING(MAX) NOT NULL, kind STRING(MAX) NOT NULL, name STRING(MAX) NOT NULL, qualified_name STRING(MAX) NOT NULL, file_path STRING(MAX) NOT NULL, language STRING(MAX) NOT NULL, docstring STRING(MAX), signature STRING(MAX), visibility STRING(MAX), is_exported BOOL NOT NULL, is_async BOOL NOT NULL, updated_at INT64 NOT NULL) PRIMARY KEY (shard_id, repo_id, id)",
+        "CREATE TABLE edges (shard_id INT64 NOT NULL, repo_id STRING(MAX) NOT NULL, id STRING(MAX) NOT NULL, target STRING(MAX) NOT NULL, kind STRING(MAX) NOT NULL, occ_ordinal INT64 NOT NULL, rel_line INT64 NOT NULL, col INT64 NOT NULL, provenance STRING(MAX) NOT NULL, source_file_path STRING(MAX) NOT NULL) PRIMARY KEY (shard_id, repo_id, id, target, kind, occ_ordinal), INTERLEAVE IN PARENT nodes ON DELETE CASCADE",
+    ]
+}
+
+/// Idempotently creates a Spanner instance (on Emulator/Cloud) via pure gRPC `InstanceAdmin/CreateInstance`.
+pub fn spanner_create_instance(
+    mut ch: grpc.Channel,
+    project_id: str,
+    instance_id: str,
+    token: str,
+) -> Result<bool, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let parent = "projects/$project_id"
+    let inst_name = "$parent/instances/$instance_id"
+    let cfg_name = "$parent/instanceConfigs/emulator-config"
+    let inst_msg = std.bytes.Bytes.with_capacity(inst_name.len() + cfg_name.len() + 32u64)
+    sp_pb_str(mut inst_msg, 1u32, inst_name)
+    sp_pb_str(mut inst_msg, 2u32, cfg_name)
+    sp_pb_str(mut inst_msg, 3u32, instance_id)
+    sp_pb_tag(mut inst_msg, 5u32, 0u32)
+    sp_pb_varint(mut inst_msg, 1u64) // node_count = 1
+
+    let req = std.bytes.Bytes.with_capacity(inst_msg.len() + parent.len() + 32u64)
+    sp_pb_str(mut req, 1u32, parent)
+    sp_pb_str(mut req, 2u32, instance_id)
+    sp_pb_bytes(mut req, 3u32, inst_msg.view_of())
+
+    let opts = spanner_call_options(token, parent, 30_000u64, false)?
+    let res_i: Result<grpc.UnaryReply, grpc.Status> = try {
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.admin.instance.v1.InstanceAdmin/CreateInstance", req.view_of(), move opts)?)
+    } catch { st => .Err(st) }
+    match res_i {
+        .Ok(_) => .Ok(true)
+        .Err(st) => {
+            if st.code == grpc.Code.AlreadyExists { return .Ok(false) }
+            .Err("CreateInstance failed (${st.code}): ${st.message}")
+        }
+    }
+}
+
+/// Idempotently creates a Spanner database with DDL via pure gRPC `DatabaseAdmin/CreateDatabase`.
+pub fn spanner_create_database(
+    mut ch: grpc.Channel,
+    project_id: str,
+    instance_id: str,
+    database_id: str,
+    ddl: Vec<str>,
+    token: str,
+) -> Result<bool, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let parent = "projects/$project_id/instances/$instance_id"
+    let req = std.bytes.Bytes.with_capacity(4096u64)
+    sp_pb_str(mut req, 1u32, parent)
+    sp_pb_str(mut req, 2u32, "CREATE DATABASE `$database_id`")
+    for i in 0..ddl.len() {
+        let st = ddl[i].trim()
+        if !st.is_empty() { sp_pb_str(mut req, 3u32, st) }
+    }
+    let opts = spanner_call_options(token, parent, 120_000u64, false)?
+    let res_d: Result<grpc.UnaryReply, grpc.Status> = try {
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.admin.database.v1.DatabaseAdmin/CreateDatabase", req.view_of(), move opts)?)
+    } catch { st => .Err(st) }
+    match res_d {
+        .Ok(_) => .Ok(true)
+        .Err(st) => {
+            if st.code == grpc.Code.AlreadyExists { return .Ok(false) }
+            .Err("CreateDatabase failed (${st.code}): ${st.message}")
+        }
+    }
+}
+
+/// Encodes a parameterized `ExecuteSqlRequest` with `@sh` (INT64) and `@repo` (STRING).
+priv fn encode_param_sql_request(session_name: str, sql: str, shard_id: i64, repo_id: str) -> Vec<u8> {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + sql.len() + repo_id.len() + 128u64)
+    sp_pb_str(mut req, 1u32, session_name)
+    sp_pb_str(mut req, 3u32, sql)
+
+    // Field 4: google.protobuf.Struct params { fields = 1 (MapEntry { key = 1, value = 2 }) }
+    let st_b = std.bytes.Bytes.with_capacity(repo_id.len() + 64u64)
+    // Entry 1: "sh" -> Value { string_value (3) = "$shard_id" }
+    let sh_val = std.bytes.Bytes.new()
+    sp_pb_str(mut sh_val, 3u32, "$shard_id")
+    let e1 = std.bytes.Bytes.new()
+    sp_pb_str(mut e1, 1u32, "sh")
+    sp_pb_bytes(mut e1, 2u32, sh_val.view_of())
+    sp_pb_bytes(mut st_b, 1u32, e1.view_of())
+    // Entry 2: "repo" -> Value { string_value (3) = repo_id }
+    let rp_val = std.bytes.Bytes.new()
+    sp_pb_tag(mut rp_val, 3u32, 2u32)
+    let rpb: [u8] = repo_id
+    sp_pb_varint(mut rp_val, rpb.len())
+    if !rpb.is_empty() { rp_val.push_bytes(rpb) }
+    let e2 = std.bytes.Bytes.new()
+    sp_pb_str(mut e2, 1u32, "repo")
+    sp_pb_bytes(mut e2, 2u32, rp_val.view_of())
+    sp_pb_bytes(mut st_b, 1u32, e2.view_of())
+    sp_pb_bytes(mut req, 4u32, st_b.view_of())
+
+    // Field 5: map<string, Type> param_types
+    // "sh" -> Type { code = 2 (INT64) }
+    let t_int = std.bytes.Bytes.new()
+    sp_pb_tag(mut t_int, 1u32, 0u32)
+    sp_pb_varint(mut t_int, 2u64)
+    let pt1 = std.bytes.Bytes.new()
+    sp_pb_str(mut pt1, 1u32, "sh")
+    sp_pb_bytes(mut pt1, 2u32, t_int.view_of())
+    sp_pb_bytes(mut req, 5u32, pt1.view_of())
+    // "repo" -> Type { code = 6 (STRING) }
+    let t_str = std.bytes.Bytes.new()
+    sp_pb_tag(mut t_str, 1u32, 0u32)
+    sp_pb_varint(mut t_str, 6u64)
+    let pt2 = std.bytes.Bytes.new()
+    sp_pb_str(mut pt2, 1u32, "repo")
+    sp_pb_bytes(mut pt2, 2u32, t_str.view_of())
+    sp_pb_bytes(mut req, 5u32, pt2.view_of())
+
+    std.bytes.Bytes.into_vec(move req)
+}
+
+/// Decodes one `google.protobuf.Value` payload into its string representation.
+priv fn sp_decode_pb_value(sub: [u8]) -> str {
+    let p: u64 = 0u64
+    let n = sub.len()
+    while p < n {
+        let .Some(tag) = sp_read_varint(sub, mut p) else { break }
+        let f = tag >> 3u64
+        let wt = tag & 7u64
+        if f == 1u64 && wt == 0u64 {
+            let _ = sp_read_varint(sub, mut p)
+            return "" // null_value
+        } else if f == 3u64 && wt == 2u64 {
+            let .Some(ln) = sp_read_varint(sub, mut p) else { break }
+            if ln <= n - p { return std.text.from_utf8_lossy(sub[p..(p + ln)]) }
+            break
+        } else if f == 4u64 && wt == 0u64 {
+            let .Some(bv) = sp_read_varint(sub, mut p) else { break }
+            return if bv != 0u64 { "true" } else { "false" }
+        } else if !sp_skip_field(sub, mut p, wt) {
+            break
+        }
+    }
+    ""
+}
+
+/// Counts fields inside `ResultSetMetadata.row_type.fields` to determine column arity.
+priv fn sp_count_metadata_cols(meta: [u8]) -> u64 {
+    let p: u64 = 0u64
+    let n = meta.len()
+    while p < n {
+        let .Some(tag) = sp_read_varint(meta, mut p) else { break }
+        let f = tag >> 3u64
+        let wt = tag & 7u64
+        if f == 1u64 && wt == 2u64 {
+            let .Some(ln) = sp_read_varint(meta, mut p) else { break }
+            if ln > n - p { break }
+            let rt = meta[p..(p + ln)]
+            let rp: u64 = 0u64
+            let cols: u64 = 0u64
+            while rp < rt.len() {
+                let .Some(rtag) = sp_read_varint(rt, mut rp) else { break }
+                let rf = rtag >> 3u64
+                let rwt = rtag & 7u64
+                if rf == 1u64 && rwt == 2u64 {
+                    let .Some(fln) = sp_read_varint(rt, mut rp) else { break }
+                    if fln > rt.len() - rp { break }
+                    rp += fln
+                    cols += 1u64
+                } else if !sp_skip_field(rt, mut rp, rwt) {
+                    break
+                }
+            }
+            return cols
+        } else if !sp_skip_field(meta, mut p, wt) {
+            break
+        }
+    }
+    0u64
+}
+
+/// Decodes a sequence of `google.spanner.v1.PartialResultSet` protobuf frames into full tabular rows,
+/// faithfully reassembling `chunked_value` string/base64 splits across streaming chunk boundaries!
+pub fn decode_partial_result_sets(chunks: Vec<Vec<u8>>, fallback_cols: u64) -> Vec<Vec<str>> {
+    let ncols = fallback_cols
+    let flat: Vec<str> = []
+    let pending_chunk = false
+
+    for ci in 0..chunks.len() {
+        let d = chunks[ci].view_of()
+        let p: u64 = 0u64
+        let n = d.len()
+        let chunked = false
+        let cvals: Vec<str> = []
+        while p < n {
+            let .Some(tag) = sp_read_varint(d, mut p) else { break }
+            let f = tag >> 3u64
+            let wt = tag & 7u64
+            if f == 1u64 && wt == 2u64 {
+                let .Some(ln) = sp_read_varint(d, mut p) else { break }
+                if ln > n - p { break }
+                let mc = sp_count_metadata_cols(d[p..(p + ln)])
+                if mc > 0u64 { ncols = mc }
+                p += ln
+            } else if f == 2u64 && wt == 2u64 {
+                let .Some(ln) = sp_read_varint(d, mut p) else { break }
+                if ln > n - p { break }
+                cvals.push(sp_decode_pb_value(d[p..(p + ln)]))
+                p += ln
+            } else if f == 3u64 && wt == 0u64 {
+                let .Some(cv) = sp_read_varint(d, mut p) else { break }
+                chunked = cv != 0u64
+            } else if !sp_skip_field(d, mut p, wt) {
+                break
+            }
+        }
+        for vi in 0..cvals.len() {
+            if vi == 0u64 && pending_chunk && !flat.is_empty() {
+                let last_i = flat.len() - 1u64
+                let merged = flat[last_i].clone()
+                merged.push(cvals[vi])
+                flat[last_i] = merged
+                pending_chunk = false
+            } else {
+                flat.push(cvals[vi].clone())
+            }
+        }
+        if chunked { pending_chunk = true }
+    }
+
+    let rows: Vec<Vec<str>> = []
+    if ncols == 0u64 { return rows }
+    let i: u64 = 0u64
+    while i + ncols <= flat.len() {
+        let row: Vec<str> = Vec.with_capacity<str>(ncols)
+        for c in 0..ncols { row.push(flat[i + c].clone()) }
+        rows.push(row)
+        i += ncols
+    }
+    rows
+}
+
+/// Decodes standard RFC-4648 base64 (used by Spanner `BYTES` `Value.string_value` encoding).
+pub fn base64_decode_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity((n * 3u64) / 4u64 + 4u64)
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0..n {
+        let c = b[i]
+        if c == '=' { break }
+        let v: i32 = if c >= 'A' && c <= 'Z' { (c - 'A').to_i32() }
+            else if c >= 'a' && c <= 'z' { (c - 'a').to_i32() + 26i32 }
+            else if c >= '0' && c <= '9' { (c - '0').to_i32() + 52i32 }
+            else if c == '+' || c == '-' { 62i32 }
+            else if c == '/' || c == '_' { 63i32 }
+            else { -1i32 }
+        if v < 0i32 { continue }
+        acc = (acc << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push_byte(((acc >> bits) & 255u32).to_u8())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Executes a parameterized streaming SQL query (`@sh`, `@repo`) and returns all decoded rows.
+pub fn spanner_query_repo_rows(
+    mut ch: grpc.Channel,
+    session_name: str,
+    db_resource: str,
+    token: str,
+    sql: str,
+    shard_id: u32,
+    repo_id: str,
+    expected_cols: u64,
+) -> Result<Vec<Vec<str>>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req_bytes = encode_param_sql_request(session_name, sql, shard_id.to_i64(), repo_id)
+    let opts = spanner_call_options(token, db_resource, 60_000u64, false)?
+    let recv = try {
+        grpc.Channel.server_stream(mut ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", req_bytes.view_of(), move opts)?
+    } catch { st => return .Err("ExecuteStreamingSql open failed (${st.code}): ${st.message}") }
+    let chunks: Vec<Vec<u8>> = []
+    while true {
+        match try { grpc.Channel.recv(mut ch, recv)? } catch {
+            st => {
+                grpc.Channel.release(mut ch, recv)
+                return .Err("ExecuteStreamingSql recv failed (${st.code}): ${st.message}")
+            }
+        } {
+            .Some(payload) => chunks.push(move payload)
+            .None => break
+        }
+    }
+    grpc.Channel.release(mut ch, recv)
+    .Ok(decode_partial_result_sets(chunks, expected_cols))
+}
+
+@derive(std.Json)
+pub struct HydrateStats {
+    pub repo_id: str
+    pub shard_id: u32
+    pub db_path: str
+    pub files: u32
+    pub file_spans: u32
+    pub nodes: u32
+    pub edges: u32
+    pub hydrate_ms: u64
+}
+
+/// Streams a complete repository graph (`files`, `file_spans`, `nodes`, `edges`) from Cloud Spanner
+/// via `ExecuteStreamingSql`, reconstructs exact coordinates from `FS01` blobs + caller-relative edges,
+/// and persists an atomic local `.bcg` (and optional `--sqlite` DB) ready for zero-latency CLI & MCP!
+pub fn spanner_hydrate_repo(
+    profile: ConnectionProfile,
+    repo_id: str,
+    shard_id: u32,
+    out_root: str,
+    write_sqlite: bool,
+) -> Result<HydrateStats, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Fs, std.tasks.Tasks
+} {
+    let t0 = std.perf.now_ns()
+    let tok = resolve_access_token(profile)?
+    let db_res = spanner_database_resource(profile, false)
+    // Stream all 4 tables (`files`, `file_spans`, `nodes`, `edges`) CONCURRENTLY across 4 HTTP/2 gRPC channels!
+    let tbl_results: Vec<Result<Vec<Vec<str>>, str>> = std.tasks.par_map([0u8, 1u8, 2u8, 3u8]) { tid =>
+        let (sql, ncols) = if tid == 0u8 {
+            ("SELECT path, content_hash, language, size, node_count, modified_at FROM files WHERE shard_id = @sh AND repo_id = @repo ORDER BY path", 6u64)
+        } else if tid == 1u8 {
+            ("SELECT file_path, span_blob FROM file_spans WHERE shard_id = @sh AND repo_id = @repo", 2u64)
+        } else if tid == 2u8 {
+            ("SELECT id, kind, name, qualified_name, file_path, language, docstring, signature, visibility, is_exported, is_async FROM nodes WHERE shard_id = @sh AND repo_id = @repo", 11u64)
+        } else {
+            ("SELECT id, target, kind, rel_line, col, provenance FROM edges WHERE shard_id = @sh AND repo_id = @repo", 6u64)
+        }
+        let ch = match open_spanner_channel(profile) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        let sess = match spanner_create_session(mut ch, db_res, tok) {
+            .Ok(s) => s
+            .Err(e) => { grpc.Channel.close(move ch); return .Err(e) }
+        }
+        let res = spanner_query_repo_rows(mut ch, sess, db_res, tok, sql, shard_id, repo_id, ncols)
+        spanner_delete_session(mut ch, sess, db_res, tok)
+        grpc.Channel.close(move ch)
+        res
+    }
+
+    let f_rows: Vec<Vec<str>> = []
+    let fs_rows: Vec<Vec<str>> = []
+    let n_rows: Vec<Vec<str>> = []
+    let e_rows: Vec<Vec<str>> = []
+    let ti_r: u64 = 0u64
+    for r in move tbl_results {
+        match r {
+            .Ok(v) => {
+                if ti_r == 0u64 { f_rows = move v }
+                else if ti_r == 1u64 { fs_rows = move v }
+                else if ti_r == 2u64 { n_rows = move v }
+                else { e_rows = move v }
+            }
+            .Err(e) => return .Err(e)
+        }
+        ti_r += 1u64
+    }
+
+    // 1. Decode `file_spans` (`FS01`) blobs into `file_path -> raw FS01 bytes`
+    let span_map: Map<str, Vec<u8>> = Map.with_capacity<str, Vec<u8>>(fs_rows.len() + 8u64)
+    for i in 0..fs_rows.len() {
+        let r = fs_rows[i]
+        if r.len() >= 2u64 {
+            span_map.insert(r[0].clone(), base64_decode_bytes(r[1]))
+        }
+    }
+
+    // 2. Group nodes by `file_path` so `save_binary_graph`'s contiguous per-file layout holds exactly!
+    let files: Vec<FileRecord> = Vec.with_capacity<FileRecord>(f_rows.len())
+    let file_to_idx: Map<str, u64> = Map.with_capacity<str, u64>(f_rows.len() + 8u64)
+    let per_file_nodes: Vec<Vec<GraphNode>> = Vec.with_capacity<Vec<GraphNode>>(f_rows.len())
+    for i in 0..f_rows.len() {
+        let r = f_rows[i]
+        if r.len() < 6u64 { continue }
+        let sz = (parse_u64_opt(r[3]) ?? 0u64)
+        let mod_ms = (parse_i64_opt(r[5]) ?? 0i64)
+        let idx = files.len()
+        file_to_idx.insert(r[0].clone(), idx)
+        files.push(FileRecord {
+            path: r[0].clone(),
+            content_hash: r[1].clone(),
+            language: r[2].clone(),
+            size: sz,
+            node_count: 0u32,
+            scip_doc_hash: "",
+            mtime_ns: if mod_ms > 0i64 { mod_ms.to_u64() * 1_000_000u64 } else { 0u64 },
+            modified_at: mod_ms,
+        })
+        per_file_nodes.push([])
+    }
+
+    for i in 0..n_rows.len() {
+        let r = n_rows[i]
+        if r.len() < 11u64 { continue }
+        let nid = r[0]
+        let fpath = r[4]
+        let sl: u32 = 1u32
+        let el: u32 = 1u32
+        let sc: u32 = 0u32
+        let ec: u32 = 0u32
+        if span_map.get_view(fpath) is .Some(blob) {
+            if lookup_span_by_node_id(blob.view_of(), nid) is .Some(loc) {
+                sl = loc.start_line
+                el = loc.end_line
+                sc = loc.start_col.to_u32()
+                ec = loc.end_col.to_u32()
+            }
+        }
+        let nd = GraphNode {
+            id: nid.clone(),
+            kind: r[1].clone(),
+            name: r[2].clone(),
+            qualified_name: r[3].clone(),
+            file_path: fpath.clone(),
+            language: r[5].clone(),
+            start_line: sl,
+            end_line: el,
+            start_col: sc,
+            end_col: ec,
+            docstring: r[6].clone(),
+            signature: r[7].clone(),
+            visibility: r[8].clone(),
+            is_exported: r[9] == "true",
+            is_async: r[10] == "true",
+            return_type: "",
+        }
+        match file_to_idx.lookup(fpath) {
+            .Some(fi) => per_file_nodes[fi].push(move nd)
+            .None => {
+                let fi = files.len()
+                file_to_idx.insert(fpath.clone(), fi)
+                files.push(FileRecord {
+                    path: fpath.clone(), content_hash: "", language: r[5].clone(),
+                    size: 0u64, node_count: 0u32, scip_doc_hash: "",
+                })
+                let b: Vec<GraphNode> = [move nd]
+                per_file_nodes.push(move b)
+            }
+        }
+    }
+
+    let nodes: Vec<GraphNode> = Vec.with_capacity<GraphNode>(n_rows.len())
+    let id_to_idx: Map<str, u32> = Map.with_capacity<str, u32>(n_rows.len() + 16u64)
+    for fi in 0..files.len() {
+        let bucket = per_file_nodes[fi]
+        bucket.sort_by { a, b =>
+            match a.start_line.cmp(b.start_line) {
+                .Equal => a.id.cmp(b.id)
+                other => other
+            }
+        }
+        files[fi].node_count = bucket.len().to_u32()
+        for ni in 0..bucket.len() {
+            let idx = nodes.len().to_u32()
+            id_to_idx.insert(bucket[ni].id.clone(), idx)
+            nodes.push(bucket[ni].clone())
+        }
+    }
+
+    // 3. Reconstruct `CompactEdge`s restoring absolute line = caller.start_line + rel_line!
+    let edges: Vec<CompactEdge> = Vec.with_capacity<CompactEdge>(e_rows.len())
+    let scip_edges: u32 = 0u32
+    let heur_edges: u32 = 0u32
+    for i in 0..e_rows.len() {
+        let r = e_rows[i]
+        if r.len() < 6u64 { continue }
+        let .Some(si) = id_to_idx.lookup(r[0]) else { continue }
+        let .Some(di) = id_to_idx.lookup(r[1]) else { continue }
+        let kc = edge_kind_code(r[2])
+        let rel_l = (parse_i64_opt(r[3]) ?? 0i64)
+        let col_u = (parse_u64_opt(r[4]) ?? 0u64).to_u16()
+        let pc = prov_code(r[5])
+        if pc == 0u8 { scip_edges += 1u32 } else if pc == 2u8 { heur_edges += 1u32 }
+        let abs_line: i32 = if kc == 0u8 { nodes[di.to_u64()].start_line.to_i32() } else { (nodes[si.to_u64()].start_line.to_i64() + rel_l).to_i32() }
+        edges.push(CompactEdge {
+            src_idx: si, dst_idx: di, line: abs_line, col: col_u, kind_code: kc, prov_code: pc,
+        })
+    }
+
+    let nf_out = files.len().to_u32()
+    let nn_out = nodes.len().to_u32()
+    let ne_out = edges.len().to_u32()
+    let gd = CodeGraphData {
+        root: out_root.clone(),
+        files,
+        nodes,
+        edges,
+        unresolved_count: 0u32,
+        segments: [],
+        scip_defs: [],
+        scip_ext_refs: [],
+        scip_covered_files: 0u32,
+        scip_edges,
+        heuristic_edges: heur_edges,
+        scip_corpus_hash: "",
+        unresolved_refs: [],
+        extraction_version: EXTRACTION_VERSION,
+        schema_version: SCHEMA_VERSION,
+    }
+
+    let out_dir = "$out_root/.spannercg-blood"
+    ensure_data_dir_gitignore(out_dir)
+    let bcg_path = "$out_dir/graph.bcg"
+    let db_path = "$out_dir/graph.db"
+    match save_binary_graph(bcg_path, gd) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if write_sqlite {
+        match save_bsqlite_graph(db_path, gd) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    let dt_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    .Ok(HydrateStats {
+        repo_id: repo_id.clone(),
+        shard_id,
+        db_path: if write_sqlite { db_path } else { bcg_path },
+        files: nf_out,
+        file_spans: fs_rows.len().to_u32(),
+        nodes: nn_out,
+        edges: ne_out,
+        hydrate_ms: dt_ms,
+    })
+}
+
+/// Encodes a Spanner `Mutation { delete (5) { table = 1, key_set = 2 { ranges = 2 { start_closed = 1, end_closed = 3 } } } }`
+/// deleting all rows matching prefix `(shard_id, repo_id)`!
+priv fn encode_prefix_delete_mutation(table: str, shard_id: i64, repo_id: str) -> Vec<u8> {
+    let lv = std.bytes.Bytes.with_capacity(repo_id.len() + 32u64)
+    // ListValue: [shard_id (string), repo_id (string)]
+    let v1 = std.bytes.Bytes.new()
+    sp_pb_str(mut v1, 3u32, "$shard_id")
+    sp_pb_bytes(mut lv, 1u32, v1.view_of())
+    let v2 = std.bytes.Bytes.new()
+    sp_pb_str(mut v2, 3u32, repo_id)
+    sp_pb_bytes(mut lv, 1u32, v2.view_of())
+
+    let kr = std.bytes.Bytes.with_capacity(lv.len() * 2u64 + 16u64)
+    sp_pb_bytes(mut kr, 1u32, lv.view_of()) // start_closed
+    sp_pb_bytes(mut kr, 3u32, lv.view_of()) // end_closed
+
+    let ks = std.bytes.Bytes.with_capacity(kr.len() + 16u64)
+    sp_pb_bytes(mut ks, 2u32, kr.view_of()) // ranges
+
+    let del = std.bytes.Bytes.with_capacity(table.len() + ks.len() + 16u64)
+    sp_pb_str(mut del, 1u32, table)
+    sp_pb_bytes(mut del, 2u32, ks.view_of())
+
+    let mut_msg = std.bytes.Bytes.with_capacity(del.len() + 16u64)
+    sp_pb_bytes(mut mut_msg, 5u32, del.view_of()) // Mutation.delete
+    std.bytes.Bytes.into_vec(move mut_msg)
+}
+
+/// Atomically purges all remote Spanner rows for `(shard_id, repo_id)` across `files`, `file_spans`,
+/// and `nodes` (which cascades interleaved `edges` via `ON DELETE CASCADE`) using a single-use RW `Commit`.
+pub fn spanner_drop_repo(
+    profile: ConnectionProfile,
+    repo_id: str,
+    shard_id: u32,
+) -> Result<str, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.TlsRoots, std.sys.Env, std.sys.Process
+} {
+    let tok = resolve_access_token(profile)?
+    let db_res = spanner_database_resource(profile, false)
+    let ch = open_spanner_channel(profile)?
+    let sess = match spanner_create_session(mut ch, db_res, tok) {
+        .Ok(s) => s
+        .Err(e) => { grpc.Channel.close(move ch); return .Err(e) }
+    }
+    let sh_i = shard_id.to_i64()
+    let rw_opt = std.bytes.Bytes.new()
+    sp_pb_bytes(mut rw_opt, 1u32, b"") // TransactionOptions { read_write = 1 {} }
+
+    let req = std.bytes.Bytes.with_capacity(sess.len() + 512u64)
+    sp_pb_str(mut req, 1u32, sess)
+    sp_pb_bytes(mut req, 3u32, rw_opt.view_of()) // single_use_transaction
+    let m_files = encode_prefix_delete_mutation("files", sh_i, repo_id)
+    let m_fspans = encode_prefix_delete_mutation("file_spans", sh_i, repo_id)
+    let m_nodes = encode_prefix_delete_mutation("nodes", sh_i, repo_id)
+    sp_pb_bytes(mut req, 4u32, m_files.view_of())
+    sp_pb_bytes(mut req, 4u32, m_fspans.view_of())
+    sp_pb_bytes(mut req, 4u32, m_nodes.view_of())
+
+    let commit_res: Result<(), str> = match spanner_call_options(tok, db_res, 60_000u64, false) {
+        .Ok(opts) => try {
+            let _ = grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/Commit", req.view_of(), move opts)?
+            .Ok(())
+        } catch { st => .Err("remote drop-repo Commit failed (${st.code}): ${st.message}") }
+        .Err(e) => .Err(e)
+    }
+    spanner_delete_session(mut ch, sess, db_res, tok)
+    grpc.Channel.close(move ch)
+    match commit_res {
+        .Ok(_) => .Ok("{\"dropped_remote\":true,\"repo_id\":\"$repo_id\",\"shard_id\":$shard_id}")
+        .Err(e) => .Err(e)
+    }
+}
+
+@derive(std.Json)
+pub struct PushDeltaStats {
+    pub pushed_delta: bool
+    pub repo_id: str
+    pub shard_id: u32
+    pub file: str
+    pub mutation_groups: u32
+    pub rpcs: u32
+    pub decoupled_row_mutations: u32
+    pub legacy_total_mutations: u32
+    pub nodes_inserted: u32
+    pub nodes_updated: u32
+    pub nodes_deleted: u32
+    pub nodes_unchanged: u32
+    pub edges_inserted: u32
+    pub edges_updated_inplace: u32
+    pub edges_deleted: u32
+    pub edges_unchanged: u32
+    pub incoming_edges_spared: u32
+    pub span_blob_bytes: u32
+    pub local_diff_ms: u64
+    pub rpc_ms: u64
+    pub total_ms: u64
+}
+
+/// Live 1-file decoupled semantic delta publish (`push-delta`) directly over HTTP/2 gRPC!
+/// Loads ONLY the edited file's prior state in O(log F) from `.bcg` mmap, re-extracts ONLY
+/// that file with Pure-Blood Tree-Sitter, computes the minimal `SemanticFileDiff` via
+/// `diff_file_semantic` (2 row mutations / 1 atomic group on pure line-shift edits!),
+/// encodes `encode_semantic_diff_batch_write`, and commits it live via `BatchWrite`.
+pub fn spanner_push_file_delta(
+    profile: ConnectionProfile,
+    root: str,
+    rel_path: str,
+    repo_id: str,
+    shard_id: u32,
+) -> Result<PushDeltaStats, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Fs
+} {
+    let t0 = std.perf.now_ns()
+    let bcg_p = "${resolve_data_dir(root)}/graph.bcg"
+    let (old_nodes, old_sem, incoming_cross) = load_single_file_semantic_state_mmap(bcg_p, rel_path)?
+
+    let full_p = "$root/$rel_path"
+    let raw = try { std.sys.Fs.read(full_p)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to read edited file: $full_p")
+    }
+    let mtime_ns: u64 = try {
+        let st = std.sys.Fs.stat(full_p)?
+        if st.modified.ns > 0i64 { st.modified.ns.to_u64() } else { 0u64 }
+    } catch { std.sys.IoError { .. } => 0u64 }
+    let lang = detect_language(rel_path)
+    let ex_new = extract_file_source(rel_path, lang, raw.view_of())
+    let need_l: Set<str> = Set.new()
+    need_l.insert(lang.clone())
+    let ts_bank = ts_load_grammar_bank_for_langs(need_l)
+    let ts_sc = ts_worker_scratch_new()
+    ts_ast_augment_file(ts_bank, mut ts_sc, lang, raw.view_of(), mut ex_new)
+    ex_new.file.mtime_ns = mtime_ns
+    ex_new.file.node_count = ex_new.nodes.len().to_u32()
+
+    // Build new file's outgoing `SemanticEdge`s:
+    // - Fresh intra-file `local_edges` (`contains`, etc.) with exact `occ_ordinal` + `rel_line`
+    // - Retain prior cross-file outgoing edges whose `src_id` survived (their caller-relative `rel_line`
+    //   is shift-invariant across line insertions/deletions above the function!)
+    let new_id_set: Set<str> = Set.with_capacity<str>(ex_new.nodes.len() + 8u64)
+    for ni in 0..ex_new.nodes.len() { new_id_set.insert(ex_new.nodes[ni].id.clone()) }
+    let new_sem: Vec<SemanticEdge> = Vec.with_capacity<SemanticEdge>(old_sem.len() + ex_new.local_edges.len())
+    let ord_map: Map<str, u32> = Map.new()
+    for li in 0..ex_new.local_edges.len() {
+        let le = ex_new.local_edges[li]
+        let si = le.src_local.to_u64()
+        let di = le.dst_local.to_u64()
+        if si < ex_new.nodes.len() && di < ex_new.nodes.len() {
+            let sid = ex_new.nodes[si].id
+            let did = ex_new.nodes[di].id
+            let ok_k = "$sid\0$did\0${le.kind_code}"
+            let occ = ord_map.lookup(ok_k) ?? 0u32
+            ord_map.insert(ok_k, occ + 1u32)
+            let rel_ln: i32 = if le.kind_code == 0u8 { 0i32 } else { le.line - ex_new.nodes[si].start_line.to_i32() }
+            new_sem.push(SemanticEdge {
+                src_id: sid.clone(),
+                dst_id: did.clone(),
+                kind_code: le.kind_code,
+                occ_ordinal: occ,
+                rel_line: rel_ln,
+                col: 0u16,
+                prov_code: 0u8,
+            })
+        }
+    }
+    for oi in 0..old_sem.len() {
+        let oe = old_sem[oi]
+        // Non-local (cross-file) or already-resolved edges from surviving nodes keep exact caller-relative `rel_line`!
+        if oe.kind_code != 0u8 && new_id_set.contains(oe.src_id) {
+            let ok_k = "${oe.src_id}\0${oe.dst_id}\0${oe.kind_code}"
+            let occ = ord_map.lookup(ok_k) ?? 0u32
+            ord_map.insert(ok_k, occ + 1u32)
+            new_sem.push(SemanticEdge {
+                src_id: oe.src_id.clone(),
+                dst_id: oe.dst_id.clone(),
+                kind_code: oe.kind_code,
+                occ_ordinal: occ,
+                rel_line: oe.rel_line,
+                col: oe.col,
+                prov_code: oe.prov_code,
+            })
+        }
+    }
+
+    let diff = diff_file_semantic(
+        shard_id, repo_id, ex_new.file, old_nodes, old_sem, ex_new.nodes, new_sem, incoming_cross,
+    )
+    let st_row_muts = diff.decoupled_row_mutations
+    let st_legacy_muts = diff.legacy_total_mutations
+    let st_ni = diff.nodes_insert.len().to_u32()
+    let st_nu = diff.nodes_update.len().to_u32()
+    let st_nd = diff.nodes_delete_ids.len().to_u32()
+    let st_n_unch = diff.unchanged_nodes
+    let st_ei = diff.edges_insert.len().to_u32()
+    let st_eu = diff.edges_update.len().to_u32()
+    let st_ed = diff.edges_delete.len().to_u32()
+    let st_e_unch = diff.unchanged_edges
+    let st_inc_spared = diff.incoming_edges_spared
+    let st_span_bytes = diff.span_blob.len().to_u32()
+    let t_diff = std.perf.now_ns()
+
+    let tok = resolve_access_token(profile)?
+    let db_res = spanner_database_resource(profile, false)
+    let ch = open_spanner_channel(profile)?
+    let sess = match spanner_create_session(mut ch, db_res, tok) {
+        .Ok(s) => s
+        .Err(e) => { grpc.Channel.close(move ch); return .Err(e) }
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let proto = encode_semantic_diff_batch_write(sess, diff, now_ms)
+    let mgs = extract_batch_write_mutation_groups(proto.view_of())
+    let g_keys: Vec<str> = Vec.with_capacity<str>(mgs.len())
+    for mi in 0..mgs.len() { g_keys.push("delta:$rel_path:$mi") }
+    let bw_res = spanner_batch_write_with_retry(mut ch, sess, db_res, tok, g_keys, mgs, 4u32, false)
+    spanner_delete_session(mut ch, sess, db_res, tok)
+    grpc.Channel.close(move ch)
+
+    let (committed, rpcs) = match bw_res {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let t_end = std.perf.now_ns()
+    .Ok(PushDeltaStats {
+        pushed_delta: true,
+        repo_id: repo_id.clone(),
+        shard_id,
+        file: rel_path.clone(),
+        mutation_groups: committed,
+        rpcs,
+        decoupled_row_mutations: st_row_muts,
+        legacy_total_mutations: st_legacy_muts,
+        nodes_inserted: st_ni,
+        nodes_updated: st_nu,
+        nodes_deleted: st_nd,
+        nodes_unchanged: st_n_unch,
+        edges_inserted: st_ei,
+        edges_updated_inplace: st_eu,
+        edges_deleted: st_ed,
+        edges_unchanged: st_e_unch,
+        incoming_edges_spared: st_inc_spared,
+        span_blob_bytes: st_span_bytes,
+        local_diff_ms: (t_diff - t0) / 1_000_000u64,
+        rpc_ms: (t_end - t_diff) / 1_000_000u64,
+        total_ms: (t_end - t0) / 1_000_000u64,
+    })
+}

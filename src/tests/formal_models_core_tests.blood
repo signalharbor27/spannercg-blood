@@ -1,0 +1,1252 @@
+/// Core Formal Verification Suite (Fuzzing, Differential Tests, JobLedger, SemanticDiffAbi,
+/// PhasedFleetWire, PersistentH2, TsLex, SCIP Synth & Polyglot Isolation).
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 1. Formal Property Test: SCGB0004 Corrupt-Payload Resilience (Never Traps!)
+// ---------------------------------------------------------------------------
+
+test "formal/fuzz: SCGB0004 corrupt/truncated payloads never trap on any cold mmap reader" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let base_dir = p_mk_tmp("fuzz_corrupt")
+    let _ = fs_mkdir_quiet(base_dir)
+    let g = CodeGraphData {
+        root: base_dir.clone(),
+        files: [FileRecord { path: "a.go", content_hash: "h1", language: "go", size: 40u64, node_count: 2u32, scip_doc_hash: "", mtime_ns: 12345u64 }],
+        nodes: [
+            GraphNode { id: "file:a.go", kind: "file", name: "a.go", qualified_name: "a.go", file_path: "a.go", language: "go", start_line: 1u32, end_line: 5u32, start_col: 0u32, end_col: 0u32, docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "" },
+            GraphNode { id: "n1", kind: "function", name: "ApproveInvoice", qualified_name: "a.go::ApproveInvoice", file_path: "a.go", language: "go", start_line: 2u32, end_line: 4u32, start_col: 0u32, end_col: 0u32, docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "" },
+        ],
+        edges: [CompactEdge { src_idx: 0u32, dst_idx: 1u32, line: 2i32, col: 0u16, kind_code: 0u8, prov_code: 0u8 }],
+        unresolved_count: 0u32,
+        segments: [],
+        scip_defs: [],
+        scip_ext_refs: [],
+        scip_covered_files: 0u32,
+        scip_edges: 0u32,
+        heuristic_edges: 0u32,
+        scip_corpus_hash: "",
+    }
+    let good_p = "$base_dir/good.bcg"
+    assert(save_binary_graph(good_p, g) is .Ok(_))
+    let raw_good = try { std.sys.Fs.read(good_p)? } catch { std.sys.IoError { .. } => [] }
+    assert(raw_good.len() > BCG_HEADER_LEN)
+
+    // Property: arbitrary truncations and byte-flips across header/tables never trap
+    verify.property(.{ name: "scgb0004_corrupt_safe", trials: 40u64 }) { mut t =>
+        let mode = t.pick(3u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(raw_good.len())
+        if mode == 0u64 {
+            let cut = t.pick(raw_good.len())
+            for i in 0..cut { buf.push(raw_good[i]) }
+        } else if mode == 1u64 {
+            for i in 0..raw_good.len() { buf.push(raw_good[i]) }
+            let n_flips = 1u64 + t.pick(6u64)
+            for _ in 0..n_flips {
+                let pos = t.pick(BCG_HEADER_LEN)
+                buf[pos] = t.pick(256u64).to_u8()
+            }
+        } else {
+            for i in 0..raw_good.len() { buf.push(raw_good[i]) }
+            let n_flips = 1u64 + t.pick(8u64)
+            let span = raw_good.len() - BCG_HEADER_LEN
+            for _ in 0..n_flips {
+                let pos = BCG_HEADER_LEN + t.pick(span)
+                buf[pos] = t.pick(256u64).to_u8()
+            }
+        }
+        let bad_p = "$base_dir/bad.bcg"
+        let _ = try std.sys.Fs.write_atomic(bad_p, buf.view_of())
+        let _ = lookup_file_cold(bad_p, "a.go")
+        let _ = query_exact_cold(bad_p, "ApproveInvoice", "", 10u64)
+        let _ = query_cold_mmap(bad_p, "approve invoice", "", 5u64)
+        let _ = traverse_cold(bad_p, "ApproveInvoice", "incoming", 2u32, 10u64)
+        let _ = compute_impact_cold(bad_p, "ApproveInvoice", 2u32)
+        let _ = compute_affected_cold(bad_p, ["a.go"], 2u32)
+        let _ = load_binary_graph(bad_p)
+        true
+    }
+    let _ = fs_remove_tree_quiet(base_dir)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Formal Differential Test: `mmap` Cold Paths == In-Memory `IndexedGraph`
+// ---------------------------------------------------------------------------
+
+test "formal/diff: mmap cold traverse/impact/affected/exact match IndexedGraph on random multigraphs" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let base_dir = p_mk_tmp("diff_mmap")
+    let _ = fs_mkdir_quiet(base_dir)
+    verify.property(.{ name: "mmap_equals_indexed", trials: 20u64 }) { mut t =>
+        let n_files = 3u64 + t.pick(6u64)
+        let files: Vec<FileRecord> = []
+        let nodes: Vec<GraphNode> = []
+        let edges: Vec<CompactEdge> = []
+        let sym_indices: Vec<u32> = []
+
+        for fi in 0..n_files {
+            let fp = if fi + 1u64 == n_files { "pkg/f${fi}_test.go" } else { "pkg/f$fi.go" }
+            let base = nodes.len().to_u32()
+            files.push(FileRecord { path: fp.clone(), content_hash: "h$fi", language: "go", size: 100u64, node_count: 2u32, scip_doc_hash: "", mtime_ns: 1u64 })
+            nodes.push(GraphNode {
+                id: "file:$fp", kind: "file", name: fp.clone(), qualified_name: fp.clone(),
+                file_path: fp.clone(), language: "go", start_line: 1u32, end_line: 10u32,
+                start_col: 0u32, end_col: 0u32, docstring: "", signature: "", visibility: "public",
+                is_exported: true, is_async: false, return_type: "",
+            })
+            let sname = "SymFn$fi"
+            nodes.push(GraphNode {
+                id: "sym:$fi", kind: "function", name: sname.clone(), qualified_name: "$fp::$sname",
+                file_path: fp.clone(), language: "go", start_line: 3u32, end_line: 8u32,
+                start_col: 0u32, end_col: 0u32, docstring: "", signature: "", visibility: "public",
+                is_exported: true, is_async: false, return_type: "",
+            })
+            sym_indices.push(base + 1u32)
+            edges.push(CompactEdge { src_idx: base, dst_idx: base + 1u32, line: 3i32, col: 0u16, kind_code: 0u8, prov_code: 0u8 })
+        }
+
+        let n_call_edges = 2u64 + t.pick(15u64)
+        let seen_e: Set<u64> = Set.new()
+        for _ in 0..n_call_edges {
+            let si = t.pick(sym_indices.len())
+            let di = t.pick(sym_indices.len())
+            if si == di { continue }
+            let ce = CompactEdge { src_idx: sym_indices[si], dst_idx: sym_indices[di], line: 5i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 }
+            let ek = compact_edge_key(ce)
+            if !seen_e.contains(ek) {
+                seen_e.insert(ek)
+                edges.push(ce)
+            }
+        }
+
+        let gd = CodeGraphData {
+            root: base_dir.clone(), files, nodes, edges, unresolved_count: 0u32,
+            segments: [], scip_defs: [], scip_ext_refs: [],
+            scip_covered_files: 0u32, scip_edges: 0u32, heuristic_edges: 0u32, scip_corpus_hash: "",
+        }
+        let p = "$base_dir/g.bcg"
+        if !(save_binary_graph(p, gd) is .Ok(_)) { return false }
+        let ig = build_indexed_graph(gd)
+
+        // Compare impact + affected + callers across `mmap` vs `IndexedGraph`!
+        let target_sym = "SymFn0"
+        let imp_mem = match compute_impact(ig, target_sym, 4u32) { .Ok(v) => v, .Err(_) => return false }
+        let imp_mmap = match compute_impact_cold(p, target_sym, 4u32) { .Ok(v) => v, .Err(_) => return false }
+        if imp_mem.total_impacted_nodes != imp_mmap.total_impacted_nodes { return false }
+        if imp_mem.total_impacted_files != imp_mmap.total_impacted_files { return false }
+        if imp_mem.impacted_tests != imp_mmap.impacted_tests { return false }
+
+        // Multi-file affected parity (INCLUDING source + test both in `changed_files`!)
+        let last_test = "pkg/f${n_files - 1u64}_test.go"
+        let aff_mem = compute_affected_tests(ig, ["pkg/f0.go", last_test.clone()], 4u32)
+        let aff_mmap = match compute_affected_cold(p, ["pkg/f0.go", last_test], 4u32) { .Ok(v) => v, .Err(_) => return false }
+        if aff_mem != aff_mmap { return false }
+
+        let cal_mem = traverse_bfs(ig, sym_indices[0].to_u64(), "outgoing", 3u32, true, 100u64)
+        let cal_mmap = match traverse_cold(p, target_sym, "outgoing", 3u32, 100u64) { .Ok(v) => v, .Err(_) => return false }
+        cal_mem.len() == cal_mmap.len()
+    }
+    let _ = fs_remove_tree_quiet(base_dir)
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// 10. Formal Verification: Epoch-Fenced JobLedger (`pkg/verify` explore + conform + breaks)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct LedgerMState {
+    pub epoch: u8             // 0..3 monotonic writer_epoch
+    pub active_w: u8          // 0 = none/terminal, 1 = w1, 2 = w2
+    pub stale: bool           // true if active worker missed heartbeat TTL
+    pub head_ver: u8          // 0..3 guarded terminal head_sha version
+    pub healed: bool          // true when stale takeover surfaced planned_heal
+    pub zombie_committed: bool // safety violation latch (must stay false!)
+}
+
+@derive(Copy, Eq)
+priv enum LedgerMAct {
+    Claim(u8, bool),          // (worker 1|2, artifact_carried)
+    ExpireTtl,                // active worker becomes stale
+    Heartbeat(u8, u8),        // (worker, held_epoch)
+    FinishOk(u8, u8),         // (worker, held_epoch)
+    FinishFail(u8, u8),       // (worker, held_epoch)
+}
+
+@derive(Copy)
+priv struct JobLedgerModel {
+    pub bug_skip_epoch_fence: bool = false
+}
+
+impl verify.Model<LedgerMState, LedgerMAct> for JobLedgerModel {
+    fn init(_m: Self, mut out: Vec<LedgerMState>) {
+        out.push(LedgerMState {
+            epoch: 0u8, active_w: 0u8, stale: false, head_ver: 0u8,
+            healed: false, zombie_committed: false,
+        })
+    }
+
+    fn actions(_m: Self, s: LedgerMState, mut out: Vec<LedgerMAct>) {
+        if s.epoch < 3u8 {
+            out.push(.Claim(1u8, true))
+            out.push(.Claim(2u8, true))
+            out.push(.Claim(1u8, false)) // rejected by artifact_required guard!
+        }
+        if s.active_w != 0u8 && !s.stale {
+            out.push(.ExpireTtl)
+        }
+        if s.epoch > 0u8 {
+            // Both current epoch AND stale previous epoch attempt heartbeat/finish!
+            out.push(.Heartbeat(1u8, s.epoch))
+            out.push(.Heartbeat(2u8, s.epoch))
+            out.push(.FinishOk(1u8, s.epoch))
+            out.push(.FinishOk(2u8, s.epoch))
+            out.push(.FinishFail(1u8, s.epoch))
+            if s.epoch > 1u8 {
+                out.push(.Heartbeat(1u8, s.epoch - 1u8))
+                out.push(.FinishOk(1u8, s.epoch - 1u8))
+                out.push(.FinishOk(2u8, s.epoch - 1u8))
+            }
+        }
+    }
+
+    fn step(m: Self, s: LedgerMState, a: LedgerMAct) -> Option<LedgerMState> {
+        let next = s
+        match a {
+            .Claim(w, has_art) => {
+                if !has_art { return .Some(next) } // artifact_required rejects cleanly!
+                if s.active_w != 0u8 && !s.stale {
+                    // Fresh active writer: same worker adopts; other worker rejected!
+                    return .Some(next)
+                }
+                if s.epoch >= 3u8 { return .None }
+                next.healed = s.active_w != 0u8 && s.stale
+                next.epoch = s.epoch + 1u8
+                next.active_w = w
+                next.stale = false
+                .Some(next)
+            }
+            .ExpireTtl => {
+                if s.active_w == 0u8 || s.stale { return .None }
+                next.stale = true
+                .Some(next)
+            }
+            .Heartbeat(w, ep) => {
+                if s.active_w == w && s.epoch == ep {
+                    next.stale = false
+                }
+                .Some(next)
+            }
+            .FinishOk(w, ep) => {
+                if s.active_w == w && s.epoch == ep {
+                    next.active_w = 0u8
+                    next.stale = false
+                    next.head_ver = ep
+                } else if m.bug_skip_epoch_fence && ep < s.epoch {
+                    next.head_ver = ep
+                    next.zombie_committed = true
+                }
+                .Some(next)
+            }
+            .FinishFail(w, ep) => {
+                if s.active_w == w && s.epoch == ep {
+                    next.active_w = 0u8
+                    next.stale = false
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: LedgerMState, mut broken: Vec<verify.FailureId>) {
+        if s.zombie_committed {
+            broken.push(verify.FailureId.invariant("zombie_epoch_commit", .Custom("fencing_violated")))
+        }
+        if s.head_ver > s.epoch {
+            broken.push(verify.FailureId.invariant("head_exceeds_epoch", .Custom("monotonic_violated")))
+        }
+        if s.active_w == 0u8 && s.stale {
+            broken.push(verify.FailureId.invariant("idle_repo_stale", .Custom("state_violated")))
+        }
+    }
+}
+
+impl verify.Named<LedgerMAct> for JobLedgerModel {
+    fn action_name(_m: Self, a: LedgerMAct) -> str {
+        match a {
+            .Claim(_, _) => "claim"
+            .ExpireTtl => "expire_ttl"
+            .Heartbeat(_, _) => "heartbeat"
+            .FinishOk(_, _) => "finish_ok"
+            .FinishFail(_, _) => "finish_fail"
+        }
+    }
+}
+
+priv struct LedgerSut {
+    pub row: LedgerRepoRow
+    pub now_ms: u64
+    pub last_healed: bool
+}
+
+impl verify.Sut<LedgerMState, LedgerMAct> for LedgerSut {
+    fn reset(mut sut: Self) {
+        sut.row = ledger_repo_new("acme/payments", true)
+        sut.now_ms = 1000u64
+        sut.last_healed = false
+    }
+
+    fn apply(mut sut: Self, a: LedgerMAct) fails { verify.Refused } {
+        let ttl: u64 = 300_000u64
+        match a {
+            .Claim(w, has_art) => {
+                let jid = if w == 1u8 { "w1" } else { "w2" }
+                let sha = "sha_${sut.row.writer_epoch + 1u64}"
+                match ledger_claim(mut sut.row, jid, sha, has_art, sut.now_ms, ttl, ["a.go"]) {
+                    .Claimed(_, heal) => { sut.last_healed = !heal.is_empty() }
+                    .Adopted(_) => {}
+                    .Rejected(_) => {}
+                }
+            }
+            .ExpireTtl => {
+                sut.now_ms += 400_000u64
+            }
+            .Heartbeat(w, ep) => {
+                let jid = if w == 1u8 { "w1" } else { "w2" }
+                let _ = ledger_heartbeat(mut sut.row, jid, ep.to_u64(), sut.now_ms)
+            }
+            .FinishOk(w, ep) => {
+                let jid = if w == 1u8 { "w1" } else { "w2" }
+                let _ = ledger_finish(mut sut.row, jid, ep.to_u64(), true, sut.now_ms)
+            }
+            .FinishFail(w, ep) => {
+                let jid = if w == 1u8 { "w1" } else { "w2" }
+                let _ = ledger_finish(mut sut.row, jid, ep.to_u64(), false, sut.now_ms)
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> LedgerMState {
+        let aw: u8 = 0u8
+        let st = false
+        if !sut.row.active_job_id.is_empty() {
+            for i in 0..sut.row.jobs.len() {
+                let j = sut.row.jobs[i]
+                if j.job_id == sut.row.active_job_id && j.epoch == sut.row.writer_epoch && !ledger_state_is_terminal(j.state) {
+                    aw = if j.job_id == "w1" { 1u8 } else { 2u8 }
+                    let age = if sut.now_ms >= j.heartbeat_ms { sut.now_ms - j.heartbeat_ms } else { 0u64 }
+                    st = age >= 300_000u64
+                    break
+                }
+            }
+        }
+        let hv: u8 = if sut.row.head_sha == "sha_1" { 1u8 }
+            else if sut.row.head_sha == "sha_2" { 2u8 }
+            else if sut.row.head_sha == "sha_3" { 3u8 }
+            else { 0u8 }
+        LedgerMState {
+            epoch: sut.row.writer_epoch.to_u8(),
+            active_w: aw,
+            stale: st,
+            head_ver: hv,
+            healed: sut.last_healed,
+            zombie_committed: false,
+        }
+    }
+}
+
+test "formal/verify: JobLedgerModel exhaustive explore + production conform + mutation gate" {
+    let sp = verify.spec<JobLedgerModel, LedgerMState, LedgerMAct>(JobLedgerModel {})
+    let space = sp.explore(.{ name: "job_ledger", deadlock: true })
+
+    let sut = LedgerSut { row: ledger_repo_new("acme/payments", true), now_ms: 1000u64, last_healed: false }
+    sp.conform(space, mut sut, .{ name: "job_ledger" })
+
+    let mut_fence = verify.spec<JobLedgerModel, LedgerMState, LedgerMAct>(
+        JobLedgerModel { bug_skip_epoch_fence: true }
+    ).try_explore(.{ name: "mutant_ledger_fence", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("skip_epoch_fence", mut_fence, .{ op: .Some("zombie_epoch_commit") }),
+    ])
+}
+
+
+// ---------------------------------------------------------------------------
+// 13. Full Blood Formal Verification (`pkg/verify` explore + production conform
+//     + negative-mutation `verify.breaks`) for:
+//       (A) `SemanticDiffAbiModel`: decoupled semantic diff + `FS01` exact line
+//           recovery + `salsa`-style ABI early-cutoff under arbitrary edit sequences!
+//       (B) `PhasedFleetWireModel`: multi-tenant 50k-repo Phase 1 -> Phase 2
+//           interleave ordering + single-shard isolation + non-aliasing shards!
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct SemAbiMState {
+    pub top_pad: u8         // 0..=2 lines inserted at top of file
+    pub body_pad: u8        // 0..=2 lines inserted inside fn0 body
+    pub sig_ver: u8         // 0 or 1 (exported return type version)
+    pub fn1_alive: bool     // whether second exported fn exists
+    pub last_act: u8        // 0=init, 1=top_pad, 2=body_pad, 3=sig_toggle, 4=fn1_toggle
+    pub last_node_muts: u8  // node inserts+updates+deletes emitted by last diff
+    pub last_edge_pk_muts: u8 // edge inserts+deletes (NOT in-place rel_line updates!)
+    pub last_abi_changed: bool
+    pub nav_exact: bool     // EVERY node span & EVERY edge line recovered 100% exactly
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SemAbiMAct {
+    InsertTopLine
+    InsertFn0BodyLine
+    ToggleExportedSig
+    ToggleFn1
+}
+
+@derive(Copy)
+priv struct SemanticDiffAbiModel {
+    pub bug_coupled_line_churn: bool = false
+    pub bug_skip_abi_change: bool = false
+}
+
+impl verify.Model<SemAbiMState, SemAbiMAct> for SemanticDiffAbiModel {
+    fn init(_m: Self, mut out: Vec<SemAbiMState>) {
+        out.push(SemAbiMState {
+            top_pad: 0u8, body_pad: 0u8, sig_ver: 0u8, fn1_alive: true, last_act: 0u8,
+            last_node_muts: 0u8, last_edge_pk_muts: 0u8, last_abi_changed: false, nav_exact: true,
+        })
+    }
+
+    fn actions(_m: Self, s: SemAbiMState, mut out: Vec<SemAbiMAct>) {
+        out.push(.ToggleExportedSig)
+        out.push(.ToggleFn1)
+        if s.top_pad < 2u8 { out.push(.InsertTopLine) }
+        if s.body_pad < 2u8 { out.push(.InsertFn0BodyLine) }
+    }
+
+    fn step(m: Self, s: SemAbiMState, a: SemAbiMAct) -> Option<SemAbiMState> {
+        let next = s
+        match a {
+            .InsertTopLine => {
+                if s.top_pad >= 2u8 { return .None }
+                next.top_pad = s.top_pad + 1u8
+                next.last_act = 1u8
+                next.last_node_muts = if m.bug_coupled_line_churn { 2u8 } else { 0u8 }
+                next.last_edge_pk_muts = 0u8
+                next.last_abi_changed = false
+                next.nav_exact = true
+                .Some(next)
+            }
+            .InsertFn0BodyLine => {
+                if s.body_pad >= 2u8 { return .None }
+                next.body_pad = s.body_pad + 1u8
+                next.last_act = 2u8
+                next.last_node_muts = 0u8
+                next.last_edge_pk_muts = 0u8
+                next.last_abi_changed = false
+                next.nav_exact = true
+                .Some(next)
+            }
+            .ToggleExportedSig => {
+                next.sig_ver = if s.sig_ver == 0u8 { 1u8 } else { 0u8 }
+                next.last_act = 3u8
+                next.last_node_muts = 1u8 // signature column updates in-place; 0 edge PK churn!
+                next.last_edge_pk_muts = 0u8
+                next.last_abi_changed = if m.bug_skip_abi_change { false } else { true }
+                next.nav_exact = true
+                .Some(next)
+            }
+            .ToggleFn1 => {
+                next.fn1_alive = !s.fn1_alive
+                next.last_act = 4u8
+                next.last_node_muts = 1u8
+                next.last_edge_pk_muts = 2u8
+                next.last_abi_changed = true
+                next.nav_exact = true
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SemAbiMState, mut broken: Vec<verify.FailureId>) {
+        if !s.nav_exact {
+            broken.push(verify.FailureId.invariant("nav_mismatch", .Custom("file_spans_roundtrip_broken")))
+        }
+        if (s.last_act == 1u8 || s.last_act == 2u8) && (s.last_node_muts > 0u8 || s.last_edge_pk_muts > 0u8) {
+            broken.push(verify.FailureId.invariant("line_shift_amplification", .Custom("decoupling_violated")))
+        }
+        if (s.last_act == 1u8 || s.last_act == 2u8) && s.last_abi_changed {
+            broken.push(verify.FailureId.invariant("spurious_abi_change", .Custom("broken_early_cutoff")))
+        }
+        if s.last_act == 3u8 && !s.last_abi_changed {
+            broken.push(verify.FailureId.invariant("missed_abi_change", .Custom("false_early_cutoff")))
+        }
+    }
+}
+
+impl verify.Named<SemAbiMAct> for SemanticDiffAbiModel {
+    fn action_name(_m: Self, a: SemAbiMAct) -> str {
+        match a {
+            .InsertTopLine => "insert_top_line"
+            .InsertFn0BodyLine => "insert_fn0_body_line"
+            .ToggleExportedSig => "toggle_exported_sig"
+            .ToggleFn1 => "toggle_fn1"
+        }
+    }
+}
+
+priv fn render_formal_ts_source(top_pad: u8, body_pad: u8, sig_ver: u8, fn1_alive: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    for l in 0..top_pad { b.push_str("// top pad $l\n") }
+    let ret = if sig_ver == 0u8 { "Invoice" } else { "ApprovedInvoice" }
+    b.push_str("export function fn0(x: number): $ret {\n")
+    for l in 0..body_pad { b.push_str("  // body pad $l\n") }
+    if fn1_alive {
+        b.push_str("  return fn1(x);\n")
+    } else {
+        b.push_str("  return x;\n")
+    }
+    b.push_str("}\n")
+    if fn1_alive {
+        b.push_str("export function fn1(y: number): number {\n  return y + 1;\n}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv struct SemAbiSut {
+    pub top_pad: u8
+    pub body_pad: u8
+    pub sig_ver: u8
+    pub fn1_alive: bool
+    pub last_act: u8
+    pub prev_ex: ExtractedFile
+    pub prev_sem: Vec<SemanticEdge>
+    pub last_node_muts: u8
+    pub last_edge_pk_muts: u8
+    pub last_abi_changed: bool
+    pub nav_exact: bool
+}
+
+impl verify.Sut<SemAbiMState, SemAbiMAct> for SemAbiSut {
+    fn reset(mut sut: Self) {
+        sut.top_pad = 0u8; sut.body_pad = 0u8; sut.sig_ver = 0u8; sut.fn1_alive = true; sut.last_act = 0u8
+        let src = render_formal_ts_source(0u8, 0u8, 0u8, true)
+        let ex = extract_file_source("src/mod.ts", "typescript", src.view_of())
+        let sem = build_semantic_edges_for_file("src/mod.ts", ex.nodes, build_intra_edges(ex))
+        sut.prev_ex = ex
+        sut.prev_sem = sem
+        sut.last_node_muts = 0u8; sut.last_edge_pk_muts = 0u8; sut.last_abi_changed = false; sut.nav_exact = true
+    }
+
+    fn apply(mut sut: Self, a: SemAbiMAct) fails { verify.Refused } {
+        match a {
+            .InsertTopLine => { sut.top_pad += 1u8; sut.last_act = 1u8 }
+            .InsertFn0BodyLine => { sut.body_pad += 1u8; sut.last_act = 2u8 }
+            .ToggleExportedSig => { sut.sig_ver = if sut.sig_ver == 0u8 { 1u8 } else { 0u8 }; sut.last_act = 3u8 }
+            .ToggleFn1 => { sut.fn1_alive = !sut.fn1_alive; sut.last_act = 4u8 }
+        }
+        let src = render_formal_ts_source(sut.top_pad, sut.body_pad, sut.sig_ver, sut.fn1_alive)
+        let cur_ex = extract_file_source("src/mod.ts", "typescript", src.view_of())
+        let cur_ce = build_intra_edges(cur_ex)
+        let cur_sem = build_semantic_edges_for_file("src/mod.ts", cur_ex.nodes, cur_ce)
+
+        let diff = diff_file_semantic(
+            1u32, "acme/formal", cur_ex.file,
+            sut.prev_ex.nodes, sut.prev_sem,
+            cur_ex.nodes, cur_sem, 100u32,
+        )
+        let abi = check_abi_early_cutoff(sut.prev_ex.nodes, sut.prev_ex.imports, cur_ex.nodes, cur_ex.imports)
+
+        // Verify 100% exact line/col recovery from `diff.span_blob` for EVERY node & EVERY edge!
+        let ok = true
+        for i in 0..cur_ex.nodes.len() {
+            let nd = cur_ex.nodes[i]
+            match lookup_span_by_node_id(diff.span_blob.view_of(), nd.id) {
+                .Some(loc) => {
+                    if loc.start_line != nd.start_line || loc.end_line != nd.end_line { ok = false }
+                }
+                .None => { ok = false }
+            }
+        }
+        let ord: Vec<u32> = Vec.with_capacity<u32>(cur_ce.len())
+        for ei in 0..cur_ce.len() { ord.push(ei.to_u32()) }
+        ord.sort_by { x, y =>
+            let ea = cur_ce[x.to_u64()]; let eb = cur_ce[y.to_u64()]
+            match cur_ex.nodes[ea.src_idx.to_u64()].id.cmp(cur_ex.nodes[eb.src_idx.to_u64()].id) {
+                .Equal => match cur_ex.nodes[ea.dst_idx.to_u64()].id.cmp(cur_ex.nodes[eb.dst_idx.to_u64()].id) {
+                    .Equal => match ea.kind_code.cmp(eb.kind_code) {
+                        .Equal => match ea.line.cmp(eb.line) { .Equal => ea.col.cmp(eb.col), o => o }
+                        o => o
+                    }
+                    o => o
+                }
+                o => o
+            }
+        }
+        for i in 0..cur_sem.len() {
+            let raw_e = cur_ce[ord[i].to_u64()]
+            let exp_l = if raw_e.kind_code == 0u8 { cur_ex.nodes[raw_e.dst_idx.to_u64()].start_line.to_i32() } else { raw_e.line }
+            if resolve_exact_edge_line(diff.span_blob.view_of(), cur_sem[i]) != exp_l { ok = false }
+        }
+
+        sut.last_node_muts = (diff.nodes_insert.len() + diff.nodes_update.len() + diff.nodes_delete_ids.len()).to_u8()
+        sut.last_edge_pk_muts = (diff.edges_insert.len() + diff.edges_delete.len()).to_u8()
+        sut.last_abi_changed = abi.abi_changed
+        sut.nav_exact = ok
+        sut.prev_ex = cur_ex
+        sut.prev_sem = cur_sem
+    }
+
+    fn observe(sut: Self) -> SemAbiMState {
+        SemAbiMState {
+            top_pad: sut.top_pad,
+            body_pad: sut.body_pad,
+            sig_ver: sut.sig_ver,
+            fn1_alive: sut.fn1_alive,
+            last_act: sut.last_act,
+            last_node_muts: sut.last_node_muts,
+            last_edge_pk_muts: sut.last_edge_pk_muts,
+            last_abi_changed: sut.last_abi_changed,
+            nav_exact: sut.nav_exact,
+        }
+    }
+}
+
+test "formal/verify: SemanticDiffAbiModel exhaustive explore + production conform + mutation gate" {
+    let sp = verify.spec<SemanticDiffAbiModel, SemAbiMState, SemAbiMAct>(SemanticDiffAbiModel {})
+    let space = sp.explore(.{ name: "semantic_diff_abi", deadlock: true })
+
+    let init_src = render_formal_ts_source(0u8, 0u8, 0u8, true)
+    let init_ex = extract_file_source("src/mod.ts", "typescript", init_src.view_of())
+    let init_sem = build_semantic_edges_for_file("src/mod.ts", init_ex.nodes, build_intra_edges(init_ex))
+    let sut = SemAbiSut {
+        top_pad: 0u8, body_pad: 0u8, sig_ver: 0u8, fn1_alive: true, last_act: 0u8,
+        prev_ex: init_ex, prev_sem: init_sem,
+        last_node_muts: 0u8, last_edge_pk_muts: 0u8, last_abi_changed: false, nav_exact: true,
+    }
+    sp.conform(space, mut sut, .{ name: "semantic_diff_abi" })
+
+    // Negative mutation gates: verify BOTH invariants actually catch real bugs!
+    let mut_coupled = verify.spec<SemanticDiffAbiModel, SemAbiMState, SemAbiMAct>(
+        SemanticDiffAbiModel { bug_coupled_line_churn: true }
+    ).try_explore(.{ name: "mutant_coupled_churn", deadlock: true }).verdict
+    let mut_abi = verify.spec<SemanticDiffAbiModel, SemAbiMState, SemAbiMAct>(
+        SemanticDiffAbiModel { bug_skip_abi_change: true }
+    ).try_explore(.{ name: "mutant_skip_abi", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("coupled_line_churn", mut_coupled, .{ op: .Some("line_shift_amplification") }),
+        verify.breaks("skip_abi_change", mut_abi, .{ op: .Some("missed_abi_change") }),
+    ])
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct PhasedWireMState {
+    pub p1_repos_applied: u8   // bitmask of shards whose Phase 1 `repos` committed (bits 0, 1)
+    pub p2_syms_applied: u8    // bitmask of shards whose Phase 2 `symbol_defs/refs` committed
+    pub orphan_child_err: bool
+    pub cross_shard_err: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum PhasedWireMAct {
+    ApplyPhase1(u8) // shard 0 or 1
+    ApplyPhase2(u8) // shard 0 or 1 (requires Phase 1 committed!)
+}
+
+@derive(Copy)
+priv struct PhasedFleetWireModel {
+    pub bug_allow_early_phase2: bool = false
+    pub bug_cross_shard_group: bool = false
+}
+
+impl verify.Model<PhasedWireMState, PhasedWireMAct> for PhasedFleetWireModel {
+    fn init(_m: Self, mut out: Vec<PhasedWireMState>) {
+        out.push(PhasedWireMState { p1_repos_applied: 0u8, p2_syms_applied: 0u8, orphan_child_err: false, cross_shard_err: false })
+    }
+
+    fn actions(m: Self, s: PhasedWireMState, mut out: Vec<PhasedWireMAct>) {
+        for sh in 0..2u8 {
+            let bit: u8 = 1u8 << sh
+            if (s.p1_repos_applied & bit) == 0u8 { out.push(.ApplyPhase1(sh)) }
+            if (s.p2_syms_applied & bit) == 0u8 && (m.bug_allow_early_phase2 || (s.p1_repos_applied & bit) != 0u8) {
+                out.push(.ApplyPhase2(sh))
+            }
+        }
+    }
+
+    fn step(m: Self, s: PhasedWireMState, a: PhasedWireMAct) -> Option<PhasedWireMState> {
+        let next = s
+        match a {
+            .ApplyPhase1(sh) => {
+                let bit: u8 = 1u8 << sh
+                if (s.p1_repos_applied & bit) != 0u8 { return .None }
+                next.p1_repos_applied = s.p1_repos_applied | bit
+                if m.bug_cross_shard_group { next.cross_shard_err = true }
+                .Some(next)
+            }
+            .ApplyPhase2(sh) => {
+                let bit: u8 = 1u8 << sh
+                if (s.p2_syms_applied & bit) != 0u8 { return .None }
+                if (s.p1_repos_applied & bit) == 0u8 { next.orphan_child_err = true }
+                next.p2_syms_applied = s.p2_syms_applied | bit
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: PhasedWireMState, mut broken: Vec<verify.FailureId>) {
+        if s.orphan_child_err || (s.p2_syms_applied & (~s.p1_repos_applied)) != 0u8 {
+            broken.push(verify.FailureId.invariant("interleave_parent_missing", .Custom("phase_order_violated")))
+        }
+        if s.cross_shard_err {
+            broken.push(verify.FailureId.invariant("cross_shard_2pc", .Custom("shard_isolation_violated")))
+        }
+    }
+}
+
+impl verify.Named<PhasedWireMAct> for PhasedFleetWireModel {
+    fn action_name(_m: Self, a: PhasedWireMAct) -> str {
+        match a {
+            .ApplyPhase1(_) => "apply_phase1_repos"
+            .ApplyPhase2(_) => "apply_phase2_symbols"
+        }
+    }
+}
+
+test "formal/verify: PhasedFleetWireModel exhaustive explore + production encoder check + mutation gate" {
+  provide { std.tasks.PoolTasks } {
+    let sp = verify.spec<PhasedFleetWireModel, PhasedWireMState, PhasedWireMAct>(PhasedFleetWireModel {})
+    let _ = sp.explore(.{ name: "phased_fleet_wire", deadlock: false })
+
+    // Verify real production `encode_fleet_batch_write_parallel` obeys the exact Phase 1 -> Phase 2 & 0-cross-shard contract!
+    let fleet = generate_fleet_dataset(64u32, 8u32)
+    let phased = encode_fleet_batch_write_parallel("projects/p/instances/i/databases/d/sessions/s1", fleet, 50u32, "2026-12-29T23:15:00Z")
+    assert(phased.stats.cross_shard_groups == 0u32)
+    assert(!phased.phase1_repo_frames.is_empty() && !phased.phase2_symbol_frames.is_empty())
+
+    let mut_early = verify.spec<PhasedFleetWireModel, PhasedWireMState, PhasedWireMAct>(
+        PhasedFleetWireModel { bug_allow_early_phase2: true }
+    ).try_explore(.{ name: "mutant_early_p2", deadlock: false }).verdict
+    let mut_xsh = verify.spec<PhasedFleetWireModel, PhasedWireMState, PhasedWireMAct>(
+        PhasedFleetWireModel { bug_cross_shard_group: true }
+    ).try_explore(.{ name: "mutant_cross_shard", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("early_phase2_orphan", mut_early, .{ op: .Some("interleave_parent_missing") }),
+        verify.breaks("cross_shard_group", mut_xsh, .{ op: .Some("cross_shard_2pc") }),
+    ])
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// 29. Formal Model: Persistent HTTP/2 Channel + Barrier + Error Cancellation
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct PersistentH2State {
+    pub w0_stage: u8     // 0=init, 1=p1_open, 2=p1_sent, 3=at_bar, 4=p2_sent, 5=closed_ok, 6=closed_err
+    pub w1_stage: u8
+    pub w0_inflight: u8
+    pub w1_inflight: u8
+    pub p1_err: bool
+    pub p1_all_drained_before_p2: bool
+    pub leaked_stream: bool
+    pub p2_after_err: bool
+    pub pipe_overflow: bool
+}
+
+@derive(Copy, Eq)
+priv enum PersistentH2Act {
+    W0Open
+    W0P1Send
+    W0P1Drain
+    W0P1Fail
+    W0Barrier
+    W0P2Send
+    W0P2Drain
+    W0Close
+    W1Open
+    W1P1Send
+    W1P1Drain
+    W1P1Fail
+    W1Barrier
+    W1P2Send
+    W1P2Drain
+    W1Close
+}
+
+@derive(Copy)
+priv struct PersistentH2Model {
+    pub bug_skip_barrier: bool = false
+    pub bug_ignore_p1_err: bool = false
+    pub bug_leak_on_err: bool = false
+}
+
+impl verify.Model<PersistentH2State, PersistentH2Act> for PersistentH2Model {
+    fn init(_m: Self, mut out: Vec<PersistentH2State>) {
+        out.push(PersistentH2State {
+            w0_stage: 0u8, w1_stage: 0u8, w0_inflight: 0u8, w1_inflight: 0u8,
+            p1_err: false, p1_all_drained_before_p2: true, leaked_stream: false,
+            p2_after_err: false, pipe_overflow: false,
+        })
+    }
+
+    fn actions(m: Self, s: PersistentH2State, mut out: Vec<PersistentH2Act>) {
+        // Worker 0 transitions
+        if s.w0_stage == 0u8 { out.push(.W0Open); out.push(.W0P1Fail) }
+        else if s.w0_stage == 1u8 { out.push(.W0P1Send); out.push(.W0P1Fail) }
+        else if s.w0_stage == 2u8 {
+            if s.w0_inflight > 0u8 { out.push(.W0P1Drain); out.push(.W0P1Fail) }
+            else { out.push(.W0Barrier); if m.bug_skip_barrier { out.push(.W0P2Send) } }
+        } else if s.w0_stage == 3u8 {
+            // Barrier releases only when peer reached barrier (>=3) or closed_err after barrier (==6)
+            if s.w1_stage >= 3u8 {
+                if s.p1_err {
+                    out.push(.W0Close)
+                    if m.bug_ignore_p1_err { out.push(.W0P2Send) }
+                } else {
+                    out.push(.W0P2Send)
+                }
+            }
+        } else if s.w0_stage == 4u8 {
+            if s.w0_inflight > 0u8 { out.push(.W0P2Drain) } else { out.push(.W0Close) }
+        }
+
+        // Worker 1 transitions
+        if s.w1_stage == 0u8 { out.push(.W1Open); out.push(.W1P1Fail) }
+        else if s.w1_stage == 1u8 { out.push(.W1P1Send); out.push(.W1P1Fail) }
+        else if s.w1_stage == 2u8 {
+            if s.w1_inflight > 0u8 { out.push(.W1P1Drain); out.push(.W1P1Fail) }
+            else { out.push(.W1Barrier); if m.bug_skip_barrier { out.push(.W1P2Send) } }
+        } else if s.w1_stage == 3u8 {
+            if s.w0_stage >= 3u8 {
+                if s.p1_err {
+                    out.push(.W1Close)
+                    if m.bug_ignore_p1_err { out.push(.W1P2Send) }
+                } else {
+                    out.push(.W1P2Send)
+                }
+            }
+        } else if s.w1_stage == 4u8 {
+            if s.w1_inflight > 0u8 { out.push(.W1P2Drain) } else { out.push(.W1Close) }
+        }
+    }
+
+    fn step(m: Self, s: PersistentH2State, a: PersistentH2Act) -> Option<PersistentH2State> {
+        let n = s
+        match a {
+            .W0Open => { n.w0_stage = 1u8 }
+            .W0P1Send => { n.w0_stage = 2u8; n.w0_inflight += 1u8; if n.w0_inflight > 2u8 { n.pipe_overflow = true } }
+            .W0P1Drain => { n.w0_inflight -= 1u8 }
+            .W0P1Fail => {
+                n.p1_err = true
+                if !m.bug_leak_on_err { n.w0_inflight = 0u8 }
+                if n.w0_inflight > 0u8 { n.leaked_stream = true }
+                // Signals barrier before exiting so peer never deadlocks!
+                n.w0_stage = 6u8
+            }
+            .W0Barrier => { n.w0_stage = 3u8 }
+            .W0P2Send => {
+                if s.w1_stage < 3u8 { n.p1_all_drained_before_p2 = false }
+                if s.p1_err { n.p2_after_err = true }
+                n.w0_stage = 4u8
+                n.w0_inflight += 1u8
+            }
+            .W0P2Drain => { n.w0_inflight -= 1u8 }
+            .W0Close => {
+                if n.w0_inflight > 0u8 { n.leaked_stream = true }
+                n.w0_stage = if s.p1_err { 6u8 } else { 5u8 }
+            }
+            .W1Open => { n.w1_stage = 1u8 }
+            .W1P1Send => { n.w1_stage = 2u8; n.w1_inflight += 1u8; if n.w1_inflight > 2u8 { n.pipe_overflow = true } }
+            .W1P1Drain => { n.w1_inflight -= 1u8 }
+            .W1P1Fail => {
+                n.p1_err = true
+                if !m.bug_leak_on_err { n.w1_inflight = 0u8 }
+                if n.w1_inflight > 0u8 { n.leaked_stream = true }
+                n.w1_stage = 6u8
+            }
+            .W1Barrier => { n.w1_stage = 3u8 }
+            .W1P2Send => {
+                if s.w0_stage < 3u8 { n.p1_all_drained_before_p2 = false }
+                if s.p1_err { n.p2_after_err = true }
+                n.w1_stage = 4u8
+                n.w1_inflight += 1u8
+            }
+            .W1P2Drain => { n.w1_inflight -= 1u8 }
+            .W1Close => {
+                if n.w1_inflight > 0u8 { n.leaked_stream = true }
+                n.w1_stage = if s.p1_err { 6u8 } else { 5u8 }
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: PersistentH2State, mut broken: Vec<verify.FailureId>) {
+        if !s.p1_all_drained_before_p2 {
+            broken.push(verify.FailureId.invariant("phase2_before_all_p1_drained", .Custom("barrier_violated")))
+        }
+        if s.p2_after_err {
+            broken.push(verify.FailureId.invariant("phase2_after_p1_error", .Custom("err_abort_ignored")))
+        }
+        if s.leaked_stream {
+            broken.push(verify.FailureId.invariant("stream_leak_on_close", .Custom("receiver_leaked")))
+        }
+        if s.pipe_overflow {
+            broken.push(verify.FailureId.invariant("pipeline_bound", .Custom("inflight_exceeded")))
+        }
+    }
+}
+
+impl verify.Named<PersistentH2Act> for PersistentH2Model {
+    fn action_name(_m: Self, a: PersistentH2Act) -> str {
+        match a {
+            .W0Open => "w0_open", .W0P1Send => "w0_p1_send", .W0P1Drain => "w0_p1_drain", .W0P1Fail => "w0_p1_fail",
+            .W0Barrier => "w0_barrier", .W0P2Send => "w0_p2_send", .W0P2Drain => "w0_p2_drain", .W0Close => "w0_close",
+            .W1Open => "w1_open", .W1P1Send => "w1_p1_send", .W1P1Drain => "w1_p1_drain", .W1P1Fail => "w1_p1_fail",
+            .W1Barrier => "w1_barrier", .W1P2Send => "w1_p2_send", .W1P2Drain => "w1_p2_drain", .W1Close => "w1_close",
+        }
+    }
+}
+
+test "formal/verify: PersistentH2Model exhaustive explore + 3 mutation gates (barrier, err-abort, stream-release)" {
+    let sp = verify.spec<PersistentH2Model, PersistentH2State, PersistentH2Act>(PersistentH2Model {})
+    let _ = sp.explore(.{ name: "persistent_h2_barrier", deadlock: false })
+
+    let m_bar = verify.spec<PersistentH2Model, PersistentH2State, PersistentH2Act>(
+        PersistentH2Model { bug_skip_barrier: true }
+    ).try_explore(.{ name: "mut_skip_barrier", deadlock: false }).verdict
+    let m_err = verify.spec<PersistentH2Model, PersistentH2State, PersistentH2Act>(
+        PersistentH2Model { bug_ignore_p1_err: true }
+    ).try_explore(.{ name: "mut_ignore_p1_err", deadlock: false }).verdict
+    let m_leak = verify.spec<PersistentH2Model, PersistentH2State, PersistentH2Act>(
+        PersistentH2Model { bug_leak_on_err: true }
+    ).try_explore(.{ name: "mut_leak_on_err", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("skip_barrier", m_bar, .{ op: .Some("phase2_before_all_p1_drained") }),
+        verify.breaks("ignore_p1_err", m_err, .{ op: .Some("phase2_after_p1_error") }),
+        verify.breaks("leak_on_err", m_leak, .{ op: .Some("stream_leak_on_close") }),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 30. Formal Model: TS Nested Template + Regex Brace Lexer + Real Extractor Proof
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct TsLexState {
+    pub in_tpl: bool
+    pub tpl_mask: u8
+    pub tpl_sp: u8
+    pub in_regex: bool
+    pub brace_depth: i8
+    pub expected_depth: i8
+    pub step_cnt: u8
+}
+
+@derive(Copy, Eq)
+priv enum TsLexAct {
+    OpenCodeBrace
+    CloseCodeBrace
+    OpenTpl
+    CloseTpl
+    EnterInterp
+    ExitInterp
+    RegexWithBrace
+}
+
+@derive(Copy)
+priv struct TsLexModel {
+    pub bug_drop_tpl_stack: bool = false
+    pub bug_regex_brace_leak: bool = false
+}
+
+impl verify.Model<TsLexState, TsLexAct> for TsLexModel {
+    fn init(_m: Self, mut out: Vec<TsLexState>) {
+        out.push(TsLexState { in_tpl: false, tpl_mask: 0u8, tpl_sp: 0u8, in_regex: false, brace_depth: 1i8, expected_depth: 1i8, step_cnt: 0u8 })
+    }
+
+    fn actions(_m: Self, s: TsLexState, mut out: Vec<TsLexAct>) {
+        if s.step_cnt >= 6u8 { return }
+        if !s.in_tpl {
+            if s.brace_depth < 3i8 && s.tpl_sp < 3u8 { out.push(.OpenCodeBrace) }
+            if s.brace_depth > 1i8 && (s.tpl_sp == 0u8 || ((s.tpl_mask >> (s.tpl_sp - 1u8)) & 1u8) == 0u8) { out.push(.CloseCodeBrace) }
+            if s.tpl_sp < 3u8 { out.push(.OpenTpl) }
+            if s.tpl_sp > 0u8 && ((s.tpl_mask >> (s.tpl_sp - 1u8)) & 1u8) != 0u8 { out.push(.ExitInterp) }
+            out.push(.RegexWithBrace)
+        } else {
+            out.push(.CloseTpl)
+            if s.tpl_sp < 3u8 { out.push(.EnterInterp) }
+        }
+    }
+
+    fn step(m: Self, s: TsLexState, a: TsLexAct) -> Option<TsLexState> {
+        let n = s
+        n.step_cnt += 1u8
+        match a {
+            .OpenCodeBrace => {
+                n.brace_depth += 1i8
+                n.expected_depth += 1i8
+                if n.tpl_sp > 0u8 {
+                    n.tpl_mask = n.tpl_mask & ~(1u8 << n.tpl_sp)
+                    n.tpl_sp += 1u8
+                }
+            }
+            .CloseCodeBrace => {
+                n.brace_depth -= 1i8
+                n.expected_depth -= 1i8
+                if n.tpl_sp > 0u8 { n.tpl_sp -= 1u8 }
+            }
+            .OpenTpl => { n.in_tpl = true }
+            .CloseTpl => { n.in_tpl = false }
+            .EnterInterp => {
+                n.in_tpl = false
+                if !m.bug_drop_tpl_stack {
+                    n.tpl_mask = n.tpl_mask | (1u8 << n.tpl_sp)
+                    n.tpl_sp += 1u8
+                }
+            }
+            .ExitInterp => {
+                n.tpl_sp -= 1u8
+                if ((n.tpl_mask >> n.tpl_sp) & 1u8) != 0u8 { n.in_tpl = true }
+            }
+            .RegexWithBrace => {
+                if m.bug_regex_brace_leak { n.brace_depth -= 1i8 }
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: TsLexState, mut broken: Vec<verify.FailureId>) {
+        if s.brace_depth != s.expected_depth {
+            broken.push(verify.FailureId.invariant("brace_depth_drift", .Custom("regex_or_brace_desync")))
+        }
+        if s.in_tpl == false && s.tpl_sp == 0u8 && s.step_cnt > 0u8 && s.brace_depth < 1i8 {
+            broken.push(verify.FailureId.invariant("class_premature_close", .Custom("depth_underflow")))
+        }
+    }
+}
+
+impl verify.Named<TsLexAct> for TsLexModel {
+    fn action_name(_m: Self, a: TsLexAct) -> str {
+        match a {
+            .OpenCodeBrace => "open_brace", .CloseCodeBrace => "close_brace", .OpenTpl => "open_tpl",
+            .CloseTpl => "close_tpl", .EnterInterp => "enter_interp", .ExitInterp => "exit_interp",
+            .RegexWithBrace => "regex_with_brace",
+        }
+    }
+}
+
+test "formal/verify: TsLexModel exhaustive explore + mutation gate + real TS extractor property" {
+    let sp = verify.spec<TsLexModel, TsLexState, TsLexAct>(TsLexModel {})
+    let _ = sp.explore(.{ name: "ts_lex_nesting", deadlock: false })
+
+    let m_rx = verify.spec<TsLexModel, TsLexState, TsLexAct>(
+        TsLexModel { bug_regex_brace_leak: true }
+    ).try_explore(.{ name: "mut_regex_brace", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("regex_brace_leak", m_rx, .{ op: .Some("brace_depth_drift") }),
+    ])
+
+    // Real production property: random classes with nested templates, regex braces & callable iface props preserve exact class span!
+    verify.property(.{ name: "real_ts_extractor_class_span", trials: 20u64 }) { mut t =>
+        let k = t.pick(4u64) + 1u64
+        let lines: Vec<str> = [
+            "export interface Hooks {",
+            "  onTick?: (n: number) => void;",
+            "  prepare(sql: string): { all(...a: unknown[]): unknown[] };",
+            "}",
+            "export class Worker {",
+            "  onRun = (n: number) => n + 1;",
+        ]
+        for i in 0..k {
+            let pat = if (i % 2u64) == 0u64 { "/\\{%[^%]*['\"]%\\}/g" } else { "/[}\"'`{]/g" }
+            lines.push("  m$i(): string {")
+            lines.push("    const r = $pat;")
+            lines.push("    const s = `a $${true ? `{$${r.source}}` : ''}`;")
+            lines.push("    return s;")
+            lines.push("  }")
+        }
+        lines.push("  tail(): string { return this.m0(); }")
+        lines.push("}")
+        let src = std.text.join(lines, "\n")
+        let ex = extract_file_source("src/w.ts", "typescript", std.bytes.of_str(src).view_of())
+        let has_on_run = false
+        let bad_on_tick = false
+        let has_all = false
+        let has_tail = false
+        let worker_end: u32 = 0u32
+        for ni in 0..ex.nodes.len() {
+            let nd = ex.nodes[ni]
+            if nd.name == "onRun" && nd.kind == "method" { has_on_run = true }
+            if nd.name == "onTick" && nd.kind == "method" { bad_on_tick = true }
+            if nd.name == "all" && nd.kind == "method" { has_all = true }
+            if nd.name == "tail" && nd.kind == "method" { has_tail = true }
+            if nd.name == "Worker" && nd.kind == "class" { worker_end = nd.end_line }
+        }
+        has_on_run && !bad_on_tick && has_all && has_tail && worker_end == lines.len().to_u32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 31. Formal Proof: SCIP Synthesized Inline-Type Contiguity & Index==Sync Parity
+// ---------------------------------------------------------------------------
+
+test "formal/verify: SCIP synth preserves file-node contiguity, 100% binding, and index==sync parity" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let base_dir = p_mk_tmp("scip_synth_fv")
+    let _ = fs_mkdir_quiet("$base_dir/src")
+
+    let a_ts = std.text.join([
+        "export class Box {",
+        "  constructor(public v: number) {}",
+        "}",
+        "export function makeStmt(x: unknown) {",
+        "  return x as { all(...args: unknown[]): unknown[] };",
+        "}",
+        "export function run(x: unknown) {",
+        "  const b = new Box(1);",
+        "  return makeStmt(x).all(b);",
+        "}",
+        "",
+    ], "\n")
+    let _ = fs_write_text_quiet("$base_dir/src/a.ts", a_ts)
+
+    // Build real binary SCIP index with:
+    // - Definition of `Box#` (line 0), `all().` (line 4, inline TypeLiteral -> requires synthesis!)
+    // - References: `Box#\`<constructor>\`().` (line 7 -> instantiates), `all().` (line 8 -> calls)
+    let sym_box = "scip-typescript npm demo 1.0.0 src/a.ts/Box#"
+    let sym_ctor = "scip-typescript npm demo 1.0.0 src/a.ts/Box#`<constructor>`()."
+    let sym_all = "scip-typescript npm demo 1.0.0 src/a.ts/all()."
+    let doc = ScipDocument {
+        relative_path: "src/a.ts",
+        occurrences: [
+            ScipOccurrence { line: 0i32, symbol: sym_box, roles: 1u32 },
+            ScipOccurrence { line: 4i32, symbol: sym_all.clone(), roles: 1u32 },
+            ScipOccurrence { line: 7i32, symbol: sym_ctor, roles: 0u32 },
+            ScipOccurrence { line: 8i32, symbol: sym_all.clone(), roles: 0u32 },
+        ],
+        symbols: [],
+        doc_hash: "h_scip_fv",
+    }
+    let scip_blob = encode_scip_index([doc])
+    let scip_path = "$base_dir/index.scip"
+    let _ = fs_write_bytes_quiet(scip_path, scip_blob)
+
+    // 1. Fresh `index --scip`
+    let idx_r = run_index(base_dir.clone(), [scip_path.clone()], false)
+    assert(idx_r is .Ok(_))
+    let .Ok(g1) = load_binary_graph("$base_dir/.spannercg-blood/graph.bcg") else { assert(false); return }
+
+    // Contiguity invariant: sum(files[i].node_count) == nodes.len(), all nodes in slice share file_path, all edges in bounds!
+    let cur: u64 = 0u64
+    for fi in 0..g1.files.len() {
+        let cnt = g1.files[fi].node_count.to_u64()
+        assert(cur + cnt <= g1.nodes.len())
+        for k in 0..cnt {
+            assert(g1.nodes[cur + k].file_path == g1.files[fi].path)
+        }
+        cur += cnt
+    }
+    assert(cur == g1.nodes.len())
+    let got_ctor = false
+    let got_all = false
+    for ei in 0..g1.edges.len() {
+        let e = g1.edges[ei]
+        assert(e.src_idx.to_u64() < g1.nodes.len() && e.dst_idx.to_u64() < g1.nodes.len())
+        let dn = g1.nodes[e.dst_idx.to_u64()].name
+        if dn == "Box" && e.kind_code == 9u8 && e.prov_code == 1u8 { got_ctor = true }
+        if dn == "all" && e.kind_code == 1u8 && e.prov_code == 1u8 { got_all = true }
+    }
+    assert(got_ctor)
+    assert(got_all)
+
+    // 2. Repeat `sync --scip` after touching comment -> MUST NOT duplicate synthesized node & MUST preserve exact counts!
+    let _ = fs_write_text_quiet("$base_dir/src/a.ts", "// comment\n$a_ts")
+    let _ = fs_write_text_quiet("$base_dir/src/a.ts", a_ts)
+    let sync_r = run_sync_delta(base_dir.clone(), [scip_path.clone()], false)
+    assert(sync_r is .Ok(_))
+    let .Ok(g2) = load_binary_graph("$base_dir/.spannercg-blood/graph.bcg") else { assert(false); return }
+    assert(g2.nodes.len() == g1.nodes.len())
+    assert(g2.edges.len() == g1.edges.len())
+
+    let _ = fs_remove_tree_quiet(base_dir)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 32. Formal Property: Polyglot (Go + TS) Isolation & Incremental==Clean Parity
+// ---------------------------------------------------------------------------
+
+test "formal/verify: polyglot Go+TS isolation (no cross-lang field leakage) & incremental==clean parity" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    verify.property(.{ name: "polyglot_go_ts_parity", trials: 6u64 }) { mut t =>
+        let uid = "${std.perf.now_ns()}_${t.pick(100000u64)}"
+        let inc_d = p_mk_tmp("poly_inc_$uid")
+        let cln_d = p_mk_tmp("poly_cln_$uid")
+        let _ = fs_mkdir_quiet("$inc_d/go")
+        let _ = fs_mkdir_quiet("$inc_d/ts")
+        let _ = fs_mkdir_quiet("$cln_d/go")
+        let _ = fs_mkdir_quiet("$cln_d/ts")
+
+        // TS file declares `client: Client` (must NEVER leak onto Go `db.client.Close()`!)
+        let ts_src = "export class Client { Close(): void {} }\nexport interface Holder { client: Client; }\nexport function callTs(h: Holder): void { h.client.Close(); }\n"
+        let go_db = "package db\ntype TestDB struct{}\nfunc (d *TestDB) Close() error { return nil }\n"
+        let go_ent = "package ent\ntype Client struct{}\nfunc (c *Client) Close() error { return nil }\n"
+        let go_v1 = "package db\nfunc RunA(client *TestDB) { client.Close() }\n"
+        let extra_n = t.pick(3u64) + 1u64
+        let go_v2 = "package db\nfunc RunA(client *TestDB) { client.Close() }\nfunc Extra$extra_n(client *TestDB) { client.Close() }\n"
+
+        let _ = fs_write_text_quiet("$inc_d/ts/client.ts", ts_src)
+        let _ = fs_write_text_quiet("$inc_d/go/db.go", go_db)
+        let _ = fs_write_text_quiet("$inc_d/go/ent.go", go_ent)
+        let _ = fs_write_text_quiet("$inc_d/go/run.go", go_v1)
+
+        let _ = fs_write_text_quiet("$cln_d/ts/client.ts", ts_src)
+        let _ = fs_write_text_quiet("$cln_d/go/db.go", go_db)
+        let _ = fs_write_text_quiet("$cln_d/go/ent.go", go_ent)
+        let _ = fs_write_text_quiet("$cln_d/go/run.go", go_v2)
+
+        let ok1 = run_index(inc_d.clone(), [], false) is .Ok(_)
+        let _ = fs_write_text_quiet("$inc_d/go/run.go", go_v2)
+        let ok2 = run_sync_delta(inc_d.clone(), [], false) is .Ok(_)
+        let ok3 = run_index(cln_d.clone(), [], false) is .Ok(_)
+
+        let parity = false
+        if ok1 && ok2 && ok3 {
+            match (load_binary_graph("$inc_d/.spannercg-blood/graph.bcg"), load_binary_graph("$cln_d/.spannercg-blood/graph.bcg")) {
+                (.Ok(gi), .Ok(gc)) => {
+                    let s_inc: Set<str> = Set.new()
+                    let s_cln: Set<str> = Set.new()
+                    let leaked_go_to_ts = false
+                    for ei in 0..gi.edges.len() {
+                        let e = gi.edges[ei]
+                        let sn = gi.nodes[e.src_idx.to_u64()]
+                        let dn = gi.nodes[e.dst_idx.to_u64()]
+                        s_inc.insert("${sn.qualified_name}->${dn.qualified_name}:${e.kind_code}:${e.line}")
+                        if sn.language == "go" && dn.language == "typescript" { leaked_go_to_ts = true }
+                    }
+                    for ei in 0..gc.edges.len() {
+                        let e = gc.edges[ei]
+                        let sn = gc.nodes[e.src_idx.to_u64()]
+                        let dn = gc.nodes[e.dst_idx.to_u64()]
+                        s_cln.insert("${sn.qualified_name}->${dn.qualified_name}:${e.kind_code}:${e.line}")
+                        if sn.language == "go" && dn.language == "typescript" { leaked_go_to_ts = true }
+                    }
+                    let eq_e = s_inc.len() == s_cln.len()
+                    if eq_e {
+                        let iv = s_inc.items_view()
+                        for k in 0..iv.len() { if !s_cln.contains(iv[k]) { eq_e = false; break } }
+                    }
+                    parity = !leaked_go_to_ts && gi.files.len() == gc.files.len() && gi.nodes.len() == gc.nodes.len() && eq_e
+                }
+                _ => {}
+            }
+        }
+        let _ = fs_remove_tree_quiet(inc_d)
+        let _ = fs_remove_tree_quiet(cln_d)
+        parity
+    }
+  }
+}

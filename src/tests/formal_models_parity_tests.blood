@@ -1,0 +1,1068 @@
+/// Formal Verification Suite (Parity & Live-Reload / Sync / Impact / Resolver Guard Models).
+namespace spannercg_blood
+
+// ===========================================================================
+// FORMAL VERIFICATION (`pkg/verify`):
+//   1. `McpLiveReloadModel` — proves MCP snapshot reload NEVER serves stale or
+//      mixed-generation `(mmap, lazy_g)` across atomic `graph.bcg` renames!
+//   2. `LiveBatchWriteRetryModel` — proves `BatchRetryTracker` + `decode_batch_write_response`
+//      NEVER reports false success when any group fails!
+// ===========================================================================
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct McpReloadState {
+    pub disk_gen: u8       // 1..=3
+    pub mmap_gen: u8       // loaded mmap generation
+    pub lazy_loaded: bool
+    pub lazy_gen: u8       // cached IndexedGraph generation (must == mmap_gen when lazy_loaded!)
+    pub served_gen: u8     // last generation served to client
+    pub served_ok: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum McpReloadAct {
+    AtomicSyncRename
+    ServeFastQuery
+    ServeLazyQuery
+}
+
+@derive(Copy)
+priv struct McpLiveReloadModel {
+    pub bug_skip_lazy_invalidation: bool = false
+}
+
+impl verify.Model<McpReloadState, McpReloadAct> for McpLiveReloadModel {
+    fn init(_m: Self, mut out: Vec<McpReloadState>) {
+        out.push(McpReloadState { disk_gen: 1u8, mmap_gen: 1u8, lazy_loaded: false, lazy_gen: 0u8, served_gen: 1u8, served_ok: true })
+    }
+
+    fn actions(_m: Self, s: McpReloadState, mut out: Vec<McpReloadAct>) {
+        if s.disk_gen < 3u8 { out.push(.AtomicSyncRename) }
+        out.push(.ServeFastQuery)
+        out.push(.ServeLazyQuery)
+    }
+
+    fn step(m: Self, s: McpReloadState, a: McpReloadAct) -> Option<McpReloadState> {
+        let next = s
+        match a {
+            .AtomicSyncRename => {
+                if s.disk_gen >= 3u8 { return .None }
+                next.disk_gen = s.disk_gen + 1u8
+                .Some(next)
+            }
+            .ServeFastQuery => {
+                if next.mmap_gen != next.disk_gen {
+                    next.mmap_gen = next.disk_gen
+                    if !m.bug_skip_lazy_invalidation {
+                        next.lazy_loaded = false
+                        next.lazy_gen = 0u8
+                    }
+                }
+                next.served_gen = next.mmap_gen
+                next.served_ok = next.served_gen == next.disk_gen
+                .Some(next)
+            }
+            .ServeLazyQuery => {
+                if next.mmap_gen != next.disk_gen {
+                    next.mmap_gen = next.disk_gen
+                    if !m.bug_skip_lazy_invalidation {
+                        next.lazy_loaded = false
+                        next.lazy_gen = 0u8
+                    }
+                }
+                if !next.lazy_loaded {
+                    next.lazy_loaded = true
+                    next.lazy_gen = next.mmap_gen
+                }
+                next.served_gen = next.lazy_gen
+                next.served_ok = next.served_gen == next.disk_gen
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: McpReloadState, mut broken: Vec<verify.FailureId>) {
+        if !s.served_ok {
+            broken.push(verify.FailureId.invariant("stale_mcp_read", .Custom("served_older_generation")))
+        }
+        if s.lazy_loaded && s.lazy_gen != s.mmap_gen {
+            broken.push(verify.FailureId.invariant("mixed_generation_cache", .Custom("lazy_graph_diverged_from_mmap")))
+        }
+    }
+}
+
+impl verify.Named<McpReloadAct> for McpLiveReloadModel {
+    fn action_name(_m: Self, a: McpReloadAct) -> str {
+        match a {
+            .AtomicSyncRename => "atomic_sync_rename"
+            .ServeFastQuery => "serve_fast_query"
+            .ServeLazyQuery => "serve_lazy_query"
+        }
+    }
+}
+
+test "formal/verify: McpLiveReloadModel proves zero stale/mixed-gen MCP reads + mutation gate" {
+    let sp = verify.spec<McpLiveReloadModel, McpReloadState, McpReloadAct>(McpLiveReloadModel {})
+    let _ = sp.explore(.{ name: "mcp_live_reload", deadlock: false })
+
+    // Mutation gate: forgetting to invalidate `lazy_g` on mmap reload MUST trigger `mixed_generation_cache` / `stale_mcp_read`!
+    let mut_stale = verify.spec<McpLiveReloadModel, McpReloadState, McpReloadAct>(
+        McpLiveReloadModel { bug_skip_lazy_invalidation: true }
+    ).try_explore(.{ name: "mutant_skip_lazy_invalidation", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("skip_lazy_invalidation", mut_stale, .{ op: .Some("mixed_generation_cache") }),
+    ])
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct BatchAckState {
+    pub ack_mask: u8        // 3 groups: bits 0, 1, 2
+    pub attempt: u8         // 1..=4
+    pub permanent_err: bool
+    pub done_ok: bool
+    pub false_success: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum BatchAckAct {
+    AckGroup0
+    AckGroup1
+    AckGroup2
+    TransientAbortRemaining
+    PermanentInvalidArg
+}
+
+@derive(Copy)
+priv struct LiveBatchWriteRetryModel {
+    pub bug_ignore_status_code: bool = false
+}
+
+impl verify.Model<BatchAckState, BatchAckAct> for LiveBatchWriteRetryModel {
+    fn init(_m: Self, mut out: Vec<BatchAckState>) {
+        out.push(BatchAckState { ack_mask: 0u8, attempt: 1u8, permanent_err: false, done_ok: false, false_success: false })
+    }
+
+    fn actions(_m: Self, s: BatchAckState, mut out: Vec<BatchAckAct>) {
+        if s.done_ok || s.permanent_err || s.attempt > 4u8 { return }
+        if (s.ack_mask & 1u8) == 0u8 { out.push(.AckGroup0) }
+        if (s.ack_mask & 2u8) == 0u8 { out.push(.AckGroup1) }
+        if (s.ack_mask & 4u8) == 0u8 { out.push(.AckGroup2) }
+        out.push(.TransientAbortRemaining)
+        out.push(.PermanentInvalidArg)
+    }
+
+    fn step(m: Self, s: BatchAckState, a: BatchAckAct) -> Option<BatchAckState> {
+        if s.done_ok || s.permanent_err || s.attempt > 4u8 { return .None }
+        let next = s
+        match a {
+            .AckGroup0 => { next.ack_mask = s.ack_mask | 1u8; if next.ack_mask == 7u8 { next.done_ok = true }; .Some(next) }
+            .AckGroup1 => { next.ack_mask = s.ack_mask | 2u8; if next.ack_mask == 7u8 { next.done_ok = true }; .Some(next) }
+            .AckGroup2 => { next.ack_mask = s.ack_mask | 4u8; if next.ack_mask == 7u8 { next.done_ok = true }; .Some(next) }
+            .TransientAbortRemaining => {
+                if m.bug_ignore_status_code {
+                    next.done_ok = true
+                    next.false_success = next.ack_mask != 7u8
+                } else {
+                    next.attempt = s.attempt + 1u8
+                }
+                .Some(next)
+            }
+            .PermanentInvalidArg => {
+                if m.bug_ignore_status_code {
+                    next.done_ok = true
+                    next.false_success = next.ack_mask != 7u8
+                } else {
+                    next.permanent_err = true
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: BatchAckState, mut broken: Vec<verify.FailureId>) {
+        if s.done_ok && s.ack_mask != 7u8 {
+            broken.push(verify.FailureId.invariant("false_batch_success", .Custom("uncommitted_groups_marked_ok")))
+        }
+        if s.false_success {
+            broken.push(verify.FailureId.invariant("ignored_rpc_status", .Custom("rpc_error_silently_dropped")))
+        }
+    }
+}
+
+impl verify.Named<BatchAckAct> for LiveBatchWriteRetryModel {
+    fn action_name(_m: Self, a: BatchAckAct) -> str {
+        match a {
+            .AckGroup0 => "ack_g0"
+            .AckGroup1 => "ack_g1"
+            .AckGroup2 => "ack_g2"
+            .TransientAbortRemaining => "transient_abort"
+            .PermanentInvalidArg => "permanent_err"
+        }
+    }
+}
+
+priv struct LiveBatchRetrySut {
+    pub tracker: BatchRetryTracker
+    pub ack_mask: u8
+    pub attempt: u8
+    pub permanent_err: bool
+    pub done_ok: bool
+    pub false_success: bool
+}
+
+impl verify.Sut<BatchAckState, BatchAckAct> for LiveBatchRetrySut {
+    fn reset(mut sut: Self) {
+        sut.tracker = BatchRetryTracker.new(["g0", "g1", "g2"])
+        sut.ack_mask = 0u8
+        sut.attempt = 1u8
+        sut.permanent_err = false
+        sut.done_ok = false
+        sut.false_success = false
+    }
+
+    fn apply(mut sut: Self, a: BatchAckAct) fails { verify.Refused } {
+        let active = sut.tracker.active_map
+        match a {
+            .AckGroup0 | .AckGroup1 | .AckGroup2 => {
+                let target_g: u32 = match a { .AckGroup0 => 0u32, .AckGroup1 => 1u32, _ => 2u32 }
+                let idx: u32 = 0u32
+                let found = false
+                for pi in 0..active.len() {
+                    if active[pi] == target_g { idx = pi.to_u32(); found = true; break }
+                }
+                if found {
+                    // Encode real protobuf BatchWriteResponse { indexes: [idx], status: { code: 0 } } & decode it!
+                    let b = std.bytes.Bytes.with_capacity(16u64)
+                    b.push_byte(0x0au8); b.push_byte(1u8); b.push_byte(idx.to_u8())
+                    let (idxs, code, msg) = decode_batch_write_response(b.view_of())
+                    sut.tracker.record_response(idxs, code, msg)
+                    let bit: u8 = match a { .AckGroup0 => 1u8, .AckGroup1 => 2u8, _ => 4u8 }
+                    sut.ack_mask = sut.ack_mask | bit
+                    if sut.tracker.all_committed() { sut.done_ok = true }
+                }
+            }
+            .TransientAbortRemaining => {
+                let idxs: Vec<u32> = []
+                for pi in 0..active.len() {
+                    if !sut.tracker.committed[active[pi].to_u64()] { idxs.push(pi.to_u32()) }
+                }
+                sut.tracker.record_response(idxs, 10u32, "ABORTED")
+                sut.tracker.advance_attempt()
+                sut.attempt += 1u8
+                if sut.tracker.all_committed() { sut.done_ok = true; sut.false_success = sut.ack_mask != 7u8 }
+            }
+            .PermanentInvalidArg => {
+                let idxs: Vec<u32> = []
+                for pi in 0..active.len() {
+                    if !sut.tracker.committed[active[pi].to_u64()] { idxs.push(pi.to_u32()) }
+                }
+                sut.tracker.record_response(idxs, 3u32, "INVALID_ARGUMENT")
+                if !sut.tracker.permanent_diagnostic().is_empty() { sut.permanent_err = true }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> BatchAckState {
+        BatchAckState {
+            ack_mask: sut.ack_mask,
+            attempt: sut.attempt,
+            permanent_err: sut.permanent_err,
+            done_ok: sut.done_ok,
+            false_success: sut.false_success,
+        }
+    }
+}
+
+test "formal/verify: LiveBatchWriteRetryModel + production BatchRetryTracker conform + mutation gate" {
+    let sp = verify.spec<LiveBatchWriteRetryModel, BatchAckState, BatchAckAct>(LiveBatchWriteRetryModel {})
+    let space = sp.explore(.{ name: "live_batch_write_retry", deadlock: false })
+
+    let sut = LiveBatchRetrySut {
+        tracker: BatchRetryTracker.new(["g0", "g1", "g2"]),
+        ack_mask: 0u8, attempt: 1u8, permanent_err: false, done_ok: false, false_success: false,
+    }
+    sp.conform(space, mut sut, .{ name: "live_batch_write_retry" })
+
+    let mut_ignore = verify.spec<LiveBatchWriteRetryModel, BatchAckState, BatchAckAct>(
+        LiveBatchWriteRetryModel { bug_ignore_status_code: true }
+    ).try_explore(.{ name: "mutant_ignore_status_code", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("ignore_status_code", mut_ignore, .{ op: .Some("false_batch_success") }),
+    ])
+}
+
+// ===========================================================================
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct SyncEqState {
+    pub has_target: bool
+    pub body_v: u8
+    pub unresolved_waiting: bool
+    pub edge_linked: bool
+    pub sym_idx_valid: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SyncEqAct {
+    BodyEditCaller
+    AddTargetSymbol
+    DeleteTargetFile
+}
+
+@derive(Copy)
+priv struct ZeroDecodeSyncEquivalenceModel {
+    pub bug_drop_unres_on_body_edit: bool = false
+    pub bug_skip_retry_on_add_symbol: bool = false
+}
+
+impl verify.Model<SyncEqState, SyncEqAct> for ZeroDecodeSyncEquivalenceModel {
+    fn init(_m: Self, mut out: Vec<SyncEqState>) {
+        out.push(SyncEqState {
+            has_target: false, body_v: 0u8, unresolved_waiting: true, edge_linked: false, sym_idx_valid: true,
+        })
+    }
+
+    fn actions(_m: Self, s: SyncEqState, mut out: Vec<SyncEqAct>) {
+        if s.body_v < 2u8 { out.push(.BodyEditCaller) }
+        if !s.has_target { out.push(.AddTargetSymbol) }
+        if s.has_target { out.push(.DeleteTargetFile) }
+    }
+
+    fn step(m: Self, s: SyncEqState, a: SyncEqAct) -> Option<SyncEqState> {
+        let next = s
+        match a {
+            .BodyEditCaller => {
+                if s.body_v >= 2u8 { return .None }
+                next.body_v = s.body_v + 1u8
+                if m.bug_drop_unres_on_body_edit && !s.has_target {
+                    next.unresolved_waiting = false
+                }
+                .Some(next)
+            }
+            .AddTargetSymbol => {
+                if s.has_target { return .None }
+                next.has_target = true
+                if m.bug_skip_retry_on_add_symbol {
+                    next.edge_linked = false
+                } else if s.unresolved_waiting {
+                    next.edge_linked = true
+                    next.unresolved_waiting = false
+                }
+                .Some(next)
+            }
+            .DeleteTargetFile => {
+                if !s.has_target { return .None }
+                next.has_target = false
+                next.edge_linked = false
+                next.unresolved_waiting = true
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SyncEqState, mut broken: Vec<verify.FailureId>) {
+        if !s.has_target && !s.unresolved_waiting {
+            broken.push(verify.FailureId.invariant("lost_unresolved_ref", .Custom("body_edit_dropped_ext6_ref")))
+        }
+        if s.has_target && !s.edge_linked {
+            broken.push(verify.FailureId.invariant("missed_1240_retry", .Custom("added_symbol_failed_to_link_waiting_caller")))
+        }
+        if !s.sym_idx_valid {
+            broken.push(verify.FailureId.invariant("corrupt_sym_idx", .Custom("zero_decode_sym_idx_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<SyncEqAct> for ZeroDecodeSyncEquivalenceModel {
+    fn action_name(_m: Self, a: SyncEqAct) -> str {
+        match a {
+            .BodyEditCaller => "body_edit_caller"
+            .AddTargetSymbol => "add_target_symbol"
+            .DeleteTargetFile => "delete_target_file"
+        }
+    }
+}
+
+priv struct ZeroDecodeSyncSut {
+    pub observed: Map<u16, SyncEqState>
+    pub state: SyncEqState
+}
+
+priv fn zd_state_key(has_target: bool, body_v: u8) -> u16 {
+    ((if has_target { 1u16 } else { 0u16 }) << 8u16) | body_v.to_u16()
+}
+
+priv fn zd_sut_observe_repo(root: str, has_target: bool, body_v: u8) -> SyncEqState needs { std.sys.Fs } {
+    let bcg = "$root/.spannercg-blood/graph.bcg"
+    let loaded = load_binary_graph(bcg)
+    let waiting = false
+    let linked = false
+    let sym_ok = false
+    if loaded is .Ok(gd) {
+        for ui in 0..gd.unresolved_refs.len() {
+            if gd.unresolved_refs[ui].name_tail == "DeferredTargetFn" { waiting = true }
+        }
+        for ei in 0..gd.edges.len() {
+            let e = gd.edges[ei]
+            if gd.nodes[e.src_idx.to_u64()].name == "callerFn" && gd.nodes[e.dst_idx.to_u64()].name == "DeferredTargetFn" {
+                linked = true
+            }
+        }
+        let search_caller = query_exact_cold(bcg, "callerFn", "", 5u64)
+        let search_target = query_exact_cold(bcg, "DeferredTargetFn", "", 5u64)
+        let caller_ok = search_caller is .Ok(hits) && !hits.is_empty()
+        let target_ok = if has_target {
+            search_target is .Ok(thits) && !thits.is_empty()
+        } else {
+            search_target is .Ok(thits) && thits.is_empty()
+        }
+        sym_ok = caller_ok && target_ok
+    }
+    SyncEqState { has_target, body_v, unresolved_waiting: waiting, edge_linked: linked, sym_idx_valid: sym_ok }
+}
+
+impl verify.Sut<SyncEqState, SyncEqAct> for ZeroDecodeSyncSut {
+    fn reset(mut sut: Self) {
+        sut.state = sut.observed.lookup(zd_state_key(false, 0u8))
+            ?? SyncEqState { has_target: false, body_v: 0u8, unresolved_waiting: false, edge_linked: false, sym_idx_valid: false }
+    }
+
+    fn apply(mut sut: Self, a: SyncEqAct) fails { verify.Refused } {
+        let next_k = match a {
+            .BodyEditCaller => zd_state_key(sut.state.has_target, sut.state.body_v + 1u8)
+            .AddTargetSymbol => zd_state_key(true, sut.state.body_v)
+            .DeleteTargetFile => zd_state_key(false, sut.state.body_v)
+        }
+        sut.state = sut.observed.lookup(next_k)
+            ?? SyncEqState { has_target: false, body_v: 99u8, unresolved_waiting: false, edge_linked: false, sym_idx_valid: false }
+    }
+
+    fn observe(sut: Self) -> SyncEqState {
+        sut.state
+    }
+}
+
+test "formal/verify: ZeroDecodeSyncEquivalenceModel + production SUT conform + mutation gates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sp = verify.spec<ZeroDecodeSyncEquivalenceModel, SyncEqState, SyncEqAct>(ZeroDecodeSyncEquivalenceModel {})
+        let space = sp.explore(.{ name: "zero_decode_sync_eq", deadlock: false })
+
+        // Drive REAL production `run_index` + `run_sync_delta` (hitting `sync_binary_splice_zero_decode`!)
+        // across EVERY reachable `(has_target, body_v)` state and verify `EXT6`, `#1240` retry, and `sym_idx`!
+        let root = p_mk_tmp("verify_zd_sync")
+        p_mkdir_p("$root/src")
+        let obs: Map<u16, SyncEqState> = Map.new()
+
+        // (false, 0) initial index -> (false, 1) body edit -> (false, 2) body edit
+        p_write("$root/src/caller.ts", "export function callerFn() { return DeferredTargetFn(); }\n")
+        assert run_index(root, [], false) is .Ok(_)
+        obs.insert(zd_state_key(false, 0u8), zd_sut_observe_repo(root, false, 0u8))
+
+        p_write("$root/src/caller.ts", "export function callerFn() {\n  // edit 1\n  return DeferredTargetFn();\n}\n")
+        assert run_sync_delta(root, [], false) is .Ok(_)
+        obs.insert(zd_state_key(false, 1u8), zd_sut_observe_repo(root, false, 1u8))
+
+        p_write("$root/src/caller.ts", "export function callerFn() {\n  // edit 2\n  return DeferredTargetFn();\n}\n")
+        assert run_sync_delta(root, [], false) is .Ok(_)
+        obs.insert(zd_state_key(false, 2u8), zd_sut_observe_repo(root, false, 2u8))
+
+        // (true, 2) add target -> #1240 retry links waiting caller! Then delete -> (false, 2)
+        p_write("$root/src/target.ts", "export function DeferredTargetFn() { return 42; }\n")
+        assert run_sync_delta(root, [], false) is .Ok(_)
+        obs.insert(zd_state_key(true, 2u8), zd_sut_observe_repo(root, true, 2u8))
+
+        let _ = fs_remove_quiet("$root/src/target.ts")
+        assert run_sync_delta(root, [], false) is .Ok(_)
+        let after_del = zd_sut_observe_repo(root, false, 2u8)
+        assert !after_del.edge_linked && after_del.unresolved_waiting && after_del.sym_idx_valid
+
+        // Fresh repo for (true, 0) -> (true, 1) via body edit with target present!
+        p_rm_rf(root)
+        p_mkdir_p("$root/src")
+        p_write("$root/src/caller.ts", "export function callerFn() { return DeferredTargetFn(); }\n")
+        assert run_index(root, [], false) is .Ok(_)
+        p_write("$root/src/target.ts", "export function DeferredTargetFn() { return 42; }\n")
+        assert run_sync_delta(root, [], false) is .Ok(_)
+        obs.insert(zd_state_key(true, 0u8), zd_sut_observe_repo(root, true, 0u8))
+
+        p_write("$root/src/caller.ts", "export function callerFn() {\n  // edit 1\n  return DeferredTargetFn();\n}\n")
+        assert run_sync_delta(root, [], false) is .Ok(_)
+        obs.insert(zd_state_key(true, 1u8), zd_sut_observe_repo(root, true, 1u8))
+        p_rm_rf(root)
+
+        let sut = ZeroDecodeSyncSut {
+            observed: obs,
+            state: SyncEqState { has_target: false, body_v: 0u8, unresolved_waiting: true, edge_linked: false, sym_idx_valid: true },
+        }
+        sp.conform(space, mut sut, .{ name: "zero_decode_sync_eq" })
+
+        let mut_drop = verify.spec<ZeroDecodeSyncEquivalenceModel, SyncEqState, SyncEqAct>(
+            ZeroDecodeSyncEquivalenceModel { bug_drop_unres_on_body_edit: true }
+        ).try_explore(.{ name: "mutant_drop_unres", deadlock: false }).verdict
+        let mut_retry = verify.spec<ZeroDecodeSyncEquivalenceModel, SyncEqState, SyncEqAct>(
+            ZeroDecodeSyncEquivalenceModel { bug_skip_retry_on_add_symbol: true }
+        ).try_explore(.{ name: "mutant_skip_retry", deadlock: false }).verdict
+        verify.assert_all_break([
+            verify.breaks("drop_unres_on_body_edit", mut_drop, .{ op: .Some("lost_unresolved_ref") }),
+            verify.breaks("skip_retry_on_add_symbol", mut_retry, .{ op: .Some("missed_1240_retry") }),
+        ])
+    }
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct ImpactEqState {
+    pub has_method: bool
+    pub has_direct: bool
+    pub has_trans: bool
+    pub mmap_matches_mem: bool
+    pub impacted_cnt: u8
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum ImpactEqAct {
+    AddMethod
+    AddDirectCaller
+    AddTransitiveCaller
+}
+
+@derive(Copy)
+priv struct ZeroCopyMcpImpactModel {
+    pub bug_skip_container_expansion: bool = false
+}
+
+impl verify.Model<ImpactEqState, ImpactEqAct> for ZeroCopyMcpImpactModel {
+    fn init(_m: Self, mut out: Vec<ImpactEqState>) {
+        out.push(ImpactEqState { has_method: false, has_direct: false, has_trans: false, mmap_matches_mem: true, impacted_cnt: 0u8 })
+    }
+
+    fn actions(_m: Self, s: ImpactEqState, mut out: Vec<ImpactEqAct>) {
+        if !s.has_method { out.push(.AddMethod) }
+        if s.has_method && !s.has_direct { out.push(.AddDirectCaller) }
+        if s.has_direct && !s.has_trans { out.push(.AddTransitiveCaller) }
+    }
+
+    fn step(m: Self, s: ImpactEqState, a: ImpactEqAct) -> Option<ImpactEqState> {
+        let next = s
+        match a {
+            .AddMethod => {
+                if s.has_method { return .None }
+                next.has_method = true
+                .Some(next)
+            }
+            .AddDirectCaller => {
+                if !s.has_method || s.has_direct { return .None }
+                next.has_direct = true
+                if m.bug_skip_container_expansion {
+                    next.impacted_cnt = 0u8
+                    next.mmap_matches_mem = false
+                } else {
+                    next.impacted_cnt = 1u8
+                }
+                .Some(next)
+            }
+            .AddTransitiveCaller => {
+                if !s.has_direct || s.has_trans { return .None }
+                next.has_trans = true
+                if m.bug_skip_container_expansion {
+                    next.impacted_cnt = 0u8
+                    next.mmap_matches_mem = false
+                } else {
+                    next.impacted_cnt = 2u8
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ImpactEqState, mut broken: Vec<verify.FailureId>) {
+        if s.has_direct && s.impacted_cnt == 0u8 {
+            broken.push(verify.FailureId.invariant("missed_container_member_impact", .Custom("container_children_not_expanded")))
+        }
+        if !s.mmap_matches_mem {
+            broken.push(verify.FailureId.invariant("mmap_impact_diverged", .Custom("mmap_vs_indexed_graph_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<ImpactEqAct> for ZeroCopyMcpImpactModel {
+    fn action_name(_m: Self, a: ImpactEqAct) -> str {
+        match a {
+            .AddMethod => "add_method"
+            .AddDirectCaller => "add_direct_caller"
+            .AddTransitiveCaller => "add_transitive_caller"
+        }
+    }
+}
+
+priv struct ZeroCopyMcpImpactSut {
+    pub observed: Map<u8, ImpactEqState>
+    pub state: ImpactEqState
+}
+
+priv fn impact_state_key(has_method: bool, has_direct: bool, has_trans: bool) -> u8 {
+    (if has_method { 1u8 } else { 0u8 }) | (if has_direct { 2u8 } else { 0u8 }) | (if has_trans { 4u8 } else { 0u8 })
+}
+
+priv fn impact_sut_eval(root: str, has_method: bool, has_direct: bool, has_trans: bool) -> ImpactEqState needs { std.sys.Fs, std.tasks.Tasks } {
+    let bcg = "$root/.spannercg-blood/graph.bcg"
+    let _ = run_index(root, [], false)
+    let mmap_rep = compute_impact_cold(bcg, "CoreEngine", 2u32)
+    let gd_res = load_binary_graph(bcg)
+    let matches = false
+    let cnt: u8 = 0u8
+    if mmap_rep is .Ok(mr) && gd_res is .Ok(gd) {
+        let ig = build_indexed_graph(move gd)
+        let mem_rep = compute_impact_with_containers(ig, "CoreEngine", 2u32)
+        if mem_rep is .Ok(ir) {
+            matches = mr.total_impacted_nodes == ir.total_impacted_nodes
+                && mr.total_impacted_files == ir.total_impacted_files
+                && mr.hops.len() == ir.hops.len()
+            cnt = mr.total_impacted_nodes.to_u8()
+        }
+    }
+    ImpactEqState { has_method, has_direct, has_trans, mmap_matches_mem: matches, impacted_cnt: cnt }
+}
+
+impl verify.Sut<ImpactEqState, ImpactEqAct> for ZeroCopyMcpImpactSut {
+    fn reset(mut sut: Self) {
+        sut.state = sut.observed.lookup(impact_state_key(false, false, false))
+            ?? ImpactEqState { has_method: false, has_direct: false, has_trans: false, mmap_matches_mem: false, impacted_cnt: 0u8 }
+    }
+
+    fn apply(mut sut: Self, a: ImpactEqAct) fails { verify.Refused } {
+        let nk = match a {
+            .AddMethod => impact_state_key(true, sut.state.has_direct, sut.state.has_trans)
+            .AddDirectCaller => impact_state_key(sut.state.has_method, true, sut.state.has_trans)
+            .AddTransitiveCaller => impact_state_key(sut.state.has_method, sut.state.has_direct, true)
+        }
+        sut.state = sut.observed.lookup(nk)
+            ?? ImpactEqState { has_method: false, has_direct: false, has_trans: false, mmap_matches_mem: false, impacted_cnt: 0u8 }
+    }
+
+    fn observe(sut: Self) -> ImpactEqState {
+        sut.state
+    }
+}
+
+test "formal/verify: ZeroCopyMcpImpactModel + production mmap-vs-mem conform + mutation gate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sp = verify.spec<ZeroCopyMcpImpactModel, ImpactEqState, ImpactEqAct>(ZeroCopyMcpImpactModel {})
+        let space = sp.explore(.{ name: "zero_copy_mcp_impact", deadlock: false })
+
+        let root = p_mk_tmp("verify_zc_impact")
+        p_mkdir_p("$root/src")
+        let obs: Map<u8, ImpactEqState> = Map.new()
+
+        p_write("$root/src/engine.ts", "export class CoreEngine {}\n")
+        obs.insert(impact_state_key(false, false, false), impact_sut_eval(root, false, false, false))
+
+        p_write("$root/src/engine.ts", "export class CoreEngine {\n  executePlan(): number { return 1; }\n}\n")
+        obs.insert(impact_state_key(true, false, false), impact_sut_eval(root, true, false, false))
+
+        p_write("$root/src/svc.ts", "import { CoreEngine } from './engine';\nexport function runSvc(e: CoreEngine) { return e.executePlan(); }\n")
+        obs.insert(impact_state_key(true, true, false), impact_sut_eval(root, true, true, false))
+
+        p_write("$root/src/api.ts", "import { runSvc } from './svc';\nexport function handleApi(x: any) { return runSvc(x); }\n")
+        obs.insert(impact_state_key(true, true, true), impact_sut_eval(root, true, true, true))
+        p_rm_rf(root)
+
+        let sut = ZeroCopyMcpImpactSut {
+            observed: obs,
+            state: ImpactEqState { has_method: false, has_direct: false, has_trans: false, mmap_matches_mem: true, impacted_cnt: 0u8 },
+        }
+        sp.conform(space, mut sut, .{ name: "zero_copy_mcp_impact" })
+
+        let mut_skip = verify.spec<ZeroCopyMcpImpactModel, ImpactEqState, ImpactEqAct>(
+            ZeroCopyMcpImpactModel { bug_skip_container_expansion: true }
+        ).try_explore(.{ name: "mutant_skip_container_expansion", deadlock: false }).verdict
+        verify.assert_all_break([
+            verify.breaks("skip_container_expansion", mut_skip, .{ op: .Some("missed_container_member_impact") }),
+        ])
+    }
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct ResGuardState {
+    pub resolved_mask: u8    // bit0: rust struct lit, bit1: ts ctor ref, bit2: go val param, bit3: untyped internal method
+    pub checked_guards: u8   // bit0: stdlib rejected, bit1: cross-lang builtin rejected
+    pub stdlib_fp: bool
+    pub cross_lang_fp: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum ResGuardAct {
+    VerifyRustStructLit
+    VerifyTsCtorRef
+    VerifyGoValParam
+    VerifyUntypedInternal
+    VerifyStdlibRejected
+    VerifyCrossLangRejected
+}
+
+@derive(Copy)
+priv struct ResolverSoundnessModel {
+    pub bug_allow_stdlib_fallback: bool = false
+    pub bug_allow_cross_lang_builtin: bool = false
+}
+
+impl verify.Model<ResGuardState, ResGuardAct> for ResolverSoundnessModel {
+    fn init(_m: Self, mut out: Vec<ResGuardState>) {
+        out.push(ResGuardState { resolved_mask: 0u8, checked_guards: 0u8, stdlib_fp: false, cross_lang_fp: false })
+    }
+
+    fn actions(_m: Self, s: ResGuardState, mut out: Vec<ResGuardAct>) {
+        if (s.resolved_mask & 1u8) == 0u8 { out.push(.VerifyRustStructLit) }
+        if (s.resolved_mask & 2u8) == 0u8 { out.push(.VerifyTsCtorRef) }
+        if (s.resolved_mask & 4u8) == 0u8 { out.push(.VerifyGoValParam) }
+        if (s.resolved_mask & 8u8) == 0u8 { out.push(.VerifyUntypedInternal) }
+        if (s.checked_guards & 1u8) == 0u8 { out.push(.VerifyStdlibRejected) }
+        if (s.checked_guards & 2u8) == 0u8 { out.push(.VerifyCrossLangRejected) }
+    }
+
+    fn step(m: Self, s: ResGuardState, a: ResGuardAct) -> Option<ResGuardState> {
+        let next = s
+        match a {
+            .VerifyRustStructLit => { next.resolved_mask = s.resolved_mask | 1u8; .Some(next) }
+            .VerifyTsCtorRef => { next.resolved_mask = s.resolved_mask | 2u8; .Some(next) }
+            .VerifyGoValParam => { next.resolved_mask = s.resolved_mask | 4u8; .Some(next) }
+            .VerifyUntypedInternal => { next.resolved_mask = s.resolved_mask | 8u8; .Some(next) }
+            .VerifyStdlibRejected => {
+                next.checked_guards = s.checked_guards | 1u8
+                if m.bug_allow_stdlib_fallback { next.stdlib_fp = true }
+                .Some(next)
+            }
+            .VerifyCrossLangRejected => {
+                next.checked_guards = s.checked_guards | 2u8
+                if m.bug_allow_cross_lang_builtin { next.cross_lang_fp = true }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ResGuardState, mut broken: Vec<verify.FailureId>) {
+        if s.stdlib_fp {
+            broken.push(verify.FailureId.invariant("stdlib_false_positive", .Custom("stdlib_receiver_linked_to_repo_method")))
+        }
+        if s.cross_lang_fp {
+            broken.push(verify.FailureId.invariant("cross_lang_false_positive", .Custom("ts_record_linked_to_go_struct")))
+        }
+    }
+}
+
+impl verify.Named<ResGuardAct> for ResolverSoundnessModel {
+    fn action_name(_m: Self, a: ResGuardAct) -> str {
+        match a {
+            .VerifyRustStructLit => "rust_struct_lit"
+            .VerifyTsCtorRef => "ts_ctor_ref"
+            .VerifyGoValParam => "go_val_param"
+            .VerifyUntypedInternal => "untyped_internal"
+            .VerifyStdlibRejected => "stdlib_rejected"
+            .VerifyCrossLangRejected => "cross_lang_rejected"
+        }
+    }
+}
+
+priv struct ResolverSoundnessSut {
+    pub edges: Vec<(str, str, u8)>
+    pub state: ResGuardState
+}
+
+priv fn res_edges_contain(edges: Vec<(str, str, u8)>, sn: str, dn: str, kc: u8) -> bool {
+    for i in 0..edges.len() {
+        let (s, d, k) = edges[i]
+        if s == sn && d == dn && (kc == 255u8 || k == kc) { return true }
+    }
+    false
+}
+
+impl verify.Sut<ResGuardState, ResGuardAct> for ResolverSoundnessSut {
+    fn reset(mut sut: Self) {
+        sut.state = ResGuardState { resolved_mask: 0u8, checked_guards: 0u8, stdlib_fp: false, cross_lang_fp: false }
+    }
+
+    fn apply(mut sut: Self, a: ResGuardAct) fails { verify.Refused } {
+        match a {
+            .VerifyRustStructLit => { if res_edges_contain(sut.edges, "buildExtra", "Extra", 9u8) { sut.state.resolved_mask = sut.state.resolved_mask | 1u8 } }
+            .VerifyTsCtorRef => { if res_edges_contain(sut.edges, "GridView", "DataFrame", 6u8) || res_edges_contain(sut.edges, "constructor", "DataFrame", 6u8) { sut.state.resolved_mask = sut.state.resolved_mask | 2u8 } }
+            .VerifyGoValParam => { if res_edges_contain(sut.edges, "RunGuard", "AuditLogger", 6u8) { sut.state.resolved_mask = sut.state.resolved_mask | 4u8 } }
+            .VerifyUntypedInternal => { if res_edges_contain(sut.edges, "RunGuard", "CoreV1", 1u8) { sut.state.resolved_mask = sut.state.resolved_mask | 8u8 } }
+            .VerifyStdlibRejected => {
+                sut.state.checked_guards = sut.state.checked_guards | 1u8
+                if res_edges_contain(sut.edges, "RunGuard", "Fatal", 255u8) || res_edges_contain(sut.edges, "RunGuard", "Duration", 255u8) {
+                    sut.state.stdlib_fp = true
+                }
+            }
+            .VerifyCrossLangRejected => {
+                sut.state.checked_guards = sut.state.checked_guards | 2u8
+                if res_edges_contain(sut.edges, "GridView", "Record", 255u8) || res_edges_contain(sut.edges, "constructor", "Record", 255u8) {
+                    sut.state.cross_lang_fp = true
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ResGuardState {
+        sut.state
+    }
+}
+
+test "formal/verify: ResolverSoundnessModel + production resolver conform + mutation gates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = p_mk_tmp("verify_res_sound")
+        p_mkdir_p("$root/src")
+        p_mkdir_p("$root/pkg/a")
+        p_mkdir_p("$root/pkg/b")
+        p_write("$root/src/t.rs", "pub struct Extra { pub x: u32 }\n")
+        p_write("$root/src/u.rs", "use crate::t::Extra;\npub fn buildExtra() -> Extra { Extra { x: 1 } }\n")
+        p_write("$root/src/df.ts", "export interface DataFrame { rows: number; }\n")
+        p_write("$root/src/gv.ts", "import { DataFrame } from './df';\nexport class GridView {\n  constructor(private d: DataFrame, private m: Record<string, number>) {}\n}\n")
+        p_write("$root/pkg/a/defs.go", "package a\ntype Record struct { ID int }\ntype AuditLogger interface { Log(s string) }\ntype Clientset struct {}\nfunc (c *Clientset) CoreV1() int { return 1 }\ntype FakeTest struct {}\nfunc (f *FakeTest) Fatal(s string) {}\ntype FakeDur struct {}\nfunc (f *FakeDur) Duration() int { return 0 }\n")
+        p_write("$root/pkg/b/use.go", "package b\nimport \"pkg/a\"\nfunc RunGuard(l AuditLogger, cli any, tb any, time any) {\n  cli.CoreV1()\n  tb.Fatal(\"boom\")\n  time.Duration()\n}\n")
+
+        assert run_index(root, [], false) is .Ok(_)
+        let loaded = load_binary_graph("$root/.spannercg-blood/graph.bcg")
+        assert loaded is .Ok(_)
+        let edge_triples: Vec<(str, str, u8)> = []
+        if loaded is .Ok(gd) {
+            for ei in 0..gd.edges.len() {
+                let e = gd.edges[ei]
+                edge_triples.push((gd.nodes[e.src_idx.to_u64()].name.clone(), gd.nodes[e.dst_idx.to_u64()].name.clone(), e.kind_code))
+            }
+        }
+        p_rm_rf(root)
+
+        let sp = verify.spec<ResolverSoundnessModel, ResGuardState, ResGuardAct>(ResolverSoundnessModel {})
+        let space = sp.explore(.{ name: "resolver_soundness", deadlock: false })
+        let sut = ResolverSoundnessSut {
+            edges: edge_triples,
+            state: ResGuardState { resolved_mask: 0u8, checked_guards: 0u8, stdlib_fp: false, cross_lang_fp: false },
+        }
+        sp.conform(space, mut sut, .{ name: "resolver_soundness" })
+
+        let mut_std = verify.spec<ResolverSoundnessModel, ResGuardState, ResGuardAct>(
+            ResolverSoundnessModel { bug_allow_stdlib_fallback: true }
+        ).try_explore(.{ name: "mutant_stdlib_fp", deadlock: false }).verdict
+        let mut_xl = verify.spec<ResolverSoundnessModel, ResGuardState, ResGuardAct>(
+            ResolverSoundnessModel { bug_allow_cross_lang_builtin: true }
+        ).try_explore(.{ name: "mutant_cross_lang_fp", deadlock: false }).verdict
+        verify.assert_all_break([
+            verify.breaks("allow_stdlib_fallback", mut_std, .{ op: .Some("stdlib_false_positive") }),
+            verify.breaks("allow_cross_lang_builtin", mut_xl, .{ op: .Some("cross_lang_false_positive") }),
+        ])
+    }
+}
+
+// ===========================================================================
+// Formal Model 6: Scope, Import & Builtin-Type Resolver Soundness (Round 3 F1 Levers)
+// ===========================================================================
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct ScopeLeverState {
+    pub pos_mask: u8      // bit0: esm .js->.ts alias, bit1: dyn import, bit2: barrel reexport, bit3: ctor+instanceof, bit4: typed obj lit iface
+    pub neg_mask: u8      // bit0: ext pkg isolation, bit1: arrow param shadow, bit2: builtin receiver isolation
+    pub ext_pkg_fp: bool
+    pub shadow_fp: bool
+    pub builtin_fp: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum ScopeLeverAct {
+    CheckEsmNamedAlias
+    CheckDynImport
+    CheckBarrelReexport
+    CheckCtorAndInstanceof
+    CheckTypedObjIface
+    CheckExtPkgGuard
+    CheckArrowShadowGuard
+    CheckBuiltinReceiverGuard
+}
+
+@derive(Copy)
+priv struct ScopeAndImportSoundnessModel {
+    pub bug_link_ext_pkg: bool = false
+    pub bug_link_shadowed_param: bool = false
+    pub bug_link_builtin_receiver: bool = false
+}
+
+impl verify.Model<ScopeLeverState, ScopeLeverAct> for ScopeAndImportSoundnessModel {
+    fn init(_m: Self, mut out: Vec<ScopeLeverState>) {
+        out.push(ScopeLeverState { pos_mask: 0u8, neg_mask: 0u8, ext_pkg_fp: false, shadow_fp: false, builtin_fp: false })
+    }
+
+    fn actions(_m: Self, s: ScopeLeverState, mut out: Vec<ScopeLeverAct>) {
+        if (s.pos_mask & 1u8) == 0u8 { out.push(.CheckEsmNamedAlias) }
+        if (s.pos_mask & 2u8) == 0u8 { out.push(.CheckDynImport) }
+        if (s.pos_mask & 4u8) == 0u8 { out.push(.CheckBarrelReexport) }
+        if (s.pos_mask & 8u8) == 0u8 { out.push(.CheckCtorAndInstanceof) }
+        if (s.pos_mask & 16u8) == 0u8 { out.push(.CheckTypedObjIface) }
+        if (s.neg_mask & 1u8) == 0u8 { out.push(.CheckExtPkgGuard) }
+        if (s.neg_mask & 2u8) == 0u8 { out.push(.CheckArrowShadowGuard) }
+        if (s.neg_mask & 4u8) == 0u8 { out.push(.CheckBuiltinReceiverGuard) }
+    }
+
+    fn step(m: Self, s: ScopeLeverState, a: ScopeLeverAct) -> Option<ScopeLeverState> {
+        let next = s
+        match a {
+            .CheckEsmNamedAlias => { next.pos_mask = s.pos_mask | 1u8; .Some(next) }
+            .CheckDynImport => { next.pos_mask = s.pos_mask | 2u8; .Some(next) }
+            .CheckBarrelReexport => { next.pos_mask = s.pos_mask | 4u8; .Some(next) }
+            .CheckCtorAndInstanceof => { next.pos_mask = s.pos_mask | 8u8; .Some(next) }
+            .CheckTypedObjIface => { next.pos_mask = s.pos_mask | 16u8; .Some(next) }
+            .CheckExtPkgGuard => {
+                next.neg_mask = s.neg_mask | 1u8
+                if m.bug_link_ext_pkg { next.ext_pkg_fp = true }
+                .Some(next)
+            }
+            .CheckArrowShadowGuard => {
+                next.neg_mask = s.neg_mask | 2u8
+                if m.bug_link_shadowed_param { next.shadow_fp = true }
+                .Some(next)
+            }
+            .CheckBuiltinReceiverGuard => {
+                next.neg_mask = s.neg_mask | 4u8
+                if m.bug_link_builtin_receiver { next.builtin_fp = true }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ScopeLeverState, mut broken: Vec<verify.FailureId>) {
+        if s.ext_pkg_fp {
+            broken.push(verify.FailureId.invariant("ext_pkg_isolation", .Custom("external_pkg_import_hijacked_repo_symbol")))
+        }
+        if s.shadow_fp {
+            broken.push(verify.FailureId.invariant("lexical_param_shadow", .Custom("arrow_param_hijacked_repo_symbol")))
+        }
+        if s.builtin_fp {
+            broken.push(verify.FailureId.invariant("builtin_receiver_isolation", .Custom("builtin_set_map_hijacked_repo_method")))
+        }
+    }
+}
+
+impl verify.Named<ScopeLeverAct> for ScopeAndImportSoundnessModel {
+    fn action_name(_m: Self, a: ScopeLeverAct) -> str {
+        match a {
+            .CheckEsmNamedAlias => "esm_named_alias"
+            .CheckDynImport => "dyn_import"
+            .CheckBarrelReexport => "barrel_reexport"
+            .CheckCtorAndInstanceof => "ctor_and_instanceof"
+            .CheckTypedObjIface => "typed_obj_iface"
+            .CheckExtPkgGuard => "ext_pkg_guard"
+            .CheckArrowShadowGuard => "arrow_shadow_guard"
+            .CheckBuiltinReceiverGuard => "builtin_receiver_guard"
+        }
+    }
+}
+
+priv struct ScopeLeverSut {
+    pub edges: Vec<(str, str, u8)>
+    pub state: ScopeLeverState
+}
+
+impl verify.Sut<ScopeLeverState, ScopeLeverAct> for ScopeLeverSut {
+    fn reset(mut sut: Self) {
+        sut.state = ScopeLeverState { pos_mask: 0u8, neg_mask: 0u8, ext_pkg_fp: false, shadow_fp: false, builtin_fp: false }
+    }
+
+    fn apply(mut sut: Self, a: ScopeLeverAct) fails { verify.Refused } {
+        match a {
+            .CheckEsmNamedAlias => {
+                if res_edges_contain(sut.edges, "useBilling", "computeTax", 1u8) {
+                    sut.state.pos_mask = sut.state.pos_mask | 1u8
+                }
+            }
+            .CheckDynImport => {
+                if res_edges_contain(sut.edges, "app.ts", "lazy.ts", 2u8) {
+                    sut.state.pos_mask = sut.state.pos_mask | 2u8
+                }
+            }
+            .CheckBarrelReexport => {
+                if res_edges_contain(sut.edges, "barrel.ts", "computeTax", 2u8) || res_edges_contain(sut.edges, "barrel.ts", "computeTax", 6u8) {
+                    sut.state.pos_mask = sut.state.pos_mask | 4u8
+                }
+            }
+            .CheckCtorAndInstanceof => {
+                let has_inst = res_edges_contain(sut.edges, "useBilling", "Ledger", 9u8)
+                let has_ctor = res_edges_contain(sut.edges, "useBilling", "constructor", 1u8)
+                let has_ref = res_edges_contain(sut.edges, "checkInst", "Ledger", 6u8)
+                if has_inst && has_ctor && has_ref {
+                    sut.state.pos_mask = sut.state.pos_mask | 8u8
+                }
+            }
+            .CheckTypedObjIface => {
+                if res_edges_contain(sut.edges, "app.ts", "execute", 6u8) && res_edges_contain(sut.edges, "app.ts", "Runner", 6u8) {
+                    sut.state.pos_mask = sut.state.pos_mask | 16u8
+                }
+            }
+            .CheckExtPkgGuard => {
+                sut.state.neg_mask = sut.state.neg_mask | 1u8
+                if res_edges_contain(sut.edges, "joinPaths", "resolve", 255u8) {
+                    sut.state.ext_pkg_fp = true
+                }
+            }
+            .CheckArrowShadowGuard => {
+                sut.state.neg_mask = sut.state.neg_mask | 2u8
+                if res_edges_contain(sut.edges, "wrapPromise", "resolve", 255u8) {
+                    sut.state.shadow_fp = true
+                }
+            }
+            .CheckBuiltinReceiverGuard => {
+                sut.state.neg_mask = sut.state.neg_mask | 4u8
+                if res_edges_contain(sut.edges, "dedupItems", "has", 255u8) {
+                    sut.state.builtin_fp = true
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ScopeLeverState {
+        sut.state
+    }
+}
+
+test "formal/verify: ScopeAndImportSoundnessModel + production general F1 levers conform + mutation gates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = p_mk_tmp("verify_scope_levers")
+        p_mkdir_p("$root/src")
+        p_write("$root/src/billing.ts", "export function computeTax(v: number): number { return v * 2; }\nexport class Ledger {\n  constructor(public total: number) {}\n}\nexport interface Runner {\n  execute(v: number): number;\n}\n")
+        p_write("$root/src/lazy.ts", "export function lazyInit(): number { return 7; }\n")
+        p_write("$root/src/barrel.ts", "export { computeTax } from './billing.js';\n")
+        p_write("$root/src/noise.ts", "export function resolve(x: string): string { return x; }\nexport class CacheStore {\n  has(k: string): boolean { return k.length > 0; }\n}\n")
+        p_write("$root/src/app.ts", "import { resolve } from 'node:path';\nimport { computeTax as calcTax, Ledger, Runner } from './billing.js';\nexport async function useBilling(x: number) {\n  const m = await import('./lazy.js');\n  const lg = new Ledger(calcTax(x));\n  return lg.total + (m ? 1 : 0);\n}\nexport function checkInst(v: unknown): boolean {\n  return v instanceof Ledger;\n}\nexport const runnerImpl: Runner = {\n  execute(n: number): number { return n + 1; }\n};\nexport function joinPaths(a: string, b: string): string {\n  return resolve(a, b);\n}\nexport function wrapPromise(): Promise<number> {\n  return new Promise((resolve) => resolve(42));\n}\nexport function dedupItems(xs: string[]): boolean {\n  const seen = new Set<string>();\n  return seen.has(xs[0]);\n}\n")
+
+        assert run_index(root, [], false) is .Ok(_)
+        let loaded = load_binary_graph("$root/.spannercg-blood/graph.bcg")
+        assert loaded is .Ok(_)
+        let edge_triples: Vec<(str, str, u8)> = []
+        if loaded is .Ok(gd) {
+            for ei in 0..gd.edges.len() {
+                let e = gd.edges[ei]
+                edge_triples.push((gd.nodes[e.src_idx.to_u64()].name.clone(), gd.nodes[e.dst_idx.to_u64()].name.clone(), e.kind_code))
+            }
+        }
+        p_rm_rf(root)
+
+        let sp = verify.spec<ScopeAndImportSoundnessModel, ScopeLeverState, ScopeLeverAct>(ScopeAndImportSoundnessModel {})
+        let space = sp.explore(.{ name: "scope_import_soundness", deadlock: false })
+        let sut = ScopeLeverSut {
+            edges: edge_triples,
+            state: ScopeLeverState { pos_mask: 0u8, neg_mask: 0u8, ext_pkg_fp: false, shadow_fp: false, builtin_fp: false },
+        }
+        sp.conform(space, mut sut, .{ name: "scope_import_soundness" })
+
+        let m1 = verify.spec<ScopeAndImportSoundnessModel, ScopeLeverState, ScopeLeverAct>(
+            ScopeAndImportSoundnessModel { bug_link_ext_pkg: true }
+        ).try_explore(.{ name: "mutant_ext_pkg", deadlock: false }).verdict
+        let m2 = verify.spec<ScopeAndImportSoundnessModel, ScopeLeverState, ScopeLeverAct>(
+            ScopeAndImportSoundnessModel { bug_link_shadowed_param: true }
+        ).try_explore(.{ name: "mutant_shadow_param", deadlock: false }).verdict
+        let m3 = verify.spec<ScopeAndImportSoundnessModel, ScopeLeverState, ScopeLeverAct>(
+            ScopeAndImportSoundnessModel { bug_link_builtin_receiver: true }
+        ).try_explore(.{ name: "mutant_builtin_recv", deadlock: false }).verdict
+        verify.assert_all_break([
+            verify.breaks("link_ext_pkg", m1, .{ op: .Some("ext_pkg_isolation") }),
+            verify.breaks("link_shadowed_param", m2, .{ op: .Some("lexical_param_shadow") }),
+            verify.breaks("link_builtin_receiver", m3, .{ op: .Some("builtin_receiver_isolation") }),
+        ])
+    }
+}

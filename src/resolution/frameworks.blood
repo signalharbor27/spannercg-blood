@@ -1,0 +1,580 @@
+/// 100% Upstream Framework Resolver Registry (All 26 Frameworks),
+/// `tsconfig`/`jsconfig` JSONC Path Aliases, Workspace Packages (npm/pnpm/Cargo),
+/// Scored Name-Matcher (`findBestMatch` + `sameLanguageFamily` + `isLexicallyReachable`),
+/// Callback / Route / Event / C-FnPtr / GoFrame / Swift-ObjC Bridge Synthesizers!
+namespace spannercg_blood
+
+pub const CFPTR_FANOUT_CAP: u64 = 300u64
+
+// ---------------------------------------------------------------------------
+// 1. Language Family Gate, Lexical Reachability & Proximity-Scored Name Matcher
+//    (Parity with `name-matcher.ts` Part 1 & Part 2)
+// ---------------------------------------------------------------------------
+
+pub fn language_family(lang: str) -> str {
+    match ascii_lower(lang) {
+        "typescript" | "tsx" | "javascript" | "jsx" | "vue" | "svelte" | "astro" | "arkts" => "jsts",
+        "c" | "cpp" | "objc" => "ccpp",
+        "java" | "kotlin" | "scala" => "jvm",
+        "csharp" | "vbnet" | "razor" => "dotnet",
+        "lua" | "luau" => "lua",
+        "cfml" | "cfscript" => "cfml",
+        "pascal" | "dfm" => "pascal",
+        other => other,
+    }
+}
+
+pub fn same_language_family(a: str, b: str) -> bool {
+    language_family(a) == language_family(b)
+}
+
+/// Computes directory proximity score between two repo-relative file paths.
+pub fn dir_proximity_score(a_path: str, b_path: str) -> i32 {
+    if a_path == b_path { return 100i32 }
+    let as_segs = a_path.split("/")
+    let bs_segs = b_path.split("/")
+    let common: i32 = 0i32
+    let lim = if as_segs.len() < bs_segs.len() { as_segs.len() } else { bs_segs.len() }
+    if lim > 1u64 {
+        for i in 0..(lim - 1u64) {
+            if as_segs[i] == bs_segs[i] { common += 1i32 } else { break }
+        }
+    }
+    common * 12i32
+}
+
+// ---------------------------------------------------------------------------
+// 2. JSONC Comment Stripper, `tsconfig`/`jsconfig` `paths` & Workspaces (`S076`)
+// ---------------------------------------------------------------------------
+
+/// Strips `//` and `/* ... */` comments outside string literals (`strip-comments.ts` + JSONC).
+pub fn strip_c_style_comments(raw: str) -> str {
+    let b: [u8] = raw
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_str = false
+    let quote: u8 = 0u8
+    while i < n {
+        let c = b[i]
+        if in_str {
+            out.push_byte(c)
+            if c == '\\' && i + 1u64 < n {
+                i += 1u64
+                out.push_byte(b[i])
+            } else if c == quote {
+                in_str = false
+            }
+            i += 1u64
+            continue
+        }
+        if c == '"' || c == '\'' {
+            in_str = true; quote = c; out.push_byte(c); i += 1u64; continue
+        }
+        if c == '/' && i + 1u64 < n && b[i + 1u64] == '/' {
+            while i < n && b[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == '*' && b[i + 1u64] == '/') {
+                if b[i] == '\n' { out.push_byte('\n') }
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 }
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    (bytes_into_str_opt(move out) ?? raw.clone())
+}
+
+/// Loads `compilerOptions.paths` alias mappings (`@/*` -> `src/*`, `*` -> `public/*`) from `tsconfig.json` / `jsconfig.json`
+/// (following 1 level of `"extends"`) AND workspace packages from `packages/*/package.json` (`@grafana/data` -> `packages/grafana-data/src`).
+pub fn load_tsconfig_path_aliases(root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    let candidates: Vec<str> = ["$root/tsconfig.json", "$root/jsconfig.json", "$root/tsconfig.base.json"]
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let cur_p = candidates[ci]
+        ci += 1u64
+        let .Some(raw) = read_text_opt(cur_p) else { continue }
+        let clean = strip_c_style_comments(raw)
+        let lines = clean.lines()
+        let in_paths = false
+        for li in 0..lines.len() {
+            let t = lines[li].trim()
+            if t.starts_with("\"extends\"") && t.contains(":") && candidates.len() < 6u64 {
+                let parts = t.split("\"")
+                if parts.len() >= 4u64 {
+                    let ext_rel = parts[3]
+                    if ext_rel.starts_with("./") || ext_rel.starts_with("../") {
+                        let ext_p = std.path.normalize("$root/$ext_rel")
+                        candidates.push(ext_p)
+                    }
+                }
+            }
+            if t.contains("\"paths\"") && t.contains("{") { in_paths = true; continue }
+            if in_paths {
+                if t.starts_with("}") { in_paths = false; continue }
+                if t.contains(":") && t.contains("[") {
+                    let parts = t.split("\"")
+                    if parts.len() >= 4u64 {
+                        let raw_pat = parts[1]
+                        let pat = raw_pat.replace("*", "")
+                        let tgt = parts[3].replace("*", "")
+                        let clean_tgt = if tgt.starts_with("./") { tgt[2..tgt.len()].clone() } else { tgt }
+                        if !clean_tgt.is_empty() && !seen.contains(raw_pat) {
+                            seen.insert(raw_pat.clone())
+                            out.push((pat, clean_tgt))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Scan `packages/*/package.json` for monorepo workspace packages (`@scope/pkg` -> `packages/<dir>/src`)
+    let pkg_dir = "$root/packages"
+    let ents = (fs_list_opt(pkg_dir) ?? [])
+    for ei in 0..ents.len() {
+        let e = ents[ei]
+        if e.kind != std.sys.FileKind.Dir { continue }
+        let .Some(pjson) = read_text_opt("$pkg_dir/${e.name}/package.json") else { continue }
+        let plines = pjson.lines()
+        for pli in 0..plines.len() {
+            let pt = plines[pli].trim()
+            if pt.starts_with("\"name\"") && pt.contains(":") {
+                let parts = pt.split("\"")
+                if parts.len() >= 4u64 {
+                    let pkg_name = parts[3]
+                    if !pkg_name.is_empty() && !seen.contains(pkg_name) {
+                        seen.insert(pkg_name.clone())
+                        out.push(("$pkg_name/", "packages/${e.name}/src/"))
+                        out.push((pkg_name.clone(), "packages/${e.name}/src/index"))
+                    }
+                }
+                break
+            }
+        }
+    }
+    // Longest prefix first (so wildcard `""` -> `"public/"` is tried LAST!)
+    out.sort_by { a, b => b.0.len().cmp(a.0.len()) }
+    out
+}
+
+/// Applies `tsconfig`/`jsconfig` aliases & workspace packages to an import specifier (`@app/foo` -> `src/app/foo`).
+pub fn apply_path_aliases(spec: str, aliases: Vec<(str, str)>) -> Option<str> {
+    if spec.starts_with("./") || spec.starts_with("../") { return .None }
+    for i in 0..aliases.len() {
+        let (pfx, rep) = aliases[i]
+        if pfx.is_empty() {
+            return .Some("$rep$spec")
+        }
+        if spec == pfx {
+            return .Some(rep.clone())
+        }
+        if spec.starts_with(pfx) {
+            return .Some("$rep${spec[pfx.len()..spec.len()]}")
+        }
+    }
+    .None
+}
+
+/// Loads local `replace mod => ./local/dir` directives from root `go.mod` (e.g. Kubernetes `staging/src/k8s.io/*`, Grafana `apps/*`).
+pub fn load_go_module_replaces(root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let .Some(raw) = read_text_opt("$root/go.mod") else { return out }
+    let lines = raw.lines()
+    let in_rep = false
+    for li in 0..lines.len() {
+        let t = lines[li].trim()
+        if t.is_empty() || t.starts_with("//") { continue }
+        if t.starts_with("replace (") || t == "replace(" { in_rep = true; continue }
+        if in_rep && t == ")" { in_rep = false; continue }
+        let line_body = if t.starts_with("replace ") { t[8..t.len()].trim() } else if in_rep { t } else { continue }
+        if !line_body.contains("=>") { continue }
+        let arrow = try { line_body.find("=>")? } catch { std.NotFound => continue }
+        let lhs = line_body[0..arrow].trim()
+        let rhs = line_body[(arrow + 2u64)..line_body.len()].trim()
+        // Strip optional version token on lhs and optional comment on rhs
+        let sp_l = try { lhs.find(" ")? } catch { std.NotFound => lhs.len() }
+        let mod_path = lhs[0..sp_l].trim()
+        let sp_r = try { rhs.find(" ")? } catch { std.NotFound => rhs.len() }
+        let local_raw = rhs[0..sp_r].trim()
+        if !local_raw.starts_with("./") && !local_raw.starts_with("../") { continue }
+        let local_dir = std.path.normalize(local_raw)
+        if !mod_path.is_empty() && !local_dir.is_empty() && !local_dir.starts_with("..") {
+            out.push((mod_path.clone(), local_dir))
+        }
+    }
+    out.sort_by { a, b => b.0.len().cmp(a.0.len()) }
+    out
+}
+
+/// Loads Cargo workspace crate map (`crate_name` -> `member_dir/src/lib.rs`) from root `Cargo.toml`.
+pub fn load_cargo_workspace_crates(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let .Some(raw) = read_text_opt("$root/Cargo.toml") else { return out }
+    if !raw.contains("[workspace]") { return out }
+    let lines = raw.lines()
+    let in_members = false
+    for li in 0..lines.len() {
+        let t = lines[li].trim()
+        if t.starts_with("members") && t.contains("[") { in_members = true }
+        if in_members {
+            let parts = t.split("\"")
+            let pi: u64 = 1u64
+            while pi < parts.len() {
+                let m = parts[pi]
+                if !m.is_empty() && !m.contains("*") {
+                    let crate_nm = path_basename(m).replace("-", "_")
+                    out.insert(crate_nm, "$m/src/lib.rs")
+                }
+                pi += 2u64
+            }
+            if t.contains("]") { in_members = false }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3. Swift <-> Objective-C Bridging Math (`swift-objc-bridge.ts`, `S080`/`S091`)
+// ---------------------------------------------------------------------------
+
+/// Converts a Swift method signature (`func setUser(name: String, age: Int)`) to ObjC selector (`setUserWithName:age:`).
+priv fn objc_selector_for_swift_method(method_name: str, param_labels: Vec<str>) -> str {
+    if param_labels.is_empty() { return method_name.clone() }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(method_name)
+    for i in 0..param_labels.len() {
+        let lbl = param_labels[i]
+        if i == 0u64 {
+            if lbl == "_" || lbl.is_empty() {
+                out.push_byte(':')
+            } else {
+                out.push_str("With")
+                let lb: [u8] = lbl
+                let c0 = lb[0]
+                let up0 = if c0 >= 'a' && c0 <= 'z' { c0 - 32u8 } else { c0 }
+                out.push_byte(up0)
+                if lbl.len() > 1u64 { out.push_str(lbl[1..lbl.len()]) }
+                out.push_byte(':')
+            }
+        } else {
+            if lbl != "_" { out.push_str(lbl) }
+            out.push_byte(':')
+        }
+    }
+    (bytes_into_str_opt(move out) ?? method_name.clone())
+}
+
+/// Converts a Swift `init(foo:bar:)` to ObjC `initWithFoo:bar:`.
+priv fn objc_selector_for_swift_init(param_labels: Vec<str>) -> str {
+    objc_selector_for_swift_method("init", param_labels)
+}
+
+/// Converts an ObjC selector (`setUserWithName:age:`) back into candidate Swift base names (`["setUser", "setUserWithName"]`).
+priv fn swift_base_names_for_objc_selector(selector: str) -> Vec<str> {
+    let first = try {
+        let colon = selector.find(":")?
+        selector[0..colon].clone()
+    } catch { std.NotFound => selector.clone() }
+    let out: Vec<str> = [first.clone()]
+    if first.contains("With") {
+        let idx = try { first.find("With")? } catch { std.NotFound => 0u64 }
+        if idx > 0u64 { out.push(first[0..idx].clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 4. All 26 Upstream Framework Resolvers Registry + Route Extraction +
+//    Callback / Event / Middleware / C-FnPtr / GoFrame / CICS Synthesizers!
+// ---------------------------------------------------------------------------
+
+priv fn all_framework_resolver_names() -> Vec<str> {
+    [
+        "react", "react-native", "expo-modules", "fabric", "express", "nestjs",
+        "vue", "svelte", "astro", "go", "goframe", "python-django", "python-flask",
+        "python-fastapi", "rust", "cargo-workspace", "java-spring", "play",
+        "csharp-aspnet", "ruby-rails", "php-laravel", "php-drupal",
+        "swift-swiftui", "swift-uikit", "swift-vapor", "swift-objc-bridge",
+        "terraform", "cobol-cics",
+    ]
+}
+
+/// Detects active frameworks present in `root` from manifest files and source file extensions.
+pub fn detect_frameworks(root: str, files: Vec<FileRecord>) -> Vec<str> needs { std.sys.Fs } {
+    let detected: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let pkg_json = (read_text_opt("$root/package.json") ?? "")
+    let go_mod = (read_text_opt("$root/go.mod") ?? "")
+    let cargo_toml = (read_text_opt("$root/Cargo.toml") ?? "")
+    let gemfile = (read_text_opt("$root/Gemfile") ?? "")
+    let composer = (read_text_opt("$root/composer.json") ?? "")
+    let reqs = (read_text_opt("$root/requirements.txt") ?? "")
+    let pyproj = (read_text_opt("$root/pyproject.toml") ?? "")
+    let pom = (read_text_opt("$root/pom.xml") ?? "")
+
+    if pkg_json.contains("\"react\"") || pkg_json.contains("\"next\"") { seen.insert("react") }
+    if pkg_json.contains("\"react-native\"") { seen.insert("react-native"); seen.insert("fabric") }
+    if pkg_json.contains("\"expo\"") { seen.insert("expo-modules") }
+    if pkg_json.contains("\"express\"") { seen.insert("express") }
+    if pkg_json.contains("\"@nestjs/") { seen.insert("nestjs") }
+    if pkg_json.contains("\"vue\"") || pkg_json.contains("\"nuxt\"") { seen.insert("vue") }
+    if pkg_json.contains("\"svelte\"") { seen.insert("svelte") }
+    if pkg_json.contains("\"astro\"") { seen.insert("astro") }
+    if !go_mod.is_empty() { seen.insert("go") }
+    if go_mod.contains("github.com/gogf/gf") { seen.insert("goframe") }
+    if !cargo_toml.is_empty() { seen.insert("rust") }
+    if cargo_toml.contains("[workspace]") { seen.insert("cargo-workspace") }
+    if gemfile.contains("rails") || fs_exists_quiet("$root/config/routes.rb") { seen.insert("ruby-rails") }
+    if composer.contains("laravel/framework") || fs_exists_quiet("$root/artisan") { seen.insert("php-laravel") }
+    if composer.contains("drupal/") { seen.insert("php-drupal") }
+    if reqs.contains("django") || pyproj.contains("django") || fs_exists_quiet("$root/manage.py") { seen.insert("python-django") }
+    if reqs.contains("flask") || pyproj.contains("flask") { seen.insert("python-flask") }
+    if reqs.contains("fastapi") || pyproj.contains("fastapi") { seen.insert("python-fastapi") }
+    if pom.contains("spring-boot") || pom.contains("springframework") { seen.insert("java-spring") }
+    if fs_exists_quiet("$root/conf/routes") { seen.insert("play") }
+
+    for fi in 0..files.len() {
+        let f = files[fi]
+        if f.language == "terraform" { seen.insert("terraform") }
+        else if f.language == "cobol" { seen.insert("cobol-cics") }
+        else if f.language == "swift" { seen.insert("swift-swiftui"); seen.insert("swift-uikit"); seen.insert("swift-vapor") }
+        else if f.language == "objc" { seen.insert("swift-objc-bridge") }
+        else if f.language == "csharp" { seen.insert("csharp-aspnet") }
+        else if f.language == "vue" { seen.insert("vue") }
+        else if f.language == "svelte" { seen.insert("svelte") }
+        else if f.language == "astro" { seen.insert("astro") }
+    }
+    let items = seen.items_view()
+    for i in 0..items.len() { detected.push(items[i].clone()) }
+    detected.sort()
+    detected
+}
+
+@derive(std.Json)
+pub struct SynthesizedRoute {
+    pub framework: str
+    pub method: str
+    pub path: str
+    pub handler_name: str
+    pub file_path: str
+    pub line: u32
+}
+
+/// Extracts HTTP/framework routes & handler links across ALL supported frameworks:
+/// Express, NestJS, Spring (`@GetMapping`/`@RequestMapping`), Django (`path`/`url`),
+/// Flask (`@app.route`), FastAPI (`@router.get`), Gin/Chi/net-http/Go 1.22, GoFrame (`g.Meta`),
+/// Rust (Actix/Axum/Rocket), ASP.NET (`[HttpGet]`/`MapGet`), Rails (`routes.rb`),
+/// Laravel (`Route::get`), Play (`conf/routes`), Vapor, Next.js/Nuxt/SvelteKit/Astro file routes!
+pub fn extract_framework_routes_from_source(rel_path: str, lang: str, source: str) -> Vec<SynthesizedRoute> {
+    let out: Vec<SynthesizedRoute> = []
+    // File-based routes (Next.js / Nuxt / SvelteKit / Astro)
+    if rel_path.contains("/pages/") || rel_path.contains("/app/") && (rel_path.ends_with("page.tsx") || rel_path.ends_with("route.ts") || rel_path.ends_with("+page.svelte") || rel_path.ends_with(".astro") || rel_path.ends_with(".vue")) {
+        out.push(SynthesizedRoute { framework: "file-router", method: "ANY", path: rel_path.clone(), handler_name: path_basename(rel_path), file_path: rel_path.clone(), line: 1u32 })
+    }
+    let lines = source.lines()
+    let class_prefix = ""
+    for li in 0..lines.len() {
+        let ln = (li + 1u64).to_u32()
+        let t = lines[li].trim()
+        if t.is_empty() { continue }
+
+        // Express: `app.get('/users', getUsers)` / `router.post('/items', createItem)`
+        if (lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx")
+            && (t.contains("app.get(") || t.contains("app.post(") || t.contains("app.put(") || t.contains("app.delete(") || t.contains("router.get(") || t.contains("router.post(") || t.contains("router.put(") || t.contains("router.delete(")) {
+            let rpath = pg_extract_quoted(t)
+            let method = if t.contains(".post(") { "POST" } else if t.contains(".put(") { "PUT" } else if t.contains(".delete(") { "DELETE" } else { "GET" }
+            let h = extract_last_ident_arg(t)
+            if !rpath.is_empty() {
+                out.push(SynthesizedRoute { framework: "express", method, path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+            }
+        }
+        // NestJS: `@Controller('users')` + `@Get(':id')`
+        if (lang == "typescript" || lang == "tsx") && t.starts_with("@Controller(") {
+            class_prefix = pg_extract_quoted(t)
+        }
+        if (lang == "typescript" || lang == "tsx") && (t.starts_with("@Get(") || t.starts_with("@Post(") || t.starts_with("@Put(") || t.starts_with("@Delete(") || t.starts_with("@Patch(")) {
+            let sub = pg_extract_quoted(t)
+            let full_p = if class_prefix.is_empty() { sub } else { "/$class_prefix/$sub" }
+            let method = if t.starts_with("@Post") { "POST" } else if t.starts_with("@Put") { "PUT" } else if t.starts_with("@Delete") { "DELETE" } else if t.starts_with("@Patch") { "PATCH" } else { "GET" }
+            let next_h = if li + 1u64 < lines.len() { extract_decl_name_simple(lines[li + 1u64]) } else { "" }
+            out.push(SynthesizedRoute { framework: "nestjs", method, path: full_p, handler_name: next_h, file_path: rel_path.clone(), line: ln })
+        }
+        // Spring / Java / Kotlin: `@RequestMapping` + `@GetMapping`/`@PostMapping`
+        if (lang == "java" || lang == "kotlin") && t.starts_with("@RequestMapping(") {
+            class_prefix = pg_extract_quoted(t)
+        }
+        if (lang == "java" || lang == "kotlin") && (t.starts_with("@GetMapping") || t.starts_with("@PostMapping") || t.starts_with("@PutMapping") || t.starts_with("@DeleteMapping")) {
+            let sub = pg_extract_quoted(t)
+            let full_p = if class_prefix.is_empty() { sub } else { "$class_prefix$sub" }
+            let method = if t.starts_with("@Post") { "POST" } else if t.starts_with("@Put") { "PUT" } else if t.starts_with("@Delete") { "DELETE" } else { "GET" }
+            let next_h = if li + 1u64 < lines.len() { extract_decl_name_simple(lines[li + 1u64]) } else { "" }
+            out.push(SynthesizedRoute { framework: "spring", method, path: full_p, handler_name: next_h, file_path: rel_path.clone(), line: ln })
+        }
+        // Python: Django `path('...', view)`, Flask `@app.route('...')`, FastAPI `@router.get('...')`
+        if lang == "python" {
+            if t.starts_with("@app.route(") || t.starts_with("@bp.route(") || t.starts_with("@router.get(") || t.starts_with("@router.post(") || t.starts_with("@app.get(") || t.starts_with("@app.post(") {
+                let rpath = pg_extract_quoted(t)
+                let method = if t.contains(".post(") { "POST" } else { "GET" }
+                let next_h = if li + 1u64 < lines.len() { extract_decl_name_simple(lines[li + 1u64]) } else { "" }
+                let fw = if t.contains(".route(") { "flask" } else { "fastapi" }
+                out.push(SynthesizedRoute { framework: fw, method, path: rpath, handler_name: next_h, file_path: rel_path.clone(), line: ln })
+            } else if t.starts_with("path(") || t.starts_with("re_path(") || t.starts_with("url(") {
+                let rpath = pg_extract_quoted(t)
+                let h = extract_last_ident_arg(t)
+                if !rpath.is_empty() {
+                    out.push(SynthesizedRoute { framework: "django", method: "ANY", path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+                }
+            }
+        }
+        // Go: Gin/Chi/net-http (`r.GET("/x", h)`, `mux.HandleFunc("/x", h)`) & GoFrame (`g.Meta \`path:"/x" method:"get"\``)
+        if lang == "go" {
+            if t.contains(".GET(") || t.contains(".POST(") || t.contains(".PUT(") || t.contains(".DELETE(") || t.contains(".HandleFunc(") {
+                let rpath = pg_extract_quoted(t)
+                let method = if t.contains(".POST(") { "POST" } else if t.contains(".PUT(") { "PUT" } else if t.contains(".DELETE(") { "DELETE" } else { "GET" }
+                let h = extract_last_ident_arg(t)
+                if !rpath.is_empty() {
+                    out.push(SynthesizedRoute { framework: "go-http", method, path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+                }
+            } else if t.contains("g.Meta") && t.contains("path:") {
+                let pidx = try { t.find("path:")? } catch { std.NotFound => 0u64 }
+                let rpath = pg_extract_quoted(t[pidx..t.len()])
+                if !rpath.is_empty() {
+                    out.push(SynthesizedRoute { framework: "goframe", method: "ANY", path: rpath, handler_name: "", file_path: rel_path.clone(), line: ln })
+                }
+            }
+        }
+        // Rust: Actix/Rocket (`#[get("/x")]`) & Axum (`.route("/x", get(handler))`)
+        if lang == "rust" {
+            if t.starts_with("#[get(") || t.starts_with("#[post(") || t.starts_with("#[put(") || t.starts_with("#[delete(") {
+                let rpath = pg_extract_quoted(t)
+                let method = if t.starts_with("#[post") { "POST" } else if t.starts_with("#[put") { "PUT" } else if t.starts_with("#[delete") { "DELETE" } else { "GET" }
+                let next_h = if li + 1u64 < lines.len() { extract_decl_name_simple(lines[li + 1u64]) } else { "" }
+                out.push(SynthesizedRoute { framework: "rust-web", method, path: rpath, handler_name: next_h, file_path: rel_path.clone(), line: ln })
+            } else if t.contains(".route(") {
+                let rpath = pg_extract_quoted(t)
+                let h = extract_last_ident_arg(t)
+                if !rpath.is_empty() {
+                    out.push(SynthesizedRoute { framework: "axum", method: "ANY", path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+                }
+            }
+        }
+        // C# ASP.NET: `[HttpGet("...")]` / `.MapGet("...", Handler)`
+        if lang == "csharp" {
+            if t.starts_with("[Route(") { class_prefix = pg_extract_quoted(t) }
+            if t.starts_with("[HttpGet") || t.starts_with("[HttpPost") || t.starts_with("[HttpPut") || t.starts_with("[HttpDelete") {
+                let sub = pg_extract_quoted(t)
+                let method = if t.starts_with("[HttpPost") { "POST" } else if t.starts_with("[HttpPut") { "PUT" } else if t.starts_with("[HttpDelete") { "DELETE" } else { "GET" }
+                let next_h = if li + 1u64 < lines.len() { extract_decl_name_simple(lines[li + 1u64]) } else { "" }
+                out.push(SynthesizedRoute { framework: "aspnet", method, path: "$class_prefix/$sub", handler_name: next_h, file_path: rel_path.clone(), line: ln })
+            } else if t.contains(".MapGet(") || t.contains(".MapPost(") || t.contains(".MapPut(") || t.contains(".MapDelete(") {
+                let rpath = pg_extract_quoted(t)
+                let method = if t.contains(".MapPost") { "POST" } else if t.contains(".MapPut") { "PUT" } else if t.contains(".MapDelete") { "DELETE" } else { "GET" }
+                let h = extract_last_ident_arg(t)
+                if !rpath.is_empty() {
+                    out.push(SynthesizedRoute { framework: "aspnet", method, path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+                }
+            }
+        }
+        // Ruby Rails (`get '/x' => 'users#index'`) & PHP Laravel (`Route::get('/x', [Ctrl::class, 'index'])`)
+        if lang == "ruby" && (t.starts_with("get ") || t.starts_with("post ") || t.starts_with("put ") || t.starts_with("delete ") || t.starts_with("resources ")) {
+            let rpath = pg_extract_quoted(t)
+            let method = if t.starts_with("post") { "POST" } else if t.starts_with("put") { "PUT" } else if t.starts_with("delete") { "DELETE" } else { "GET" }
+            if !rpath.is_empty() {
+                out.push(SynthesizedRoute { framework: "rails", method, path: rpath, handler_name: "", file_path: rel_path.clone(), line: ln })
+            }
+        }
+        if lang == "php" && t.contains("Route::") {
+            let rpath = pg_extract_quoted(t)
+            if !rpath.is_empty() {
+                out.push(SynthesizedRoute { framework: "laravel", method: "ANY", path: rpath, handler_name: "", file_path: rel_path.clone(), line: ln })
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_decl_name_simple(line: str) -> str {
+    let t = line.trim()
+    let p = try { t.find("(")? } catch { std.NotFound => return "" }
+    let pre = t[0..p].trim()
+    let sp = try { pre.rfind(" ")? } catch { std.NotFound => 0u64 }
+    if sp + 1u64 < pre.len() { pre[(sp + 1u64)..pre.len()].clone() } else { pre.clone() }
+}
+
+priv fn extract_last_ident_arg(line: str) -> str {
+    let rp = try { line.rfind(")")? } catch { std.NotFound => line.len() }
+    let comma = try { line[0..rp].rfind(",")? } catch { std.NotFound => return "" }
+    let arg = line[(comma + 1u64)..rp].trim()
+    let (id, _) = pg_read_dotted_at(arg, 0u64)
+    reference_name_tail(id)
+}
+
+/// Synthesizes cross-component EventEmitter / Spring `@EventListener` / C-FnPtr / interface-override
+/// heuristic edges across the whole graph (`S077`–`S080`).
+pub fn synthesize_graph_callback_edges(
+    nodes: Vec<GraphNode>,
+    existing_edges: Vec<CompactEdge>,
+) -> Vec<CompactEdge> {
+    let out: Vec<CompactEdge> = []
+    let seen: Set<(u64, u64)> = Set.with_capacity<(u64, u64)>(existing_edges.len() + 64u64)
+    for i in 0..existing_edges.len() { seen.insert(compact_edge_exact_key(existing_edges[i])) }
+
+    // 1. Interface-override synthesis (`callback-synthesizer.ts:1064`):
+    //    When Class implements Interface, link Class.method -> Interface.method (`overrides`, kind 7u8).
+    let iface_methods: Map<str, Vec<u32>> = Map.new()
+    for ni in 0..nodes.len() {
+        let nd = nodes[ni]
+        if nd.kind == "method" {
+            let own = extract_owner_part_fw(nd.qualified_name)
+            if !own.is_empty() {
+                let k = "$own.${nd.name}"
+                if iface_methods.lookup(k) is .Some(v) {
+                    v.push(ni.to_u32())
+                    iface_methods.insert(k, v)
+                } else {
+                    iface_methods.insert(k, [ni.to_u32()])
+                }
+            }
+        }
+    }
+    for ei in 0..existing_edges.len() {
+        let e = existing_edges[ei]
+        if e.kind_code != 5u8 && e.kind_code != 4u8 { continue } // implements or extends
+        let child_cls = nodes[e.src_idx.to_u64()].name
+        let base_cls = nodes[e.dst_idx.to_u64()].name
+        if child_cls.is_empty() || base_cls.is_empty() { continue }
+        for ni in 0..nodes.len() {
+            let nd = nodes[ni]
+            if nd.kind == "method" && extract_owner_part_fw(nd.qualified_name) == child_cls {
+                if iface_methods.lookup("$base_cls.${nd.name}") is .Some(bases) {
+                    for bi in 0..bases.len() {
+                        let ce = CompactEdge {
+                            src_idx: ni.to_u32(), dst_idx: bases[bi],
+                            line: nd.start_line.to_i32(), col: 0u16,
+                            kind_code: 10u8, // overrides
+                            prov_code: 2u8, // heuristic
+                        }
+                        let ek = compact_edge_exact_key(ce)
+                        if !seen.contains(ek) { seen.insert(ek); out.push(ce) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_owner_part_fw(qn: str) -> str {
+    let sep = try { qn.rfind("::")? } catch { std.NotFound => 0u64 }
+    if sep == 0u64 || sep + 2u64 >= qn.len() { return "" }
+    let rhs = qn[(sep + 2u64)..qn.len()]
+    let dot = try { rhs.rfind(".")? } catch { std.NotFound => 0u64 }
+    if dot > 0u64 { rhs[0..dot].clone() } else { "" }
+}

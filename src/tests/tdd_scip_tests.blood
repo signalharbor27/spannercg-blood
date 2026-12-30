@@ -1,0 +1,280 @@
+/// 1:1 TDD port of SpannerCG SCIP contract tests:
+/// - `scip-adapter.test.ts` (descriptor parser incl. Rust `impl#[Store]put().`, field-8 vs legacy field-1 ranges,
+///   unknown length-delimited field skip, multi-input override order, Rust `impl` binding, `extends`/`overrides`,
+///   SCIP partition keeping `imports`, determinism & idempotency)
+/// - `scip-sync.test.ts` (golden oracle `sync --scip` == fresh `index --scip`, suffix coverage with underscores!)
+namespace spannercg_blood
+
+// Helper to build a single_line_range (field 8) SCIP occurrence (current encoding)
+priv fn pb_occ_field8(line: u64, symbol: str, roles: u32, extra_field11: bool) -> Vec<u8> {
+    let rng = std.bytes.Bytes.new()
+    pb_push_tag(mut rng, 1u32, 0u8); pb_push_varint(mut rng, line)
+    pb_push_tag(mut rng, 2u32, 0u8); pb_push_varint(mut rng, 0u64)
+    pb_push_tag(mut rng, 3u32, 0u8); pb_push_varint(mut rng, 5u64)
+
+    let occ = std.bytes.Bytes.new()
+    pb_push_bytes(mut occ, 8u32, rng.view_of())
+    if extra_field11 {
+        // Unknown multi_line_enclosing_range (field 11) — must skip without desyncing!
+        let enc = std.bytes.Bytes.new()
+        pb_push_tag(mut enc, 1u32, 0u8); pb_push_varint(mut enc, 34u64)
+        pb_push_tag(mut enc, 2u32, 0u8); pb_push_varint(mut enc, 21u64)
+        pb_push_tag(mut enc, 3u32, 0u8); pb_push_varint(mut enc, 35u64)
+        pb_push_bytes(mut occ, 11u32, enc.view_of())
+    }
+    let sb: [u8] = symbol
+    pb_push_bytes(mut occ, 2u32, sb)
+    if roles != 0u32 {
+        pb_push_tag(mut occ, 3u32, 0u8); pb_push_varint(mut occ, roles.to_u64())
+    }
+    std.bytes.Bytes.into_vec(move occ)
+}
+
+priv fn pb_wrap_doc(rel_path: str, occ_blobs: Vec<Vec<u8>>) -> Vec<u8> {
+    let doc = std.bytes.Bytes.new()
+    let rb: [u8] = rel_path
+    pb_push_bytes(mut doc, 1u32, rb)
+    for i in 0..occ_blobs.len() { pb_push_bytes(mut doc, 2u32, occ_blobs[i].view_of()) }
+    let idx = std.bytes.Bytes.new()
+    pb_push_bytes(mut idx, 2u32, doc.view_of())
+    std.bytes.Bytes.into_vec(move idx)
+}
+
+// ---------------------------------------------------------------------------
+// 1. `scip-adapter.test.ts` — `parseSymbolName` 1:1
+// ---------------------------------------------------------------------------
+
+test "tdd/scip: parse_scip_symbol_name handles Rust impl blocks, backticks, locals, and empty methods" {
+    assert(parse_scip_symbol_name("okhttp3/Route#equals().") == ("equals", "method"))
+    assert(parse_scip_symbol_name("okhttp3/Route#") == ("Route", "type"))
+    assert(parse_scip_symbol_name("okhttp3/internal/threadName.") == ("threadName", "term"))
+    // Rust impl#[Store]put(). descriptors from scip-adapter.test.ts!
+    assert(parse_scip_symbol_name("rust-analyzer cargo demo 0.1.0 impl#[Store]put().") == ("put", "method"))
+    assert(parse_scip_symbol_name("rust-analyzer cargo demo 0.1.0 impl#[`Wrap<T>`]get().") == ("get", "method"))
+    assert(parse_scip_symbol_name("rust-analyzer cargo demo 0.1.0 impl#[Store][Named]name().") == ("name", "method"))
+    assert(parse_scip_symbol_name("rust-analyzer cargo demo 0.1.0 run().") == ("run", "method"))
+    assert(parse_scip_symbol_name("pkg/`a]b`().") == ("a]b", "method"))
+    assert(parse_scip_symbol_name("pkg/`weird name`().") == ("weird name", "method"))
+    // Rejects locals, packages, and empty method names
+    assert(parse_scip_symbol_name("impl#[Store]().") == ("", ""))
+    assert(parse_scip_symbol_name("local 4") == ("", ""))
+    assert(parse_scip_symbol_name("okhttp3/") == ("", ""))
+}
+
+// ---------------------------------------------------------------------------
+// 2. `scip-adapter.test.ts` — Wire Decoding (field 8, legacy field 1, unknown field 11)
+// ---------------------------------------------------------------------------
+
+test "tdd/scip: wire decoder handles field-8 ranges, legacy packed ranges, and unknown field 11 without desync" {
+    let sym_greet = "scip-typescript npm test 1.0.0 `a.ts`/greet()."
+    let sym_base = "scip-typescript npm test 1.0.0 `a.ts`/Base#"
+
+    // Current field-8 encoding WITH unknown field 11 (`multi_line_enclosing_range`)
+    let o1 = pb_occ_field8(3u64, sym_greet, 0u32, true)
+    let o2 = pb_occ_field8(5u64, sym_base, 1u32, false)
+    let blob8 = pb_wrap_doc("x.ts", [o1, o2])
+    let slices = index_scip_boundaries(blob8.view_of())
+    assert(slices.len() == 1u64 && slices[0].rel_path == "x.ts")
+    let doc8 = decode_scip_document(blob8.view_of(), slices[0].start, slices[0].end)
+    assert(doc8.occurrences.len() == 2u64)
+    assert(doc8.occurrences[0].line == 3i32 && doc8.occurrences[0].symbol == sym_greet && doc8.occurrences[0].roles == 0u32)
+    assert(doc8.occurrences[1].line == 5i32 && doc8.occurrences[1].symbol == sym_base && doc8.occurrences[1].roles == 1u32)
+
+    // Legacy field-1 packed encoding (`encode_scip_index`) decodes identically!
+    let blob1 = encode_scip_index([
+        ScipDocument {
+            relative_path: "x.ts",
+            occurrences: [
+                ScipOccurrence { line: 3i32, symbol: sym_greet.clone(), roles: 0u32 },
+                ScipOccurrence { line: 5i32, symbol: sym_base.clone(), roles: 1u32 },
+            ],
+            symbols: [],
+            doc_hash: "",
+        },
+    ])
+    let sl1 = index_scip_boundaries(blob1.view_of())
+    let doc1 = decode_scip_document(blob1.view_of(), sl1[0].start, sl1[0].end)
+    assert(doc1.occurrences.len() == 2u64)
+    assert(doc1.occurrences[0].line == 3i32 && doc1.occurrences[0].symbol == sym_greet)
+    assert(doc1.occurrences[1].line == 5i32 && doc1.occurrences[1].symbol == sym_base && doc1.occurrences[1].roles == 1u32)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `scip-adapter.test.ts` — Multi-input override, Rust impl binding, extends/overrides, imports preserved
+// ---------------------------------------------------------------------------
+
+test "tdd/scip: multi-input override (later wins), Rust impl binding, extends/overrides, and imports survive partition" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/scip_repo")?
+        std.sys.Fs.write("/scip_repo/a.ts", b"export function greet(): string {\n  return 'hi';\n}\nexport class Base {\n  run(): void {}\n}\n")?
+        std.sys.Fs.write("/scip_repo/b.ts", b"import { greet } from './a';\nimport { Base } from './a';\nexport function hello(): string {\n  return greet();\n}\nexport class Impl extends Base {\n  run(): void {}\n}\n")?
+        std.sys.Fs.write("/scip_repo/lib.rs", b"struct Store;\nimpl Store {\n    fn put(&self) {}\n}\nfn run(store: &Store) {\n    store.put();\n}\n")?
+
+        let sym_greet = "scip-typescript npm test 1.0.0 `a.ts`/greet()."
+        let sym_base = "scip-typescript npm test 1.0.0 `a.ts`/Base#"
+        let sym_base_run = "scip-typescript npm test 1.0.0 `a.ts`/Base#run()."
+        let sym_hello = "scip-typescript npm test 1.0.0 `b.ts`/hello()."
+        let sym_impl = "scip-typescript npm test 1.0.0 `b.ts`/Impl#"
+        let sym_impl_run = "scip-typescript npm test 1.0.0 `b.ts`/Impl#run()."
+        let sym_put = "rust-analyzer cargo demo 0.1.0 impl#[Store]put()."
+
+        // Artifact 1 has a.ts + stale b.ts (missing greet call)
+        let art1 = encode_scip_index([
+            ScipDocument {
+                relative_path: "a.ts",
+                occurrences: [
+                    ScipOccurrence { line: 0i32, symbol: sym_greet.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 3i32, symbol: sym_base.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 4i32, symbol: sym_base_run.clone(), roles: 1u32 },
+                ],
+                symbols: [],
+                doc_hash: "",
+            },
+            ScipDocument {
+                relative_path: "b.ts",
+                occurrences: [ScipOccurrence { line: 2i32, symbol: sym_hello.clone(), roles: 1u32 }],
+                symbols: [],
+                doc_hash: "",
+            },
+        ])
+        // Artifact 2 (later input) overrides b.ts with full calls + extends/overrides + adds Rust lib.rs!
+        let art2 = encode_scip_index([
+            ScipDocument {
+                relative_path: "b.ts",
+                occurrences: [
+                    ScipOccurrence { line: 2i32, symbol: sym_hello.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 3i32, symbol: sym_greet.clone(), roles: 0u32 },
+                    ScipOccurrence { line: 5i32, symbol: sym_impl.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 6i32, symbol: sym_impl_run.clone(), roles: 1u32 },
+                ],
+                symbols: [
+                    ScipSymbolInfo { symbol: sym_impl.clone(), relationships: [ScipRelationship { symbol: sym_base.clone(), is_implementation: true }] },
+                    ScipSymbolInfo { symbol: sym_impl_run.clone(), relationships: [ScipRelationship { symbol: sym_base_run.clone(), is_implementation: true }] },
+                ],
+                doc_hash: "",
+            },
+            ScipDocument {
+                relative_path: "lib.rs",
+                occurrences: [
+                    ScipOccurrence { line: 2i32, symbol: sym_put.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 5i32, symbol: sym_put.clone(), roles: 0u32 },
+                ],
+                symbols: [],
+                doc_hash: "",
+            },
+        ])
+        std.sys.Fs.write("/scip_repo/1_ts.scip", art1)?
+        std.sys.Fs.write("/scip_repo/2_more.scip", art2)?
+
+        let st = match run_index("/scip_repo", ["/scip_repo/1_ts.scip", "/scip_repo/2_more.scip"], false) {
+            .Ok(s) => s
+            .Err(_) => { assert(false); return }
+        }
+        assert(st.scip_covered_files == 3u32)
+        // Strict SCIP partition: 0 heuristic edges on 100%-covered repo!
+        assert(st.heuristic_edges == 0u32)
+
+        let loaded = match load_binary_graph("/scip_repo/.spannercg-blood/graph.bcg") {
+            .Ok(g) => g
+            .Err(_) => { assert(false); return }
+        }
+        let saw_hello_greet = false
+        let saw_impl_extends_base = false
+        let saw_run_overrides = false
+        let saw_rust_put = false
+        let saw_b_imports_a = false
+
+        for ei in 0..loaded.edges.len() {
+            let e = loaded.edges[ei]
+            let s = loaded.nodes[e.src_idx.to_u64()]
+            let t = loaded.nodes[e.dst_idx.to_u64()]
+            if s.name == "hello" && t.name == "greet" && e.kind_code == 1u8 && e.prov_code == 1u8 { saw_hello_greet = true }
+            if s.name == "Impl" && t.name == "Base" && e.kind_code == 4u8 && e.prov_code == 1u8 { saw_impl_extends_base = true }
+            if s.name == "run" && s.file_path == "b.ts" && t.name == "run" && t.file_path == "a.ts" && e.kind_code == 10u8 && e.prov_code == 1u8 { saw_run_overrides = true }
+            if s.name == "run" && s.file_path == "lib.rs" && t.name == "put" && e.kind_code == 1u8 && e.prov_code == 1u8 { saw_rust_put = true }
+            if s.kind == "file" && s.file_path == "b.ts" && t.kind == "file" && t.file_path == "a.ts" && e.kind_code == 2u8 { saw_b_imports_a = true }
+        }
+        assert(saw_hello_greet)
+        assert(saw_impl_extends_base)
+        assert(saw_run_overrides)
+        assert(saw_rust_put)
+        assert(saw_b_imports_a) // imports edges MUST survive SCIP partition!
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `scip-sync.test.ts` — Suffix coverage with underscores + Golden Oracle `sync --scip`
+// ---------------------------------------------------------------------------
+
+test "tdd/scip-sync: suffix coverage resolves underscore paths AND sync --scip equals fresh index --scip" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.PoolTasks } {
+        // Part A: Suffix coverage with underscores (`pkg/a_mod.ts` matched by SCIP doc `a_mod.ts`)
+        std.sys.Fs.make_dir_all("/sfx/pkg")?
+        std.sys.Fs.write("/sfx/pkg/a_mod.ts", b"export function greet(): string {\n  return 'hi';\n}\n")?
+        std.sys.Fs.write("/sfx/pkg/b_mod.ts", b"import { greet } from './a_mod';\nexport function hello(): string {\n  return greet();\n}\n")?
+        let sfx_scip = encode_scip_index([
+            ScipDocument {
+                relative_path: "a_mod.ts", // suffix of pkg/a_mod.ts (with underscore!)
+                occurrences: [ScipOccurrence { line: 0i32, symbol: "scip-x npm t 1 `a_mod.ts`/greet().", roles: 1u32 }],
+                symbols: [], doc_hash: "",
+            },
+            ScipDocument {
+                relative_path: "b_mod.ts", // suffix of pkg/b_mod.ts (with underscore!)
+                occurrences: [
+                    ScipOccurrence { line: 1i32, symbol: "scip-x npm t 1 `b_mod.ts`/hello().", roles: 1u32 },
+                    ScipOccurrence { line: 2i32, symbol: "scip-x npm t 1 `a_mod.ts`/greet().", roles: 0u32 },
+                ],
+                symbols: [], doc_hash: "",
+            },
+        ])
+        std.sys.Fs.write("/sfx/index.scip", sfx_scip)?
+        let st_sfx = match run_index("/sfx", ["/sfx/index.scip"], false) {
+            .Ok(s) => s
+            .Err(_) => { assert(false); return }
+        }
+        assert(st_sfx.scip_covered_files == 2u32)
+        assert(st_sfx.scip_edges == 1u32)
+        assert(st_sfx.heuristic_edges == 0u32)
+
+        // Part B: Golden Oracle — `sync --scip` after mutating files + regenerated .scip == fresh `index --scip`!
+        std.sys.Fs.make_dir_all("/sync_a")?
+        std.sys.Fs.make_dir_all("/sync_ref")?
+        let a_v1 = "export function greet(): string {\n  return 'hi';\n}\n"
+        let b_v1 = "import { greet } from './a';\nexport function hello(): string {\n  return greet();\n}\n"
+        let a_v2 = "export function greet(): string {\n  return 'hi';\n}\nexport function extra(): string {\n  return greet();\n}\n"
+        let b_v2 = "// shifted\nimport { greet } from './a';\nexport function hello(): string {\n  return greet();\n}\n"
+
+        let scip_v1 = encode_scip_index([
+            ScipDocument { relative_path: "a.ts", occurrences: [ScipOccurrence { line: 0i32, symbol: "scip-x npm t 1 `a.ts`/greet().", roles: 1u32 }], symbols: [], doc_hash: "" },
+            ScipDocument { relative_path: "b.ts", occurrences: [ScipOccurrence { line: 1i32, symbol: "scip-x npm t 1 `b.ts`/hello().", roles: 1u32 }, ScipOccurrence { line: 2i32, symbol: "scip-x npm t 1 `a.ts`/greet().", roles: 0u32 }], symbols: [], doc_hash: "" },
+        ])
+        let scip_v2 = encode_scip_index([
+            ScipDocument { relative_path: "a.ts", occurrences: [ScipOccurrence { line: 0i32, symbol: "scip-x npm t 1 `a.ts`/greet().", roles: 1u32 }, ScipOccurrence { line: 3i32, symbol: "scip-x npm t 1 `a.ts`/extra().", roles: 1u32 }, ScipOccurrence { line: 4i32, symbol: "scip-x npm t 1 `a.ts`/greet().", roles: 0u32 }], symbols: [], doc_hash: "" },
+            ScipDocument { relative_path: "b.ts", occurrences: [ScipOccurrence { line: 2i32, symbol: "scip-x npm t 1 `b.ts`/hello().", roles: 1u32 }, ScipOccurrence { line: 3i32, symbol: "scip-x npm t 1 `a.ts`/greet().", roles: 0u32 }], symbols: [], doc_hash: "" },
+        ])
+
+        std.sys.write_text("/sync_a/a.ts", a_v1)?
+        std.sys.write_text("/sync_a/b.ts", b_v1)?
+        std.sys.Fs.write("/sync_a/index.scip", scip_v1)?
+        let _ = match run_index("/sync_a", ["/sync_a/index.scip"], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+
+        // Mutate to v2 + sync --scip
+        std.sys.write_text("/sync_a/a.ts", a_v2)?
+        std.sys.write_text("/sync_a/b.ts", b_v2)?
+        std.sys.Fs.write("/sync_a/index.scip", scip_v2.clone())?
+        let ds = match run_sync_delta("/sync_a", ["/sync_a/index.scip"], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        assert(ds.changed_files == 2u32)
+
+        // Fresh index of v2
+        std.sys.write_text("/sync_ref/a.ts", a_v2)?
+        std.sys.write_text("/sync_ref/b.ts", b_v2)?
+        std.sys.Fs.write("/sync_ref/index.scip", scip_v2)?
+        let _ = match run_index("/sync_ref", ["/sync_ref/index.scip"], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+
+        let g_sync = match load_binary_graph("/sync_a/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { assert(false); return } }
+        let g_ref = match load_binary_graph("/sync_ref/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { assert(false); return } }
+        assert(g_sync.nodes.len() == g_ref.nodes.len())
+        assert(g_sync.edges.len() == g_ref.edges.len())
+        assert(g_sync.scip_edges == g_ref.scip_edges && g_sync.scip_edges == 2u32)
+    }
+}

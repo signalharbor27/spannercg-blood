@@ -1,0 +1,933 @@
+namespace tree_sitter
+
+// Pure-Blood 1:1 external scanners for Tier-2A languages:
+// - Python  (tree-sitter-python 0.23.6)
+// - C++     (tree-sitter-cpp 0.23.4)
+// - C#      (tree-sitter-c-sharp 0.23.5)
+// - PHP     (tree-sitter-php 0.24.2)
+// Zero C FFI, zero `unsafe`.
+
+@inline
+priv fn ext_valid_mask64(lang: Language, ext_lex_state: u16) -> u64 {
+    let etc = lang.external_token_count.to_u64()
+    if etc == 0u64 || ext_lex_state.to_u32() >= lang.external_lex_state_count { return 0u64 }
+    let base = ext_lex_state.to_u64() * etc
+    let es = lang.ext_states.view_of()
+    let lim = if etc < 64u64 { etc } else { 64u64 }
+    let m: u64 = 0u64
+    for i in 0u64..lim {
+        if base + i < es.len && es[base + i] != 0u8 {
+            m = m | (1u64 << i)
+        }
+    }
+    m
+}
+
+@inline priv fn ext_has(mask: u64, tok: u64) -> bool { (mask & (1u64 << tok)) != 0u64 }
+@inline priv fn is_c_walnum(c: u32) -> bool { is_c_walpha(c) || is_c_wdigit(c) }
+@inline priv fn is_c_wupper(c: u32) -> bool { c >= 65u32 && c <= 90u32 }
+@inline priv fn is_c_wlower(c: u32) -> bool { c >= 97u32 && c <= 122u32 }
+@inline priv fn is_c_wxdigit(c: u32) -> bool {
+    is_c_wdigit(c) || (c >= 65u32 && c <= 70u32) || (c >= 97u32 && c <= 102u32)
+}
+
+// ===========================================================================
+// 1. C++ External Scanner (tree-sitter-cpp 0.23.4)
+// ===========================================================================
+
+priv const CPP_RAW_STRING_DELIMITER: u64 = 0u64
+priv const CPP_RAW_STRING_CONTENT: u64 = 1u64
+
+priv fn cpp_serialize(s: ExtScanner, mut buf: Vec<u8>) {
+    let n = s.cpp_delim.len()
+    for i in 0..n {
+        let v = s.cpp_delim[i]
+        buf.push((v & 255u32).to_u8())
+        buf.push(((v >> 8u32) & 255u32).to_u8())
+        buf.push(((v >> 16u32) & 255u32).to_u8())
+        buf.push(((v >> 24u32) & 255u32).to_u8())
+    }
+}
+
+priv fn cpp_deserialize(mut s: ExtScanner, bytes: [u8]) {
+    s.cpp_delim.clear()
+    let i: u64 = 0u64
+    while i + 4u64 <= bytes.len() && s.cpp_delim.len() < 16u64 {
+        let v = bytes[i].to_u32()
+            | (bytes[i + 1u64].to_u32() << 8u32)
+            | (bytes[i + 2u64].to_u32() << 16u32)
+            | (bytes[i + 3u64].to_u32() << 24u32)
+        s.cpp_delim.push(v)
+        i += 4u64
+    }
+}
+
+priv fn cpp_scan(mut s: ExtScanner, lang: Language, ext_lex_state: u16, mut lex: ExtLexer, src: [u8]) -> bool {
+    let mask = ext_valid_mask64(lang, ext_lex_state)
+    if ext_has(mask, CPP_RAW_STRING_DELIMITER) && ext_has(mask, CPP_RAW_STRING_CONTENT) {
+        return false
+    }
+    if ext_has(mask, CPP_RAW_STRING_DELIMITER) {
+        lex.result_symbol = CPP_RAW_STRING_DELIMITER.to_u16()
+        if !s.cpp_delim.is_empty() {
+            for i in 0..s.cpp_delim.len() {
+                if lex.at_eof || lex.lookahead != s.cpp_delim[i] { return false }
+                ext_advance(mut lex, src, false)
+            }
+            s.cpp_delim.clear()
+            return true
+        }
+        loop {
+            if s.cpp_delim.len() >= 16u64 || lex.at_eof || lex.lookahead == 92u32 || is_c_wspace(lex.lookahead) {
+                return false
+            }
+            if lex.lookahead == 40u32 { // '('
+                return !s.cpp_delim.is_empty()
+            }
+            s.cpp_delim.push(lex.lookahead)
+            ext_advance(mut lex, src, false)
+        }
+    }
+    if ext_has(mask, CPP_RAW_STRING_CONTENT) {
+        lex.result_symbol = CPP_RAW_STRING_CONTENT.to_u16()
+        let di: i32 = -1i32
+        let dlen = s.cpp_delim.len().to_i32()
+        loop {
+            if lex.at_eof {
+                ext_mark_end(mut lex)
+                return true
+            }
+            if di >= 0i32 {
+                if di == dlen {
+                    if lex.lookahead == 34u32 { return true }
+                    di = -1i32
+                } else if lex.lookahead == s.cpp_delim[di.to_u64()] {
+                    di += 1i32
+                } else {
+                    di = -1i32
+                }
+            }
+            if di == -1i32 && lex.lookahead == 41u32 { // ')'
+                ext_mark_end(mut lex)
+                di = 0i32
+            }
+            ext_advance(mut lex, src, false)
+        }
+    }
+    false
+}
+
+// ===========================================================================
+// 2. Python External Scanner (tree-sitter-python 0.23.6)
+// ===========================================================================
+
+priv const PY_NEWLINE: u64 = 0u64
+priv const PY_INDENT: u64 = 1u64
+priv const PY_DEDENT: u64 = 2u64
+priv const PY_STRING_START: u64 = 3u64
+priv const PY_STRING_CONTENT: u64 = 4u64
+priv const PY_ESCAPE_INTERPOLATION: u64 = 5u64
+priv const PY_STRING_END: u64 = 6u64
+priv const PY_CLOSE_PAREN: u64 = 8u64
+priv const PY_CLOSE_BRACKET: u64 = 9u64
+priv const PY_CLOSE_BRACE: u64 = 10u64
+priv const PY_EXCEPT: u64 = 11u64
+
+priv const PY_D_SINGLE: u8 = 1u8
+priv const PY_D_DOUBLE: u8 = 2u8
+priv const PY_D_BACK: u8 = 4u8
+priv const PY_D_RAW: u8 = 8u8
+priv const PY_D_FORMAT: u8 = 16u8
+priv const PY_D_TRIPLE: u8 = 32u8
+priv const PY_D_BYTES: u8 = 64u8
+
+@inline priv fn py_delim_end_char(d: u8) -> u32 {
+    if (d & PY_D_SINGLE) != 0u8 { return 39u32 }
+    if (d & PY_D_DOUBLE) != 0u8 { return 34u32 }
+    if (d & PY_D_BACK) != 0u8 { return 96u32 }
+    0u32
+}
+
+priv fn py_reset(mut s: ExtScanner) {
+    s.py_inside_f = false
+    s.py_delims.clear()
+    s.py_indents.clear()
+    s.py_indents.push(0u16)
+}
+
+priv fn py_serialize(s: ExtScanner, mut buf: Vec<u8>) {
+    buf.push(if s.py_inside_f { 1u8 } else { 0u8 })
+    let dc = if s.py_delims.len() > 255u64 { 255u64 } else { s.py_delims.len() }
+    buf.push(dc.to_u8())
+    for i in 0..dc { buf.push(s.py_delims[i]) }
+    let i: u64 = 1u64
+    while i < s.py_indents.len() && buf.len() < 1024u64 {
+        buf.push((s.py_indents[i] & 255u16).to_u8())
+        i += 1u64
+    }
+}
+
+priv fn py_deserialize(mut s: ExtScanner, bytes: [u8]) {
+    py_reset(mut s)
+    if bytes.len() < 2u64 { return }
+    s.py_inside_f = bytes[0] != 0u8
+    let dc = bytes[1].to_u64()
+    let off: u64 = 2u64
+    let i: u64 = 0u64
+    while i < dc && off < bytes.len() {
+        s.py_delims.push(bytes[off])
+        off += 1u64
+        i += 1u64
+    }
+    while off < bytes.len() {
+        s.py_indents.push(bytes[off].to_u16())
+        off += 1u64
+    }
+}
+
+priv fn py_scan(mut s: ExtScanner, lang: Language, ext_lex_state: u16, mut lex: ExtLexer, src: [u8]) -> bool {
+    if s.py_indents.is_empty() { s.py_indents.push(0u16) }
+    let mask = ext_valid_mask64(lang, ext_lex_state)
+    let error_recovery = ext_has(mask, PY_STRING_CONTENT) && ext_has(mask, PY_INDENT)
+    let within_brackets = ext_has(mask, PY_CLOSE_BRACE) || ext_has(mask, PY_CLOSE_PAREN) || ext_has(mask, PY_CLOSE_BRACKET)
+
+    let advanced_once = false
+    if ext_has(mask, PY_ESCAPE_INTERPOLATION) && !s.py_delims.is_empty()
+        && (lex.lookahead == 123u32 || lex.lookahead == 125u32) && !error_recovery
+    {
+        let d = s.py_delims[s.py_delims.len() - 1u64]
+        if (d & PY_D_FORMAT) != 0u8 {
+            ext_mark_end(mut lex)
+            let is_lb = lex.lookahead == 123u32
+            ext_advance(mut lex, src, false)
+            advanced_once = true
+            if (lex.lookahead == 123u32 && is_lb) || (lex.lookahead == 125u32 && !is_lb) {
+                ext_advance(mut lex, src, false)
+                ext_mark_end(mut lex)
+                lex.result_symbol = PY_ESCAPE_INTERPOLATION.to_u16()
+                return true
+            }
+            return false
+        }
+    }
+
+    if ext_has(mask, PY_STRING_CONTENT) && !s.py_delims.is_empty() && !error_recovery {
+        let d = s.py_delims[s.py_delims.len() - 1u64]
+        let end_char = py_delim_end_char(d)
+        let has_content = advanced_once
+        while !lex.at_eof && lex.lookahead != 0u32 {
+            if (advanced_once || lex.lookahead == 123u32 || lex.lookahead == 125u32) && (d & PY_D_FORMAT) != 0u8 {
+                ext_mark_end(mut lex)
+                lex.result_symbol = PY_STRING_CONTENT.to_u16()
+                return has_content
+            }
+            if lex.lookahead == 92u32 {
+                if (d & PY_D_RAW) != 0u8 {
+                    ext_advance(mut lex, src, false)
+                    if lex.lookahead == end_char || lex.lookahead == 92u32 { ext_advance(mut lex, src, false) }
+                    if lex.lookahead == 13u32 {
+                        ext_advance(mut lex, src, false)
+                        if lex.lookahead == 10u32 { ext_advance(mut lex, src, false) }
+                    } else if lex.lookahead == 10u32 {
+                        ext_advance(mut lex, src, false)
+                    }
+                    continue
+                }
+                if (d & PY_D_BYTES) != 0u8 {
+                    ext_mark_end(mut lex)
+                    ext_advance(mut lex, src, false)
+                    if lex.lookahead == 78u32 || lex.lookahead == 117u32 || lex.lookahead == 85u32 {
+                        ext_advance(mut lex, src, false)
+                    } else {
+                        lex.result_symbol = PY_STRING_CONTENT.to_u16()
+                        return has_content
+                    }
+                } else {
+                    ext_mark_end(mut lex)
+                    lex.result_symbol = PY_STRING_CONTENT.to_u16()
+                    return has_content
+                }
+            } else if lex.lookahead == end_char {
+                if (d & PY_D_TRIPLE) != 0u8 {
+                    ext_mark_end(mut lex)
+                    ext_advance(mut lex, src, false)
+                    if lex.lookahead == end_char {
+                        ext_advance(mut lex, src, false)
+                        if lex.lookahead == end_char {
+                            if has_content {
+                                lex.result_symbol = PY_STRING_CONTENT.to_u16()
+                            } else {
+                                ext_advance(mut lex, src, false)
+                                ext_mark_end(mut lex)
+                                let _ = try { s.py_delims.pop()? } catch { std.NotFound => 0u8 }
+                                lex.result_symbol = PY_STRING_END.to_u16()
+                                s.py_inside_f = false
+                            }
+                            return true
+                        }
+                        ext_mark_end(mut lex)
+                        lex.result_symbol = PY_STRING_CONTENT.to_u16()
+                        return true
+                    }
+                    ext_mark_end(mut lex)
+                    lex.result_symbol = PY_STRING_CONTENT.to_u16()
+                    return true
+                }
+                if has_content {
+                    lex.result_symbol = PY_STRING_CONTENT.to_u16()
+                } else {
+                    ext_advance(mut lex, src, false)
+                    let _ = try { s.py_delims.pop()? } catch { std.NotFound => 0u8 }
+                    lex.result_symbol = PY_STRING_END.to_u16()
+                    s.py_inside_f = false
+                }
+                ext_mark_end(mut lex)
+                return true
+            } else if lex.lookahead == 10u32 && has_content && (d & PY_D_TRIPLE) == 0u8 {
+                return false
+            }
+            ext_advance(mut lex, src, false)
+            has_content = true
+        }
+    }
+
+    ext_mark_end(mut lex)
+    let found_eol = false
+    let indent_len: u32 = 0u32
+    let first_comment_indent: i32 = -1i32
+    loop {
+        if lex.lookahead == 10u32 {
+            found_eol = true
+            indent_len = 0u32
+            ext_advance(mut lex, src, true)
+        } else if lex.lookahead == 32u32 {
+            indent_len += 1u32
+            ext_advance(mut lex, src, true)
+        } else if lex.lookahead == 13u32 || lex.lookahead == 12u32 {
+            indent_len = 0u32
+            ext_advance(mut lex, src, true)
+        } else if lex.lookahead == 9u32 {
+            indent_len += 8u32
+            ext_advance(mut lex, src, true)
+        } else if lex.lookahead == 35u32 && (ext_has(mask, PY_INDENT) || ext_has(mask, PY_DEDENT)
+            || ext_has(mask, PY_NEWLINE) || ext_has(mask, PY_EXCEPT))
+        {
+            if !found_eol { return false }
+            if first_comment_indent == -1i32 { first_comment_indent = indent_len.to_i32() }
+            while !lex.at_eof && lex.lookahead != 0u32 && lex.lookahead != 10u32 {
+                ext_advance(mut lex, src, true)
+            }
+            ext_advance(mut lex, src, true)
+            indent_len = 0u32
+        } else if lex.lookahead == 92u32 {
+            ext_advance(mut lex, src, true)
+            if lex.lookahead == 13u32 { ext_advance(mut lex, src, true) }
+            if lex.lookahead == 10u32 || lex.at_eof {
+                ext_advance(mut lex, src, true)
+            } else {
+                return false
+            }
+        } else if lex.at_eof {
+            indent_len = 0u32
+            found_eol = true
+            break
+        } else {
+            break
+        }
+    }
+
+    if found_eol {
+        if !s.py_indents.is_empty() {
+            let cur_ind = s.py_indents[s.py_indents.len() - 1u64].to_u32()
+            if ext_has(mask, PY_INDENT) && indent_len > cur_ind {
+                s.py_indents.push(indent_len.to_u16())
+                lex.result_symbol = PY_INDENT.to_u16()
+                return true
+            }
+            let next_is_str = lex.lookahead == 34u32 || lex.lookahead == 39u32 || lex.lookahead == 96u32
+            if (ext_has(mask, PY_DEDENT)
+                || (!ext_has(mask, PY_NEWLINE) && !(ext_has(mask, PY_STRING_START) && next_is_str) && !within_brackets))
+                && indent_len < cur_ind && !s.py_inside_f && first_comment_indent < cur_ind.to_i32()
+            {
+                let _ = try { s.py_indents.pop()? } catch { std.NotFound => 0u16 }
+                lex.result_symbol = PY_DEDENT.to_u16()
+                return true
+            }
+        }
+        if ext_has(mask, PY_NEWLINE) && !error_recovery {
+            lex.result_symbol = PY_NEWLINE.to_u16()
+            return true
+        }
+    }
+
+    if first_comment_indent == -1i32 && ext_has(mask, PY_STRING_START) {
+        let d: u8 = 0u8
+        let has_flags = false
+        while !lex.at_eof && lex.lookahead != 0u32 {
+            let la = lex.lookahead
+            if la == 102u32 || la == 70u32 { d = d | PY_D_FORMAT }
+            else if la == 114u32 || la == 82u32 { d = d | PY_D_RAW }
+            else if la == 98u32 || la == 66u32 { d = d | PY_D_BYTES }
+            else if la != 117u32 && la != 85u32 { break }
+            has_flags = true
+            ext_advance(mut lex, src, false)
+        }
+        if lex.lookahead == 96u32 {
+            d = d | PY_D_BACK
+            ext_advance(mut lex, src, false)
+            ext_mark_end(mut lex)
+        } else if lex.lookahead == 39u32 {
+            d = d | PY_D_SINGLE
+            ext_advance(mut lex, src, false)
+            ext_mark_end(mut lex)
+            if lex.lookahead == 39u32 {
+                ext_advance(mut lex, src, false)
+                if lex.lookahead == 39u32 {
+                    ext_advance(mut lex, src, false)
+                    ext_mark_end(mut lex)
+                    d = d | PY_D_TRIPLE
+                }
+            }
+        } else if lex.lookahead == 34u32 {
+            d = d | PY_D_DOUBLE
+            ext_advance(mut lex, src, false)
+            ext_mark_end(mut lex)
+            if lex.lookahead == 34u32 {
+                ext_advance(mut lex, src, false)
+                if lex.lookahead == 34u32 {
+                    ext_advance(mut lex, src, false)
+                    ext_mark_end(mut lex)
+                    d = d | PY_D_TRIPLE
+                }
+            }
+        }
+        if py_delim_end_char(d) != 0u32 {
+            s.py_delims.push(d)
+            lex.result_symbol = PY_STRING_START.to_u16()
+            s.py_inside_f = (d & PY_D_FORMAT) != 0u8
+            return true
+        }
+        if has_flags { return false }
+    }
+    false
+}
+
+// ===========================================================================
+// 3. C# External Scanner (tree-sitter-c-sharp 0.23.5)
+// ===========================================================================
+
+priv const CS_OPT_SEMI: u64 = 0u64
+priv const CS_INTERP_REG_START: u64 = 1u64
+priv const CS_INTERP_VERB_START: u64 = 2u64
+priv const CS_INTERP_RAW_START: u64 = 3u64
+priv const CS_INTERP_START_Q: u64 = 4u64
+priv const CS_INTERP_END_Q: u64 = 5u64
+priv const CS_INTERP_OPEN_BR: u64 = 6u64
+priv const CS_INTERP_CLOSE_BR: u64 = 7u64
+priv const CS_INTERP_CONTENT: u64 = 8u64
+priv const CS_RAW_START: u64 = 9u64
+priv const CS_RAW_END: u64 = 10u64
+priv const CS_RAW_CONTENT: u64 = 11u64
+
+priv const CS_ST_REG: u8 = 1u8
+priv const CS_ST_VERB: u8 = 2u8
+priv const CS_ST_RAW: u8 = 4u8
+
+@inline priv fn cs_pack(dlr: u8, ob: u8, qc: u8, st: u8) -> u32 {
+    dlr.to_u32() | (ob.to_u32() << 8u32) | (qc.to_u32() << 16u32) | (st.to_u32() << 24u32)
+}
+@inline priv fn cs_dlr(p: u32) -> u8 { (p & 255u32).to_u8() }
+@inline priv fn cs_ob(p: u32) -> u8 { ((p >> 8u32) & 255u32).to_u8() }
+@inline priv fn cs_qc(p: u32) -> u8 { ((p >> 16u32) & 255u32).to_u8() }
+@inline priv fn cs_st(p: u32) -> u8 { ((p >> 24u32) & 255u32).to_u8() }
+
+priv fn cs_serialize(s: ExtScanner, mut buf: Vec<u8>) {
+    if s.cs_interps.len() * 4u64 + 2u64 > 1024u64 { return }
+    buf.push(s.cs_quote_count)
+    buf.push(s.cs_interps.len().to_u8())
+    for i in 0..s.cs_interps.len() {
+        let p = s.cs_interps[i]
+        buf.push(cs_dlr(p)); buf.push(cs_ob(p)); buf.push(cs_qc(p)); buf.push(cs_st(p))
+    }
+}
+
+priv fn cs_deserialize(mut s: ExtScanner, bytes: [u8]) {
+    s.cs_quote_count = 0u8
+    s.cs_interps.clear()
+    if bytes.len() < 2u64 { return }
+    s.cs_quote_count = bytes[0]
+    let cnt = bytes[1].to_u64()
+    let off: u64 = 2u64
+    let i: u64 = 0u64
+    while i < cnt && off + 4u64 <= bytes.len() {
+        s.cs_interps.push(cs_pack(bytes[off], bytes[off + 1u64], bytes[off + 2u64], bytes[off + 3u64]))
+        off += 4u64
+        i += 1u64
+    }
+}
+
+priv fn cs_scan(mut s: ExtScanner, lang: Language, ext_lex_state: u16, mut lex: ExtLexer, src: [u8]) -> bool {
+    let mask = ext_valid_mask64(lang, ext_lex_state)
+    let brace_adv: u8 = 0u8
+    let q_cnt: u8 = 0u8
+    let did_adv = false
+
+    if ext_has(mask, CS_OPT_SEMI) && ext_has(mask, CS_INTERP_REG_START) { return false }
+    if ext_has(mask, CS_OPT_SEMI) {
+        lex.result_symbol = CS_OPT_SEMI.to_u16()
+        if lex.lookahead == 59u32 { ext_advance(mut lex, src, false) }
+        return true
+    }
+    if ext_has(mask, CS_RAW_START) {
+        while !lex.at_eof && is_c_wspace(lex.lookahead) { ext_advance(mut lex, src, true) }
+        if lex.lookahead == 34u32 {
+            while lex.lookahead == 34u32 { ext_advance(mut lex, src, false); q_cnt += 1u8 }
+            if q_cnt >= 3u8 {
+                lex.result_symbol = CS_RAW_START.to_u16()
+                s.cs_quote_count = q_cnt
+                return true
+            }
+        }
+    }
+    if ext_has(mask, CS_RAW_END) && lex.lookahead == 34u32 {
+        while lex.lookahead == 34u32 { ext_advance(mut lex, src, false); q_cnt += 1u8 }
+        if q_cnt == s.cs_quote_count {
+            lex.result_symbol = CS_RAW_END.to_u16()
+            s.cs_quote_count = 0u8
+            return true
+        }
+        did_adv = q_cnt > 0u8
+    }
+    if ext_has(mask, CS_RAW_CONTENT) {
+        while !lex.at_eof && lex.lookahead != 0u32 {
+            if lex.lookahead == 34u32 {
+                ext_mark_end(mut lex)
+                q_cnt = 0u8
+                while lex.lookahead == 34u32 { ext_advance(mut lex, src, false); q_cnt += 1u8 }
+                if q_cnt == s.cs_quote_count {
+                    lex.result_symbol = CS_RAW_CONTENT.to_u16()
+                    return true
+                }
+            }
+            ext_advance(mut lex, src, false)
+            did_adv = true
+        }
+        ext_mark_end(mut lex)
+        lex.result_symbol = CS_RAW_CONTENT.to_u16()
+        return true
+    }
+    if ext_has(mask, CS_INTERP_REG_START) || ext_has(mask, CS_INTERP_VERB_START) || ext_has(mask, CS_INTERP_RAW_START) {
+        while !lex.at_eof && is_c_wspace(lex.lookahead) { ext_advance(mut lex, src, true) }
+        let dlr_adv: u8 = 0u8
+        let is_v = false
+        if lex.lookahead == 64u32 { is_v = true; ext_advance(mut lex, src, false) }
+        while lex.lookahead == 36u32 && q_cnt == 0u8 { ext_advance(mut lex, src, false); dlr_adv += 1u8 }
+        if dlr_adv > 0u8 && (lex.lookahead == 34u32 || lex.lookahead == 64u32) {
+            lex.result_symbol = CS_INTERP_REG_START.to_u16()
+            let st: u8 = 0u8
+            if is_v || lex.lookahead == 64u32 {
+                if lex.lookahead == 64u32 { ext_advance(mut lex, src, false); is_v = true }
+                lex.result_symbol = CS_INTERP_VERB_START.to_u16()
+                st = CS_ST_VERB
+            }
+            ext_mark_end(mut lex)
+            ext_advance(mut lex, src, false)
+            if lex.lookahead == 34u32 && !is_v {
+                ext_advance(mut lex, src, false)
+                if lex.lookahead == 34u32 {
+                    lex.result_symbol = CS_INTERP_RAW_START.to_u16()
+                    st = st | CS_ST_RAW
+                    s.cs_interps.push(cs_pack(dlr_adv, 0u8, 0u8, st))
+                }
+            } else {
+                st = st | CS_ST_REG
+                s.cs_interps.push(cs_pack(dlr_adv, 0u8, 0u8, st))
+            }
+            return true
+        }
+    }
+    if ext_has(mask, CS_INTERP_START_Q) && !s.cs_interps.is_empty() {
+        let top_i = s.cs_interps.len() - 1u64
+        let p = s.cs_interps[top_i]
+        let st = cs_st(p)
+        let qc = cs_qc(p)
+        if (st & CS_ST_VERB) != 0u8 || (st & CS_ST_REG) != 0u8 {
+            if lex.lookahead == 34u32 { ext_advance(mut lex, src, false); qc += 1u8 }
+        } else {
+            while lex.lookahead == 34u32 { ext_advance(mut lex, src, false); qc += 1u8 }
+        }
+        s.cs_interps[top_i] = cs_pack(cs_dlr(p), cs_ob(p), qc, st)
+        lex.result_symbol = CS_INTERP_START_Q.to_u16()
+        return qc > 0u8
+    }
+    if ext_has(mask, CS_INTERP_END_Q) && !s.cs_interps.is_empty() {
+        let p = s.cs_interps[s.cs_interps.len() - 1u64]
+        while lex.lookahead == 34u32 { ext_advance(mut lex, src, false); q_cnt += 1u8 }
+        if q_cnt == cs_qc(p) {
+            lex.result_symbol = CS_INTERP_END_Q.to_u16()
+            let _ = try { s.cs_interps.pop()? } catch { std.NotFound => 0u32 }
+            return true
+        }
+        did_adv = q_cnt > 0u8
+    }
+    if ext_has(mask, CS_INTERP_OPEN_BR) && !s.cs_interps.is_empty() {
+        let top_i = s.cs_interps.len() - 1u64
+        let p = s.cs_interps[top_i]
+        let dc = cs_dlr(p)
+        while lex.lookahead == 123u32 && brace_adv < dc { ext_advance(mut lex, src, false); brace_adv += 1u8 }
+        if brace_adv > 0u8 && brace_adv == dc && lex.lookahead != 123u32 {
+            s.cs_interps[top_i] = cs_pack(dc, brace_adv, cs_qc(p), cs_st(p))
+            lex.result_symbol = CS_INTERP_OPEN_BR.to_u16()
+            return true
+        }
+    }
+    if ext_has(mask, CS_INTERP_CLOSE_BR) && !s.cs_interps.is_empty() {
+        let top_i = s.cs_interps.len() - 1u64
+        let p = s.cs_interps[top_i]
+        let ob = cs_ob(p)
+        let ba: u8 = 0u8
+        while !lex.at_eof && is_c_wspace(lex.lookahead) { ext_advance(mut lex, src, false) }
+        while lex.lookahead == 125u32 {
+            ext_advance(mut lex, src, false)
+            ba += 1u8
+            if ba == ob {
+                s.cs_interps[top_i] = cs_pack(cs_dlr(p), 0u8, cs_qc(p), cs_st(p))
+                lex.result_symbol = CS_INTERP_CLOSE_BR.to_u16()
+                return true
+            }
+        }
+        return false
+    }
+    if ext_has(mask, CS_INTERP_CONTENT) && !s.cs_interps.is_empty() {
+        lex.result_symbol = CS_INTERP_CONTENT.to_u16()
+        let p = s.cs_interps[s.cs_interps.len() - 1u64]
+        let st = cs_st(p)
+        let ob = cs_ob(p)
+        let qc = cs_qc(p)
+        while !lex.at_eof && lex.lookahead != 0u32 {
+            if (st & CS_ST_RAW) != 0u8 {
+                if lex.lookahead == 34u32 {
+                    ext_mark_end(mut lex)
+                    ext_advance(mut lex, src, false)
+                    if lex.lookahead == 34u32 {
+                        ext_advance(mut lex, src, false)
+                        let qa: u8 = 2u8
+                        while lex.lookahead == 34u32 { qa += 1u8; ext_advance(mut lex, src, false) }
+                        if qa == qc { return did_adv }
+                    }
+                }
+                if lex.lookahead == 123u32 {
+                    ext_mark_end(mut lex)
+                    while lex.lookahead == 123u32 && brace_adv < ob { ext_advance(mut lex, src, false); brace_adv += 1u8 }
+                    if brace_adv == ob && (brace_adv == 0u8 || lex.lookahead != 123u32) { return did_adv }
+                }
+            } else if (st & CS_ST_VERB) != 0u8 {
+                if lex.lookahead == 34u32 {
+                    ext_mark_end(mut lex)
+                    ext_advance(mut lex, src, false)
+                    if lex.lookahead == 34u32 { ext_advance(mut lex, src, false); continue }
+                    return did_adv
+                }
+                if lex.lookahead == 123u32 {
+                    ext_mark_end(mut lex)
+                    while lex.lookahead == 123u32 && brace_adv < ob { ext_advance(mut lex, src, false); brace_adv += 1u8 }
+                    if brace_adv == ob && (brace_adv == 0u8 || lex.lookahead != 123u32) { return did_adv }
+                }
+            } else if (st & CS_ST_REG) != 0u8 {
+                if lex.lookahead == 92u32 || lex.lookahead == 10u32 || lex.lookahead == 34u32 {
+                    ext_mark_end(mut lex)
+                    return did_adv
+                }
+                if lex.lookahead == 123u32 {
+                    ext_mark_end(mut lex)
+                    while lex.lookahead == 123u32 && brace_adv < ob { ext_advance(mut lex, src, false); brace_adv += 1u8 }
+                    if brace_adv == ob && (brace_adv == 0u8 || lex.lookahead != 123u32) { return did_adv }
+                }
+            }
+            if lex.lookahead != 123u32 { brace_adv = 0u8 }
+            ext_advance(mut lex, src, false)
+            did_adv = true
+        }
+        ext_mark_end(mut lex)
+        return did_adv
+    }
+    false
+}
+
+// ===========================================================================
+// 4. PHP External Scanner (tree-sitter-php 0.24.2)
+// ===========================================================================
+
+priv const PHP_AUTO_SEMI: u64 = 0u64
+priv const PHP_ENCAPSED: u64 = 1u64
+priv const PHP_ENCAPSED_AFTER_VAR: u64 = 2u64
+priv const PHP_EXEC: u64 = 3u64
+priv const PHP_EXEC_AFTER_VAR: u64 = 4u64
+priv const PHP_ENCAPSED_HD: u64 = 5u64
+priv const PHP_ENCAPSED_AFTER_VAR_HD: u64 = 6u64
+priv const PHP_EOF_TOK: u64 = 7u64
+priv const PHP_HD_START: u64 = 8u64
+priv const PHP_HD_END: u64 = 9u64
+priv const PHP_NOWDOC: u64 = 10u64
+priv const PHP_SENTINEL_ERR: u64 = 11u64
+
+priv fn php_serialize(s: ExtScanner, mut buf: Vec<u8>) {
+    buf.push(s.php_heredocs.len().to_u8())
+    for i in 0..s.php_heredocs.len() {
+        let (ind_ok, w) = s.php_heredocs[i]
+        let wbytes = w.len() * 4u64
+        if buf.len() + 5u64 + wbytes >= 1024u64 { buf.clear(); return }
+        buf.push(if ind_ok { 1u8 } else { 0u8 })
+        let wl = w.len().to_u32()
+        buf.push((wl & 255u32).to_u8()); buf.push(((wl >> 8u32) & 255u32).to_u8())
+        buf.push(((wl >> 16u32) & 255u32).to_u8()); buf.push(((wl >> 24u32) & 255u32).to_u8())
+        for j in 0..w.len() {
+            let c = w[j]
+            buf.push((c & 255u32).to_u8()); buf.push(((c >> 8u32) & 255u32).to_u8())
+            buf.push(((c >> 16u32) & 255u32).to_u8()); buf.push(((c >> 24u32) & 255u32).to_u8())
+        }
+    }
+}
+
+priv fn php_deserialize(mut s: ExtScanner, bytes: [u8]) {
+    s.php_heredocs.clear()
+    if bytes.is_empty() { return }
+    let cnt = bytes[0].to_u64()
+    let off: u64 = 1u64
+    let i: u64 = 0u64
+    while i < cnt && off + 5u64 <= bytes.len() {
+        let ind_ok = bytes[off] != 0u8
+        off += 1u64
+        let wl = (bytes[off].to_u32()
+            | (bytes[off + 1u64].to_u32() << 8u32)
+            | (bytes[off + 2u64].to_u32() << 16u32)
+            | (bytes[off + 3u64].to_u32() << 24u32)).to_u64()
+        off += 4u64
+        let w: Vec<u32> = Vec.with_capacity<u32>(wl)
+        let j: u64 = 0u64
+        while j < wl && off + 4u64 <= bytes.len() {
+            let c = bytes[off].to_u32()
+                | (bytes[off + 1u64].to_u32() << 8u32)
+                | (bytes[off + 2u64].to_u32() << 16u32)
+                | (bytes[off + 3u64].to_u32() << 24u32)
+            w.push(c)
+            off += 4u64
+            j += 1u64
+        }
+        s.php_heredocs.push((ind_ok, move w))
+        i += 1u64
+    }
+}
+
+@inline priv fn php_valid_name_char(c: u32) -> bool { is_c_walnum(c) || c == 95u32 || c >= 128u32 }
+
+priv fn php_is_escapable(mut lex: ExtLexer, src: [u8]) -> bool {
+    let c = lex.lookahead
+    if c == 110u32 || c == 114u32 || c == 116u32 || c == 118u32 || c == 101u32 || c == 102u32
+        || c == 92u32 || c == 36u32 || c == 34u32 || c == 117u32
+    { return true }
+    if c == 120u32 {
+        ext_advance(mut lex, src, false)
+        return is_c_wxdigit(lex.lookahead)
+    }
+    c >= 48u32 && c <= 55u32
+}
+
+priv fn php_scan_ws(mut lex: ExtLexer, src: [u8]) -> bool {
+    loop {
+        while !lex.at_eof && is_c_wspace(lex.lookahead) { ext_advance(mut lex, src, false) }
+        if lex.lookahead == 47u32 {
+            ext_advance(mut lex, src, false)
+            if lex.lookahead == 47u32 {
+                ext_advance(mut lex, src, false)
+                while !lex.at_eof && lex.lookahead != 0u32 && lex.lookahead != 10u32 {
+                    ext_advance(mut lex, src, false)
+                }
+            } else {
+                return false
+            }
+        } else {
+            return true
+        }
+    }
+}
+
+priv fn php_scan_hd_word(mut lex: ExtLexer, src: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    while !lex.at_eof && php_valid_name_char(lex.lookahead) {
+        out.push(lex.lookahead)
+        ext_advance(mut lex, src, false)
+    }
+    out
+}
+
+priv fn php_scan_nowdoc(s: ExtScanner, mut lex: ExtLexer, src: [u8]) -> bool {
+    if s.php_heredocs.is_empty() { return false }
+    let has_c = false
+    while !lex.at_eof && is_c_wspace(lex.lookahead) { ext_advance(mut lex, src, false); has_c = true }
+    let (_, tag) = s.php_heredocs[s.php_heredocs.len() - 1u64]
+    let matched = false
+    for i in 0..tag.len() {
+        if lex.at_eof || lex.lookahead != tag[i] { break }
+        ext_advance(mut lex, src, false)
+        has_c = true
+        if i + 1u64 == tag.len() && (is_c_wspace(lex.lookahead) || lex.lookahead == 59u32 || lex.lookahead == 44u32 || lex.lookahead == 41u32) {
+            matched = true
+        }
+    }
+    if matched {
+        while !lex.at_eof && is_c_wspace(lex.lookahead) && lex.lookahead != 13u32 && lex.lookahead != 10u32 {
+            ext_advance(mut lex, src, false); has_c = true
+        }
+        if lex.lookahead == 59u32 || lex.lookahead == 44u32 || lex.lookahead == 41u32 || lex.lookahead == 10u32 || lex.lookahead == 13u32 {
+            return false
+        }
+    }
+    let hc = has_c
+    loop {
+        ext_mark_end(mut lex)
+        if lex.lookahead == 10u32 || lex.lookahead == 13u32 { return hc }
+        if lex.at_eof { return false }
+        ext_advance(mut lex, src, false)
+        hc = true
+    }
+}
+
+priv fn php_scan_encapsed(s: ExtScanner, mut lex: ExtLexer, src: [u8], after_var_in: bool, is_hd: bool, is_exec: bool) -> bool {
+    let has_c = false
+    let after_var = after_var_in
+    if is_hd && !s.php_heredocs.is_empty() {
+        while !lex.at_eof && is_c_wspace(lex.lookahead) && lex.lookahead != 13u32 && lex.lookahead != 10u32 {
+            ext_advance(mut lex, src, false); has_c = true
+        }
+        let (_, tag) = s.php_heredocs[s.php_heredocs.len() - 1u64]
+        let matched = false
+        for i in 0..tag.len() {
+            if lex.at_eof || lex.lookahead != tag[i] { break }
+            has_c = true
+            ext_advance(mut lex, src, false)
+            if i + 1u64 == tag.len() && (is_c_wspace(lex.lookahead) || lex.lookahead == 59u32 || lex.lookahead == 44u32 || lex.lookahead == 41u32) {
+                matched = true
+            }
+        }
+        if matched {
+            while !lex.at_eof && is_c_wspace(lex.lookahead) && lex.lookahead != 13u32 && lex.lookahead != 10u32 {
+                ext_advance(mut lex, src, false); has_c = true
+            }
+            if lex.lookahead == 59u32 || lex.lookahead == 44u32 || lex.lookahead == 41u32 || lex.lookahead == 10u32 || lex.lookahead == 13u32 {
+                return false
+            }
+        }
+    }
+    let hc = has_c
+    loop {
+        ext_mark_end(mut lex)
+        let la = lex.lookahead
+        if la == 34u32 {
+            if !is_hd && !is_exec { return hc }
+            ext_advance(mut lex, src, false)
+        } else if la == 96u32 {
+            if is_exec { return hc }
+            ext_advance(mut lex, src, false)
+        } else if la == 10u32 || la == 13u32 {
+            if is_hd { return hc }
+            ext_advance(mut lex, src, false)
+        } else if la == 92u32 {
+            ext_advance(mut lex, src, false)
+            if lex.lookahead == 123u32 { ext_advance(mut lex, src, false) }
+            else if is_exec && lex.lookahead == 96u32 { return hc }
+            else if is_hd && lex.lookahead == 92u32 { ext_advance(mut lex, src, false) }
+            else if php_is_escapable(mut lex, src) { return hc }
+        } else if la == 36u32 {
+            ext_advance(mut lex, src, false)
+            if (php_valid_name_char(lex.lookahead) && !is_c_wdigit(lex.lookahead)) || lex.lookahead == 123u32 {
+                return hc
+            }
+        } else if la == 45u32 && after_var {
+            ext_advance(mut lex, src, false)
+            if lex.lookahead == 62u32 {
+                ext_advance(mut lex, src, false)
+                if php_valid_name_char(lex.lookahead) { return hc }
+            }
+        } else if la == 91u32 {
+            if after_var { return hc }
+            ext_advance(mut lex, src, false)
+        } else if la == 123u32 {
+            ext_advance(mut lex, src, false)
+            if lex.lookahead == 36u32 { return hc }
+        } else {
+            if lex.at_eof { return false }
+            ext_advance(mut lex, src, false)
+        }
+        after_var = false
+        hc = true
+    }
+}
+
+priv fn php_scan(mut s: ExtScanner, lang: Language, ext_lex_state: u16, mut lex: ExtLexer, src: [u8]) -> bool {
+    let mask = ext_valid_mask64(lang, ext_lex_state)
+    if ext_has(mask, PHP_SENTINEL_ERR) { return false }
+    ext_mark_end(mut lex)
+
+    if ext_has(mask, PHP_ENCAPSED_AFTER_VAR) {
+        lex.result_symbol = PHP_ENCAPSED_AFTER_VAR.to_u16()
+        return php_scan_encapsed(s, mut lex, src, true, false, false)
+    }
+    if ext_has(mask, PHP_ENCAPSED) {
+        lex.result_symbol = PHP_ENCAPSED.to_u16()
+        return php_scan_encapsed(s, mut lex, src, false, false, false)
+    }
+    if ext_has(mask, PHP_EXEC_AFTER_VAR) {
+        lex.result_symbol = PHP_EXEC_AFTER_VAR.to_u16()
+        return php_scan_encapsed(s, mut lex, src, true, false, true)
+    }
+    if ext_has(mask, PHP_EXEC) {
+        lex.result_symbol = PHP_EXEC.to_u16()
+        return php_scan_encapsed(s, mut lex, src, false, false, true)
+    }
+    if ext_has(mask, PHP_ENCAPSED_AFTER_VAR_HD) {
+        lex.result_symbol = PHP_ENCAPSED_AFTER_VAR_HD.to_u16()
+        return php_scan_encapsed(s, mut lex, src, true, true, false)
+    }
+    if ext_has(mask, PHP_ENCAPSED_HD) {
+        lex.result_symbol = PHP_ENCAPSED_HD.to_u16()
+        return php_scan_encapsed(s, mut lex, src, false, true, false)
+    }
+    if ext_has(mask, PHP_NOWDOC) {
+        lex.result_symbol = PHP_NOWDOC.to_u16()
+        return php_scan_nowdoc(s, mut lex, src)
+    }
+    if ext_has(mask, PHP_HD_END) {
+        lex.result_symbol = PHP_HD_END.to_u16()
+        if s.php_heredocs.is_empty() { return false }
+        let (_, expected) = s.php_heredocs[s.php_heredocs.len() - 1u64]
+        while !lex.at_eof && is_c_wspace(lex.lookahead) { ext_advance(mut lex, src, true) }
+        let w = php_scan_hd_word(mut lex, src)
+        if w.len() != expected.len() { return false }
+        for i in 0..w.len() { if w[i] != expected[i] { return false } }
+        ext_mark_end(mut lex)
+        let _ = try { s.php_heredocs.pop()? } catch { std.NotFound => (false, Vec.new<u32>()) }
+        return true
+    }
+    if !php_scan_ws(mut lex, src) { return false }
+    if ext_has(mask, PHP_EOF_TOK) && lex.at_eof {
+        lex.result_symbol = PHP_EOF_TOK.to_u16()
+        return true
+    }
+    if ext_has(mask, PHP_HD_START) {
+        lex.result_symbol = PHP_HD_START.to_u16()
+        while !lex.at_eof && is_c_wspace(lex.lookahead) { ext_advance(mut lex, src, true) }
+        let w = php_scan_hd_word(mut lex, src)
+        if w.is_empty() { return false }
+        ext_mark_end(mut lex)
+        s.php_heredocs.push((false, move w))
+        return true
+    }
+    if ext_has(mask, PHP_AUTO_SEMI) {
+        lex.result_symbol = PHP_AUTO_SEMI.to_u16()
+        if lex.lookahead != 63u32 { return false }
+        ext_advance(mut lex, src, false)
+        return lex.lookahead == 62u32
+    }
+    false
+}

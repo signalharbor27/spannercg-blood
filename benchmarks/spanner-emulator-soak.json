@@ -1,0 +1,70 @@
+{
+  "emulator_port": 45045,
+  "phases": {
+    "init_and_preflight": {
+      "init_ms": 9.25,
+      "reinit_ms": 4.44,
+      "preflight_ms": 3.81,
+      "preflight": "Spanner preflight OK (emulator 127.0.0.1:45045 projects/local-project/instances/local-instance/databases/codegraph)"
+    },
+    "polyglot_14_roundtrip": {
+      "files": 14,
+      "nodes": 75,
+      "edges": 75,
+      "push_ms": 10.89,
+      "hydrate_ms": 12.01,
+      "push_rpcs": 2,
+      "committed_groups": 3,
+      "exact_sqlite_parity": true
+    },
+    "scale_corpus_soak": {
+      "corpus": "spannercg-orig-clean",
+      "files": 516,
+      "nodes": 13248,
+      "edges": 48951,
+      "index_ms": 193.51,
+      "push_ms": 3173.64,
+      "push_rpcs": 10,
+      "committed_groups": 152,
+      "hydrate_ms": 491.94,
+      "exact_sqlite_parity": true,
+      "hydrated_callers_verified": 15
+    },
+    "live_single_file_push_delta": {
+      "file": "src/db/spanner-store.ts",
+      "lines_inserted": 28,
+      "shifted_symbols_verified": 299,
+      "mutation_groups": 1,
+      "decoupled_row_mutations": 2,
+      "legacy_total_mutations": 10774,
+      "nodes_mutated": 0,
+      "edges_mutated": 0,
+      "incoming_edges_spared": 782,
+      "span_blob_bytes": 14418,
+      "rpcs": 1,
+      "local_diff_ms": 21,
+      "rpc_ms": 1,
+      "cli_wall_ms": 27.22,
+      "exact_shifted_line_parity": true
+    },
+    "multi_repo_and_drop_cascade": {
+      "repos_pushed": 5,
+      "shards_used": 3,
+      "repush_symbol_verified": true,
+      "drop_ms": 7.81,
+      "dropped_repo_after_hydrate": {
+        "repo_id": "soak-repo-0",
+        "shard_id": 0,
+        "db_path": "/srv/data/tmp/ubuntu/scg_spanner_soak__wey216i/h0_post/.spannercg-blood/graph.bcg",
+        "files": 0,
+        "file_spans": 0,
+        "nodes": 0,
+        "edges": 0,
+        "hydrate_ms": 214
+      },
+      "same_shard_sibling_intact": true,
+      "cross_shard_sibling_intact": true
+    }
+  },
+  "status": "PASS"
+}

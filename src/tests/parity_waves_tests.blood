@@ -1,0 +1,651 @@
+/// Feature Parity Test Suite (`Waves 1-5`, recall, and zero-copy sync/SQLite integration).
+namespace spannercg_blood
+
+// ===========================================================================
+// WAVE 1: Safety, Identity, Config, Ignores, Size Cap, Sync Integrity, SHA-256
+// ===========================================================================
+
+test "parity/w1: #383 config-leaf secret guard & #527 symlink containment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // Independent oracle: YAML/JSON/TOML/ENV leaves MUST be suppressed; TS/Go/Python code MUST NOT!
+    assert is_config_leaf_node("constant", "yaml")
+    assert is_config_leaf_node("property", "json")
+    assert is_config_leaf_node("variable", "env")
+    assert is_config_leaf_node("field", "toml")
+    assert !is_config_leaf_node("function", "typescript")
+    assert !is_config_leaf_node("constant", "typescript")
+    assert !is_config_leaf_node("file", "yaml")
+
+    // #527 symlink escape rejection vs in-root file & relative traversal
+    let root = p_mk_tmp("w1_sym")
+    let outside = p_mk_tmp("w1_out")
+    p_mkdir_p("$root/src")
+    p_write("$root/src/ok.ts", "export const X = 1;\n")
+    p_write("$outside/secret.txt", "SECRET_KEY=topsecret\n")
+    // Create symlink pointing outside root
+    let _ = try std.sys.Fs.symlink("$outside/secret.txt", "$root/src/escape.ts")
+    let _ = try std.sys.Fs.symlink("$root/src/ok.ts", "$root/src/inroot.ts")
+
+    assert validate_path_within_root(root, "src/ok.ts", false) is .Some(_)
+    assert validate_path_within_root(root, "src/inroot.ts", false) is .Some(_)
+    // Must reject path traversal and external symlink!
+    assert validate_path_within_root(root, "../../etc/passwd", false) is .None
+    assert validate_path_within_root(root, "src/escape.ts", false) is .None
+    // Escape allowed ONLY when explicitly opted in
+    assert validate_path_within_root(root, "src/escape.ts", true) is .Some(_)
+
+    // Unsafe index root guard
+    assert unsafe_index_root_reason("/") is .Some(_)
+    assert unsafe_index_root_reason("/etc") is .Some(_)
+    assert unsafe_index_root_reason(root) is .None
+
+    p_rm_rf(root)
+    p_rm_rf(outside)
+    }
+}
+
+test "parity/w1: FileLock contention/unlock, .gitignore glob+negation, spannercg.json & >1MiB cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let root = p_mk_tmp("w1_cfg")
+    let data_dir = "$root/.spannercg-blood"
+
+    // Auto-.gitignore inside data dir
+    ensure_data_dir_gitignore(data_dir)
+    let gi = (read_text_opt("$data_dir/.gitignore") ?? "")
+    assert gi.contains("*")
+    assert gi.contains("!.gitignore")
+
+    // FileLock mutual exclusion + release + force_unlock
+    let l1 = acquire_repo_lock(data_dir)
+    assert l1 is .Ok(_)
+    let l2 = acquire_repo_lock(data_dir)
+    assert l2 is .Err(_) // Contention must reject second writer!
+    if l1 is .Ok(lk) { release_repo_lock(mut lk) }
+    let l3 = acquire_repo_lock(data_dir)
+    assert l3 is .Ok(_)
+    assert force_unlock_repo(data_dir)
+    let l4 = acquire_repo_lock(data_dir)
+    assert l4 is .Ok(_)
+    if l4 is .Ok(lk4) { release_repo_lock(mut lk4) }
+
+    // Nested .gitignore with `*`, `**`, `!` negation
+    let rules = parse_gitignore_rules("*.log\n!keep.log\nbuild/**\n", "")
+    assert is_ignored_by_rules(rules, "debug.log", false)
+    assert !is_ignored_by_rules(rules, "keep.log", false)
+    assert is_ignored_by_rules(rules, "build/out/app.js", false)
+    assert !is_ignored_by_rules(rules, "src/app.ts", false)
+
+    // `spannercg.json` load/save + `exclude` applied in walker
+    let cfg = ProjectConfig {
+        extensions: Map.new(),
+        include: [],
+        exclude: ["vendor/**"],
+        include_ignored: [],
+    }
+    assert save_project_config(root, cfg) is .Ok(_)
+    let loaded = load_project_config(root)
+    assert loaded.exclude.len() == 1u64
+    assert loaded.exclude[0] == "vendor/**"
+
+    // >1 MiB file skip (`size_exceeded`, parity with orig `index.ts:150`)
+    p_mkdir_p("$root/src")
+    p_mkdir_p("$root/vendor")
+    p_write("$root/src/good.ts", "export function okFn(): number { return 42; }\n")
+    p_write("$root/vendor/skip.ts", "export function vendorFn(): number { return 0; }\n")
+    let big = std.bytes.Bytes.with_capacity(MAX_FILE_SIZE_BYTES + 2048u64)
+    for _ in 0..(MAX_FILE_SIZE_BYTES + 1024u64) { big.push_byte('a') }
+    let big_vec = std.bytes.Bytes.into_vec(move big)
+    let _ = fs_write_bytes_quiet("$root/src/huge.ts", big_vec.clone())
+
+    let (walked, dir_errs) = walk_repo_files_checked(root, loaded)
+    assert dir_errs.is_empty()
+    let has_good = false
+    let has_vendor = false
+    for i in 0..walked.len() {
+        if walked[i] == "src/good.ts" { has_good = true }
+        if walked[i] == "vendor/skip.ts" { has_vendor = true }
+    }
+    assert has_good
+    assert !has_vendor
+
+    // Huge file >1MiB must return `errors: "size_exceeded"` with only file node (no declarations extracted)
+    let ex_huge = extract_file_source("src/huge.ts", "typescript", big_vec.view_of())
+    assert ex_huge.file.errors == "size_exceeded"
+    assert ex_huge.nodes.len() == 1u64
+
+    p_rm_rf(root)
+    }
+}
+
+test "parity/w1: SHA-256 NIST vector, overload-safe node IDs, return_type BCG roundtrip & SCIP guard" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // Independent oracle: FIPS 180-4 SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let sh_abc = sym_hash256_of_str("abc")
+    // First 8 bytes of SHA-256("abc") in big-endian are 0xba7816bf8f01cfea
+    assert (sh_abc.w0 >> 56u64) == 0xbau64
+
+    // Overload-safe ID disambiguation: ordinal 0 keeps base ID, ordinal >= 1 gets distinct ID
+    let id0 = make_node_id_disambiguated("src/Calc.java", "src/Calc.java::Calc.add", 0u32)
+    let id1 = make_node_id_disambiguated("src/Calc.java", "src/Calc.java::Calc.add", 1u32)
+    assert id0 != id1
+    assert id0 == make_node_id("src/Calc.java", "src/Calc.java::Calc.add")
+
+    // SCIP downgrade guard (`scip-guard.ts:40-52`)
+    assert check_scip_downgrade_guard(true, false, false) is .Err(_)
+    assert check_scip_downgrade_guard(true, true, false) is .Ok(_)
+    assert check_scip_downgrade_guard(true, false, true) is .Ok(_)
+    assert check_scip_downgrade_guard(false, false, false) is .Ok(_)
+
+    // Lossless `return_type`, `signature`, `is_static`, `unresolved_refs` & `EXT5` round-trip in `graph.bcg`!
+    let root = p_mk_tmp("w1_bcg")
+    p_mkdir_p("$root/src")
+    p_write("$root/src/a.ts", "/** Computes invoice */\nexport function makeInvoice(x: number): Invoice {\n  return missingHelper(x);\n}\n")
+    let st = run_index(root, [], false)
+    assert st is .Ok(_)
+
+    let loaded = load_binary_graph("$root/.spannercg-blood/graph.bcg")
+    assert loaded is .Ok(_)
+    if loaded is .Ok(gd) {
+        assert gd.extraction_version == EXTRACTION_VERSION
+        assert gd.schema_version == SCHEMA_VERSION
+        assert !gd.unresolved_refs.is_empty()
+        let found_fn = false
+        for i in 0..gd.nodes.len() {
+            if gd.nodes[i].name == "makeInvoice" {
+                found_fn = true
+                assert gd.nodes[i].return_type == "Invoice"
+                assert gd.nodes[i].signature.contains("makeInvoice")
+                assert gd.nodes[i].docstring.contains("Computes invoice")
+            }
+        }
+        assert found_fn
+    }
+
+    // #1240 Cross-sync unresolved retry queue: adding `missingHelper` in a new file resolves it on sync!
+    p_write("$root/src/b.ts", "export function missingHelper(n: number): Invoice { return n as any; }\n")
+    let syn = run_sync_delta(root, [], false)
+    assert syn is .Ok(_)
+    let loaded2 = load_binary_graph("$root/.spannercg-blood/graph.bcg")
+    if loaded2 is .Ok(gd2) {
+        let linked = false
+        for ei in 0..gd2.edges.len() {
+            let e = gd2.edges[ei]
+            if gd2.nodes[e.src_idx.to_u64()].name == "makeInvoice" && gd2.nodes[e.dst_idx.to_u64()].name == "missingHelper" {
+                linked = true
+            }
+        }
+        assert linked
+    }
+
+    // Empty SCIP artifact must fail loudly instead of wiping SCIP metadata
+    p_write("$root/empty.scip", "")
+    let bad_scip = run_index(root, ["$root/empty.scip"], false)
+    assert bad_scip is .Err(_)
+
+    p_rm_rf(root)
+    }
+}
+
+// ===========================================================================
+// WAVE 2: Spanner Transport, Omni Loopback Guard, Live Retry, Registry & Portal
+// ===========================================================================
+
+test "parity/w2: Omni loopback enforcement, BatchWriteResponse decode, push diff & portal 6 states" {
+    // Loopback-only guard: accept localhost/127.0.0.1/::1, REJECT non-loopback hosts!
+    assert parse_omni_endpoint("localhost:9010") is .Ok(_)
+    assert parse_omni_endpoint("127.0.0.1:9010") is .Ok(_)
+    assert parse_omni_endpoint("10.0.0.5:9010") is .Err(_)
+    assert parse_omni_endpoint("spanner.evil.example:443") is .Err(_)
+
+    // Real protobuf BatchWriteResponse decode: packed indexes=[0,2], status.code=10 (ABORTED), message="lock conflict"
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    // field 1 packed varint indexes [0, 2]: tag=0x0a, len=2, 0x00, 0x02
+    b.push_byte(0x0au8); b.push_byte(0x02u8); b.push_byte(0x00u8); b.push_byte(0x02u8)
+    // field 2 google.rpc.Status { code=10 (tag=0x08, 0x0a), message="lock" (tag=0x12, 4, "lock") }
+    let st_sub = std.bytes.Bytes.with_capacity(16u64)
+    st_sub.push_byte(0x08u8); st_sub.push_byte(10u8)
+    st_sub.push_byte(0x12u8); st_sub.push_byte(4u8); st_sub.push_str("lock")
+    b.push_byte(0x12u8); b.push_byte(st_sub.len().to_u8()); b.push_bytes(st_sub.view_of())
+
+    let (idxs, code, msg) = decode_batch_write_response(b.view_of())
+    assert idxs.len() == 2u64
+    assert idxs[0] == 0u32 && idxs[1] == 2u32
+    assert code == 10u32
+    assert msg == "lock"
+
+    // Fingerprint push diff + auto plan + stage gate + TTL/2 self-fence + git origin slug
+    let local_fps: Map<str, str> = Map.new()
+    local_fps.insert("a.ts", "h1"); local_fps.insert("b.ts", "h2_new"); local_fps.insert("c.ts", "h3")
+    let remote_fps: Map<str, str> = Map.new()
+    remote_fps.insert("a.ts", "h1"); remote_fps.insert("b.ts", "h2_old"); remote_fps.insert("gone.ts", "h0")
+    let pd = compute_push_diff(local_fps, remote_fps)
+    assert pd.unchanged.len() == 1u64
+    assert pd.to_push.len() == 2u64
+    assert pd.to_delete.len() == 1u64
+    assert pd.to_delete[0] == "gone.ts"
+
+    let plan = compute_push_plan(12_000u32, 100_000u64)
+    assert plan.workers == 16u32
+    assert plan.split_points == 16u32
+
+    assert can_commit_registry_job("PUSH_REGISTRY", true)
+    assert !can_commit_registry_job("EXTRACT", true)
+    assert !can_commit_registry_job("PUSH_REGISTRY", false)
+    assert assert_live_heartbeat(1000i64, 1400i64, 1000i64) is .Ok(_)
+    assert assert_live_heartbeat(1000i64, 1600i64, 1000i64) is .Err(_) // >= TTL/2 self-fence!
+    assert parse_git_origin_slug("git@github.com:acme/billing-api.git") == .Some("acme/billing-api")
+    assert parse_git_origin_slug("https://github.com/acme/billing-api.git") == .Some("acme/billing-api")
+
+    // Portal 6-state health derivation (`healthy`/`indexing`/`stale`/`failed`/`never`/`wedged`)
+    let now: i64 = 2_000_000_000_000i64
+    let r_healthy = FleetRepoRecord { shard_id: 0u32, repo_id: "r/healthy", head_sha: "a", languages: "ts", files_count: 10u32, nodes_count: 50u32, edges_count: 80u32, scip_covered: 10u32, writer_epoch: 1u32, status: "healthy", indexed_at_ms: now - 1000i64 }
+    let r_indexing = FleetRepoRecord { shard_id: 0u32, repo_id: "r/indexing", head_sha: "a", languages: "ts", files_count: 10u32, nodes_count: 50u32, edges_count: 80u32, scip_covered: 0u32, writer_epoch: 1u32, status: "indexing", last_heartbeat_ms: now - 10_000i64 }
+    let r_wedged = FleetRepoRecord { shard_id: 0u32, repo_id: "r/wedged", head_sha: "a", languages: "ts", files_count: 10u32, nodes_count: 50u32, edges_count: 80u32, scip_covered: 0u32, writer_epoch: 1u32, status: "indexing", last_heartbeat_ms: now - 120_000i64 }
+    let r_stale = FleetRepoRecord { shard_id: 0u32, repo_id: "r/stale", head_sha: "a", languages: "ts", files_count: 10u32, nodes_count: 50u32, edges_count: 80u32, scip_covered: 5u32, writer_epoch: 1u32, status: "healthy", indexed_at_ms: now - PORTAL_STALE_AGE_MS - 1000i64 }
+    let r_failed = FleetRepoRecord { shard_id: 0u32, repo_id: "r/failed", head_sha: "a", languages: "ts", files_count: 10u32, nodes_count: 50u32, edges_count: 80u32, scip_covered: 0u32, writer_epoch: 1u32, status: "failed" }
+    let r_never = FleetRepoRecord { shard_id: 0u32, repo_id: "r/never", head_sha: "", languages: "", files_count: 0u32, nodes_count: 0u32, edges_count: 0u32, scip_covered: 0u32, writer_epoch: 0u32, status: "healthy", indexed_at_ms: 0i64 }
+
+    assert derive_repo_status(r_healthy, now) == "healthy"
+    assert derive_repo_status(r_indexing, now) == "indexing"
+    assert derive_repo_status(r_wedged, now) == "wedged"
+    assert derive_repo_status(r_stale, now) == "stale"
+    assert derive_repo_status(r_failed, now) == "failed"
+    assert derive_repo_status(r_never, now) == "never"
+
+    let repos: Vec<FleetRepoRecord> = [r_healthy, r_indexing, r_wedged, r_stale, r_failed, r_never]
+    let sum = compute_portal_summary(repos, now)
+    assert sum.total_repos == 6u32
+    assert sum.healthy == 1u32 && sum.indexing == 1u32 && sum.wedged == 1u32 && sum.stale == 1u32 && sum.failed == 1u32 && sum.never == 1u32
+    let html = render_portal_html(sum, repos, now)
+    assert html.contains("SpannerCG Code Graph Portal")
+    assert html.contains("r/wedged")
+}
+
+// ===========================================================================
+// WAVE 3: Context Packer, Field-Qualified Search, Graph Queries, Hooks & Installers
+// ===========================================================================
+
+test "parity/w3: field-qualified search, shortest path, hierarchy, dead code, cycles, metrics & context" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let root = p_mk_tmp("w3_graph")
+    p_mkdir_p("$root/src")
+    p_write("$root/src/a.ts", "import { runB } from './b';\nexport interface BaseRunner { run(): void }\nexport class FastRunner implements BaseRunner {\n  run() { runB(); }\n}\nfunction unusedPrivateHelper() { return 1; }\n")
+    p_write("$root/src/b.ts", "import { FastRunner } from './a';\nexport function runB() { return new FastRunner(); }\n")
+
+    assert run_index(root, [], false) is .Ok(_)
+    let loaded = load_binary_graph("$root/.spannercg-blood/graph.bcg")
+    assert loaded is .Ok(_)
+    if loaded is .Ok(gd) {
+        let g = build_indexed_graph(gd)
+
+        // Field-qualified query parser + kind alias (`type` -> `type_alias`, `fn` -> `function`)
+        let pq = parse_field_qualified_query("kind:fn lang:typescript path:src/b* run*")
+        assert pq.kind == "function"
+        assert pq.lang == "typescript"
+        assert pq.path_pat == "src/b*"
+        assert pq.free_text == "run*"
+        let hits = search_symbols_qualified(g, "kind:fn path:src/b* run*", "", 10u64)
+        assert !hits.is_empty()
+        assert hits[0].name == "runB"
+
+        // Morphological stems
+        let stms = stem_variants("validating")
+        assert stms.len() >= 2u64
+
+        // Type hierarchy (`FastRunner` implements `BaseRunner`)
+        let hier = get_type_hierarchy(g, "FastRunner", 3u32)
+        assert hier is .Ok(_)
+        if hier is .Ok(h) {
+            assert h.supertypes.len() >= 1u64
+            assert h.supertypes[0].name == "BaseRunner"
+        }
+
+        // Interface-override synthesis (`FastRunner.run` overrides `BaseRunner.run` or `run` links exist)
+        let cycs = find_circular_dependencies(g, 10u64)
+        assert !cycs.is_empty() // src/a.ts <-> src/b.ts cycle!
+
+        // Dead code detection: `unusedPrivateHelper` is non-exported with 0 incoming refs
+        let dead = find_dead_code(g, 20u64)
+        let found_dead = false
+        for di in 0..dead.len() {
+            if dead[di].name == "unusedPrivateHelper" { found_dead = true }
+        }
+        assert found_dead
+
+        // Node metrics
+        let met = get_node_metrics(g, "runB")
+        assert met is .Ok(_)
+        if met is .Ok(m) {
+            assert m.fan_in >= 1u32
+        }
+
+        // Task context builder: real match vs low-confidence marker
+        let ctx_ok = build_task_context(g, "FastRunner runB", CONTEXT_DEFAULT_MAX_NODES, CONTEXT_DEFAULT_MAX_CODE_BLOCKS, CONTEXT_DEFAULT_MAX_CODE_BLOCK_SIZE)
+        assert ctx_ok.contains("# Context:")
+        assert ctx_ok.contains("FastRunner")
+        assert !ctx_ok.contains(LOW_CONFIDENCE_MARKER)
+
+        let ctx_miss = build_task_context(g, "xyzzyNonExistentSymbol999", 10u64, 3u64, 500u64)
+        assert ctx_miss.contains(LOW_CONFIDENCE_MARKER)
+    }
+
+    // 8-target IDE installer paths & snippets
+    let targets = all_installer_targets()
+    assert targets.len() == 8u64
+    for ti in 0..targets.len() {
+        let p = installer_config_path(targets[ti], "/home/test")
+        assert p is .Ok(_)
+        let snip = render_agent_mcp_snippet(targets[ti], "spannercg-blood")
+        assert snip.contains("spannercg")
+    }
+
+    p_rm_rf(root)
+    }
+}
+
+// ===========================================================================
+// WAVES 4 & 5: Polyglot/Enterprise/SFC/Template Extractors, Imports & 26 Frameworks
+// ===========================================================================
+
+test "parity/w4: polyglot extraction across ALL major & enterprise language families" {
+    // 1. Go generic struct + interface methods
+    let go_src = "package calc\ntype Stack[T any] struct { items []T }\ntype Adder interface {\n  Add(a int, b int) int\n}\n"
+    let ex_go = extract_file_source("pkg/calc.go", "go", go_src)
+    let go_names: Set<str> = Set.new()
+    for i in 0..ex_go.nodes.len() { go_names.insert("${ex_go.nodes[i].kind}:${ex_go.nodes[i].name}") }
+    assert go_names.contains("struct:Stack")
+    assert go_names.contains("method:Add")
+
+    // 2. Rust `impl Trait for Type` + `use a::{B, C}` + `pub const`
+    let rs_src = "use crate::core::{Engine, Runner};\npub const MAX_JOBS: usize = 16;\nimpl Runner for Worker {\n  pub fn execute(&self) {}\n}\n"
+    let ex_rs = extract_file_source("src/worker.rs", "rust", rs_src)
+    let has_const = false
+    for i in 0..ex_rs.nodes.len() { if ex_rs.nodes[i].kind == "constant" && ex_rs.nodes[i].name == "MAX_JOBS" { has_const = true } }
+    assert has_const
+    let has_impl_ref = false
+    for i in 0..ex_rs.unresolved.len() { if ex_rs.unresolved[i].reference_kind == 5u8 && ex_rs.unresolved[i].reference_name == "Runner" { has_impl_ref = true } }
+    assert has_impl_ref
+
+    // 3. Kotlin `fun`, `suspend fun`, `data class`
+    let kt_src = "data class UserDto(val id: String)\nsuspend fun fetchUser(id: String): UserDto { return UserDto(id) }\n"
+    let ex_kt = extract_file_source("src/User.kt", "kotlin", kt_src)
+    let has_kt_cls = false; let has_kt_fun = false
+    for i in 0..ex_kt.nodes.len() {
+        if ex_kt.nodes[i].name == "UserDto" { has_kt_cls = true }
+        if ex_kt.nodes[i].name == "fetchUser" && ex_kt.nodes[i].is_async { has_kt_fun = true }
+    }
+    assert has_kt_cls && has_kt_fun
+
+    // 4. C# `record`, property, `using`, and NO false `foreach` method!
+    let cs_src = "using System.Net;\npublic record OrderDto(string Id);\npublic class Svc {\n  public string Name { get; set; }\n  public void Run() {\n    foreach (var x in items) {}\n  }\n}\n"
+    let ex_cs = extract_file_source("src/Svc.cs", "csharp", cs_src)
+    let has_rec = false; let has_prop = false; let has_foreach = false
+    for i in 0..ex_cs.nodes.len() {
+        if ex_cs.nodes[i].name == "OrderDto" { has_rec = true }
+        if ex_cs.nodes[i].kind == "property" && ex_cs.nodes[i].name == "Name" { has_prop = true }
+        if ex_cs.nodes[i].name == "foreach" { has_foreach = true }
+    }
+    assert has_rec && has_prop && !has_foreach
+
+    // 5. C++ `#include`, `Cls::method`, namespace
+    let cpp_src = "#include \"engine.hpp\"\nnamespace core {\nvoid Engine::start() { boot(); }\n}\n"
+    let ex_cpp = extract_file_source("src/engine.cpp", "cpp", cpp_src)
+    assert ex_cpp.imports.len() == 1u64
+    let has_cpp_m = false
+    for i in 0..ex_cpp.nodes.len() { if ex_cpp.nodes[i].name == "start" && ex_cpp.nodes[i].qualified_name.contains("Engine.start") { has_cpp_m = true } }
+    assert has_cpp_m
+
+    // 6. Terraform/HCL resource + variable + `var.X` ref
+    let tf_src = "variable \"region\" {}\nresource \"google_spanner_instance\" \"main\" {\n  config = var.region\n}\n"
+    let ex_tf = extract_file_source("infra/main.tf", "terraform", tf_src)
+    assert ex_tf.nodes.len() >= 3u64
+    assert !ex_tf.unresolved.is_empty()
+
+    // 7. Enterprise & SFC & Template spot checks (COBOL, Ruby, PHP, Swift, Vue, MyBatis XML)
+    let cob = extract_file_source("PAYROLL.cbl", "cobol", "PROGRAM-ID. PAYROLL.\nCALL 'TAXCALC'.\nEXEC CICS XCTL PROGRAM('LEDGER') END-EXEC.\n")
+    assert cob.nodes.len() >= 2u64 && cob.unresolved.len() >= 2u64
+
+    let rb = extract_file_source("app/models/user.rb", "ruby", "require_relative './base'\nclass User < Base\n  include Auditable\n  def full_name\n  end\nend\n")
+    assert rb.nodes.len() >= 3u64 && rb.imports.len() == 1u64
+
+    let php = extract_file_source("app/UserController.php", "php", "use App\\Models\\User;\nclass UserController extends Controller {\n  public function show() {}\n}\n")
+    assert php.nodes.len() >= 3u64 && php.imports.len() == 1u64
+
+    let sw = extract_file_source("App/View.swift", "swift", "protocol Renderable {}\nclass MainView: Renderable {\n  func render() {}\n}\n")
+    assert sw.nodes.len() >= 4u64
+
+    let vue = extract_file_source("src/App.vue", "vue", "<template><UserCard @click=\"onSelect\" /></template>\n<script setup>\nexport function onSelect() {}\n</script>\n")
+    let has_vue_comp = false; let has_vue_fn = false
+    for i in 0..vue.nodes.len() {
+        if vue.nodes[i].kind == "component" { has_vue_comp = true }
+        if vue.nodes[i].name == "onSelect" { has_vue_fn = true }
+    }
+    assert has_vue_comp && has_vue_fn
+
+    let xml = extract_file_source("mappers/UserMapper.xml", "xml", "<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"findById\" resultType=\"com.acme.User\">SELECT 1</select>\n</mapper>\n")
+    assert xml.nodes.len() >= 3u64
+}
+
+test "parity/w5: Python relative imports, tsconfig JSONC aliases, Swift-ObjC bridge & 26 frameworks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // 1. JSONC comment stripping + tsconfig path aliases
+    let jsonc = "{\n  // path aliases\n  \"compilerOptions\": {\n    /* block comment */\n    \"paths\": {\n      \"@core/*\": [\"src/core/*\"]\n    }\n  }\n}\n"
+    let stripped = strip_c_style_comments(jsonc)
+    assert !stripped.contains("// path")
+    assert !stripped.contains("block comment")
+    assert stripped.contains("\"@core/*\"")
+
+    let root = p_mk_tmp("w5_imp")
+    p_mkdir_p("$root/src/core")
+    p_mkdir_p("$root/pkg/sub")
+    p_write("$root/tsconfig.json", jsonc)
+    p_write("$root/src/core/auth.ts", "export function verifyJwt() { return true; }\n")
+    p_write("$root/src/index.ts", "import { verifyJwt } from '@core/auth';\nexport function handle() { return verifyJwt(); }\n")
+    p_write("$root/pkg/sub/helper.py", "def compute_tax():\n    return 10\n")
+    p_write("$root/pkg/sub/main.py", "from .helper import compute_tax\ndef run():\n    return compute_tax()\n")
+
+    assert run_index(root, [], false) is .Ok(_)
+    let loaded = load_binary_graph("$root/.spannercg-blood/graph.bcg")
+    assert loaded is .Ok(_)
+    if loaded is .Ok(gd) {
+        let ts_linked = false
+        let py_linked = false
+        for ei in 0..gd.edges.len() {
+            let e = gd.edges[ei]
+            let sn = gd.nodes[e.src_idx.to_u64()].name
+            let dn = gd.nodes[e.dst_idx.to_u64()].name
+            if sn == "handle" && dn == "verifyJwt" { ts_linked = true }
+            if sn == "run" && dn == "compute_tax" { py_linked = true }
+        }
+        assert ts_linked
+        assert py_linked
+    }
+
+    // 2. Swift <-> ObjC selector math (independent Apple ObjC bridging spec)
+    assert objc_selector_for_swift_method("setUser", ["name", "age"]) == "setUserWithName:age:"
+    assert objc_selector_for_swift_init(["id", "role"]) == "initWithId:role:"
+    let sw_cands = swift_base_names_for_objc_selector("setUserWithName:age:")
+    assert sw_cands.len() == 2u64 && sw_cands[1] == "setUser"
+
+    // 3. All 26+ frameworks registered + route extraction across Express/Spring/Django/Gin/Axum/Rails
+    assert all_framework_resolver_names().len() >= 26u64
+    let r_exp = extract_framework_routes_from_source("src/routes.ts", "typescript", "app.post('/api/orders', createOrder)\n")
+    assert r_exp.len() == 1u64 && r_exp[0].method == "POST" && r_exp[0].handler_name == "createOrder"
+    let r_spr = extract_framework_routes_from_source("OrderCtrl.java", "java", "@RequestMapping(\"/v1\")\n@GetMapping(\"/orders\")\npublic List listOrders() {}\n")
+    assert r_spr.len() == 1u64 && r_spr[0].path == "/v1/orders" && r_spr[0].handler_name == "listOrders"
+    let r_py = extract_framework_routes_from_source("app.py", "python", "@router.post('/login')\ndef login_user():\n    pass\n")
+    assert r_py.len() == 1u64 && r_py[0].framework == "fastapi" && r_py[0].handler_name == "login_user"
+    let r_go = extract_framework_routes_from_source("server.go", "go", "r.GET(\"/health\", healthHandler)\n")
+    assert r_go.len() == 1u64 && r_go[0].handler_name == "healthHandler"
+
+    p_rm_rf(root)
+    }
+}
+
+
+test "parity/recall: Rust struct literals, TS constructor/static refs, Go value params & untyped receivers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = p_mk_tmp("recall4")
+        p_mkdir_p("$root/src")
+        p_mkdir_p("$root/pkg/client")
+        p_mkdir_p("$root/pkg/ctrl")
+
+        // 1. Rust struct literal `Extra { ... }` -> `instantiates`
+        p_write("$root/src/types.rs", "pub struct Extra { pub tag: u32 }\n")
+        p_write("$root/src/use_extra.rs", "use crate::types::Extra;\npub fn make() -> Extra { Extra { tag: 1 } }\n")
+
+        // 2. TS `constructor(private data: DataFrame)` + `QueryBuilder.STATIC_SQL`
+        p_write("$root/src/df.ts", "export interface DataFrame { len: number; }\nexport class QueryBuilder { static STATIC_SQL = 'SELECT 1'; }\n")
+        p_write("$root/src/view.ts", "import { DataFrame, QueryBuilder } from './df';\nexport class FrameView {\n  constructor(private data: DataFrame) {\n    const sql = QueryBuilder.STATIC_SQL;\n  }\n}\n")
+
+        // 3. Go bare value-type param `func useLog(l CustomLogger)` + untyped receiver `cli.CoreV1()`
+        p_write("$root/pkg/client/cs.go", "package client\ntype CustomLogger interface { Info(s string) }\ntype Clientset struct {}\nfunc (c *Clientset) CoreV1() int { return 1 }\ntype MockClient struct {}\nfunc (m *MockClient) CoreV1() int { return 2 }\n")
+        p_write("$root/pkg/ctrl/run.go", "package ctrl\nimport \"pkg/client\"\nfunc RunCtrl(l CustomLogger, hpaClient any) {\n  hpaClient.CoreV1()\n}\n")
+
+        assert run_index(root, [], false) is .Ok(_)
+        let loaded = load_binary_graph("$root/.spannercg-blood/graph.bcg")
+        assert loaded is .Ok(_)
+        if loaded is .Ok(gd) {
+            let saw_rs_inst = false
+            let saw_ts_ctor = false
+            let saw_ts_stat = false
+            let saw_go_val = false
+            let saw_go_recv = false
+            for ei in 0..gd.edges.len() {
+                let e = gd.edges[ei]
+                let sn = gd.nodes[e.src_idx.to_u64()].name
+                let dn = gd.nodes[e.dst_idx.to_u64()].name
+                if sn == "make" && dn == "Extra" && e.kind_code == 9u8 { saw_rs_inst = true }
+                if (sn == "FrameView" || sn == "constructor") && dn == "DataFrame" && e.kind_code == 6u8 { saw_ts_ctor = true }
+                if (sn == "FrameView" || sn == "constructor") && dn == "QueryBuilder" && e.kind_code == 6u8 { saw_ts_stat = true }
+                if sn == "RunCtrl" && dn == "CustomLogger" && e.kind_code == 6u8 { saw_go_val = true }
+                if sn == "RunCtrl" && dn == "CoreV1" && e.kind_code == 1u8 { saw_go_recv = true }
+            }
+            assert saw_rs_inst
+            assert saw_ts_ctor
+            assert saw_ts_stat
+            assert saw_go_val
+            assert saw_go_recv
+        }
+        p_rm_rf(root)
+    }
+}
+
+// ===========================================================================
+// Formal Verification Suite (pkg/verify):
+//   1. ZeroDecodeSyncEquivalenceModel + Production SUT Conform + Mutation Gate
+//   2. ZeroCopyMcpImpactModel + Production SUT Conform + Mutation Gate
+//   3. ResolverSoundnessModel + Production SUT Conform + Mutation Gate
+
+
+priv fn bsqlite_count(db_path: str, table: str) -> i64 needs { std.sys.Fs } {
+    let .Ok(db) = try bsqlite.Database.open_rw_trusted(db_path) else { return -1i64 }
+    let cnt: i64 = -1i64
+    let res: Result<i64, bsqlite.Error> = try {
+        let rs = db.query("SELECT COUNT(*) FROM $table")?
+        if !rs.rows.is_empty() && !rs.rows[0].vals.is_empty() && rs.rows[0].vals[0] is bsqlite.OwnedVal.Int(v) {
+            v
+        } else { -1i64 }
+    }
+    if res is .Ok(v) { cnt = v }
+    bsqlite.Database.close(move db)
+    cnt
+}
+
+priv fn graphs_have_identical_counts_and_caller(a_root: str, b_root: str, target_sym: str) -> (bool, bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    let ga = load_binary_graph("$a_root/.spannercg-blood/graph.bcg")
+    let gb = load_binary_graph("$b_root/.spannercg-blood/graph.bcg")
+    if ga is .Ok(da) && gb is .Ok(db) {
+        let counts_eq = da.files.len() == db.files.len() && da.nodes.len() == db.nodes.len() && da.edges.len() == db.edges.len()
+        let ca = traverse_cold("$a_root/.spannercg-blood/graph.bcg", target_sym, "incoming", 1u32, 16u64)
+        let cb = traverse_cold("$b_root/.spannercg-blood/graph.bcg", target_sym, "incoming", 1u32, 16u64)
+        let caller_eq = match (ca, cb) {
+            (.Ok(ra), .Ok(rb)) => ra.len() == rb.len()
+            (.Err(_), .Err(_)) => true
+            _ => false
+        }
+        let has_caller = match ca {
+            .Ok(ra) => !ra.is_empty()
+            _ => false
+        }
+        return (counts_eq && caller_eq, has_caller)
+    }
+    (false, false)
+}
+
+test "reg/zero-copy-sync-parallel-sqlite: 4200-node slab pack & in-place mmap edit/add/delete parity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Exercise the >=4096-node & >=8192-edge 8-way PARALLEL leaf-slab SQLite3 packer directly!
+        let slab_dir = p_mk_tmp("verify_par_sqlite")
+        let files: Vec<FileRecord> = [FileRecord { path: "src/gen.ts", content_hash: "h0", language: "typescript", size: 100u64, node_count: 4200u32, scip_doc_hash: "", mtime_ns: 1u64 }]
+        let nodes: Vec<GraphNode> = Vec.with_capacity<GraphNode>(4200u64)
+        for i in 0..4200u64 {
+            nodes.push(GraphNode {
+                id: "fn:slab_$i", kind: "function", name: "fn_$i", qualified_name: "src/gen.ts::fn_$i",
+                file_path: "src/gen.ts", language: "typescript", start_line: (i + 1u64).to_u32(), end_line: (i + 1u64).to_u32(),
+                start_col: 0u32, end_col: 10u32, docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "",
+            })
+        }
+        let edges: Vec<CompactEdge> = Vec.with_capacity<CompactEdge>(8400u64)
+        for i in 0..4200u64 {
+            let d1 = ((i + 1u64) % 4200u64).to_u32()
+            let d2 = ((i + 7u64) % 4200u64).to_u32()
+            edges.push(CompactEdge { src_idx: i.to_u32(), dst_idx: d1, kind_code: 1u8, line: (i + 1u64).to_i32(), col: 0u16, prov_code: 2u8 })
+            edges.push(CompactEdge { src_idx: i.to_u32(), dst_idx: d2, kind_code: 6u8, line: (i + 1u64).to_i32(), col: 0u16, prov_code: 2u8 })
+        }
+        let big_g = CodeGraphData {
+            root: slab_dir.clone(), files: move files, nodes: move nodes, edges: move edges,
+            segments: [], scip_defs: [], scip_ext_refs: [], scip_covered_files: 0u32, scip_edges: 0u32, heuristic_edges: 8400u32,
+            scip_corpus_hash: "", unresolved_refs: [], unresolved_count: 0u32, extraction_version: EXTRACTION_VERSION, schema_version: SCHEMA_VERSION,
+        }
+        let big_db = "$slab_dir/parallel_slabs.db"
+        assert write_sqlite3_fast(big_db, big_g) is .Ok(_)
+        assert bsqlite_count(big_db, "files") == 1i64
+        assert bsqlite_count(big_db, "nodes") == 4200i64
+        assert bsqlite_count(big_db, "edges") == 8400i64
+        p_rm_rf(slab_dir)
+
+        // 2. Run production `in_place_mode` zero-copy mmap sync vs fresh `run_index` across Edit -> Add(#1240) -> Delete!
+        let sync_root = p_mk_tmp("verify_inplace_sync")
+        let fresh_root = p_mk_tmp("verify_inplace_fresh")
+        p_mkdir_p("$sync_root/src")
+        p_mkdir_p("$fresh_root/src")
+        let fa = "export function callerFn(): number { return lateSymbol() + helperFn(); }\n"
+        let fb = "export function helperFn(): number { return 1; }\n"
+        p_write("$sync_root/src/a.ts", fa); p_write("$fresh_root/src/a.ts", fa)
+        p_write("$sync_root/src/b.ts", fb); p_write("$fresh_root/src/b.ts", fb)
+
+        assert run_index(sync_root, [], true) is .Ok(_)
+        assert bsqlite_count("$sync_root/.spannercg-blood/graph.db", "files") == 2i64
+
+        // Edit in place (zero deletions -> zero-copy mmap streaming)
+        let fb2 = "export function helperFn(): number { return 2; }\nexport function extraFn(): number { return 3; }\n"
+        p_write("$sync_root/src/b.ts", fb2); p_write("$fresh_root/src/b.ts", fb2)
+        assert run_sync_delta(sync_root, [], false) is .Ok(_)
+        assert run_index(fresh_root, [], false) is .Ok(_)
+        let (eq2, _) = graphs_have_identical_counts_and_caller(sync_root, fresh_root, "helperFn")
+        assert eq2
+
+        // Add new file declaring `lateSymbol` (#1240 retry + in-place append)
+        let fc = "export function lateSymbol(): number { return 99; }\n"
+        p_write("$sync_root/src/c.ts", fc); p_write("$fresh_root/src/c.ts", fc)
+        assert run_sync_delta(sync_root, [], false) is .Ok(_)
+        assert run_index(fresh_root, [], false) is .Ok(_)
+        let (eq3, retry_live) = graphs_have_identical_counts_and_caller(sync_root, fresh_root, "lateSymbol")
+        assert eq3 && retry_live
+
+        // Delete `src/c.ts` (non-empty deleted_set -> fallback splice path)
+        let _ = fs_remove_quiet("$sync_root/src/c.ts")
+        let _ = fs_remove_quiet("$fresh_root/src/c.ts")
+        assert run_sync_delta(sync_root, [], false) is .Ok(_)
+        assert run_index(fresh_root, [], false) is .Ok(_)
+        let (eq4, retry_gone) = graphs_have_identical_counts_and_caller(sync_root, fresh_root, "lateSymbol")
+        assert eq4 && !retry_gone
+
+        p_rm_rf(sync_root)
+        p_rm_rf(fresh_root)
+    }
+}

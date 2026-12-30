@@ -1,0 +1,524 @@
+/// Decoupled Semantic Graph Identity, Caller-Relative Callsites & 1-Row Packed `file_spans`
+/// in Pure Blood 0.0.26.
+///
+/// Solves the "28 inserted lines -> 27,314 Spanner mutations" write-amplification cliff:
+/// - **Location-free semantic `nodes`**: identity (`id = BLAKE3_128(file, qname)`) and
+///   semantic hash exclude `start_line`/`end_line`/`start_col`/`end_col` -> line shifts
+///   emit **0 `nodes` mutations**, **0 incoming-edge deletes/restores**, and **0 index churn**.
+/// - **Coordinate-free semantic `edges`**: PK `(shard_id, repo_id, id, target, kind, occ_ordinal)`
+///   with non-key caller-relative `rel_line = callsite_line - caller.start_line` -> edits above
+///   a caller emit **0 `edges` mutations**; edits inside a caller update `rel_line` in place
+///   with **0 PK delete/insert and 0 `idx_mt_edges_target_kind` writes**.
+/// - **1-row packed `file_spans` (`FS01`)**: stores ALL symbol spans for a file in ONE row
+///   (`~34B/symbol`), preserving **100% exact line/col navigation** and **O(log N) `file:line`
+///   enclosing-symbol lookup** while removing `idx_nodes_file_line` completely!
+namespace spannercg_blood
+
+priv const FS_MAGIC: [u8] = b"FS01"
+priv const FS_HDR_LEN: u64 = 12u64
+
+@derive(Copy, std.Json)
+pub struct FileSpanLoc {
+    pub start_line: u32
+    pub end_line: u32
+    pub start_col: u16
+    pub end_col: u16
+}
+
+@derive(std.Json)
+pub struct FileSpanHit {
+    pub node_id: str
+    pub start_line: u32
+    pub end_line: u32
+    pub start_col: u16
+    pub end_col: u16
+}
+
+@derive(Copy)
+priv struct SpanIdIdxEntry {
+    pub hash64: u64
+    pub entry_off: u32
+}
+
+@inline @overflow(wrap) priv fn span_id_hash64(s: str) -> u64 {
+    let sb: [u8] = s
+    let d = std.hash.blake3(sb)
+    (d[0].to_u64() << 56u64) | (d[1].to_u64() << 48u64) | (d[2].to_u64() << 40u64) | (d[3].to_u64() << 32u64)
+        | (d[4].to_u64() << 24u64) | (d[5].to_u64() << 16u64) | (d[6].to_u64() << 8u64) | d[7].to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Packed Binary `file_spans` (`FS01`): 1 Row per File, Exact Navigation + O(log N) Lookup
+// ---------------------------------------------------------------------------
+
+/// Packs all nodes of a single file into a compact binary `FS01` blob:
+/// - Entries sorted by `(start_line, end_line, start_col)` for exact `file:line` enclosing-symbol search.
+/// - Trailing `id_idx` sorted by `BLAKE3_64(node_id)` for O(log N) `node_id -> FileSpanLoc` navigation.
+pub fn encode_file_spans(file_nodes: Vec<GraphNode>) -> Vec<u8> {
+    let n = file_nodes.len()
+    let ord: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { ord.push(i.to_u32()) }
+    ord.sort_by { a, b =>
+        let na = file_nodes[a.to_u64()]
+        let nb = file_nodes[b.to_u64()]
+        match na.start_line.cmp(nb.start_line) {
+            .Equal => match nb.end_line.cmp(na.end_line) { // wider enclosing span first on tie!
+                .Equal => na.start_col.cmp(nb.start_col)
+                other => other
+            }
+            other => other
+        }
+    }
+
+    let entries = std.bytes.Bytes.with_capacity(n * 36u64 + 16u64)
+    let id_idx: Vec<SpanIdIdxEntry> = Vec.with_capacity<SpanIdIdxEntry>(n)
+    for i in 0..n {
+        let nd = file_nodes[ord[i].to_u64()]
+        let off = (FS_HDR_LEN + entries.len()).to_u32()
+        entries.push_u32_le(nd.start_line)
+        entries.push_u32_le(nd.end_line)
+        entries.push_u16_le(nd.start_col.to_u16())
+        entries.push_u16_le(nd.end_col.to_u16())
+        let idb: [u8] = nd.id
+        let id_len = if idb.len() > 65535u64 { 65535u64 } else { idb.len() }
+        entries.push_u16_le(id_len.to_u16())
+        if id_len > 0u64 { entries.push_bytes(idb[0..id_len]) }
+        id_idx.push(SpanIdIdxEntry { hash64: span_id_hash64(nd.id), entry_off: off })
+    }
+    id_idx.sort_by { a, b =>
+        match a.hash64.cmp(b.hash64) {
+            .Equal => a.entry_off.cmp(b.entry_off)
+            other => other
+        }
+    }
+
+    let off_id_idx = (FS_HDR_LEN + entries.len()).to_u32()
+    let out = std.bytes.Bytes.with_capacity(FS_HDR_LEN + entries.len() + (n * 12u64))
+    out.push_bytes(FS_MAGIC)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(off_id_idx)
+    out.push_bytes(entries.view_of())
+    for i in 0..n {
+        out.push_u64_le(id_idx[i].hash64)
+        out.push_u32_le(id_idx[i].entry_off)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@inline priv fn peek_u16_le_s(d: [u8], p: u64) -> u16 {
+    (d[p].to_u16()) | (d[p + 1u64].to_u16() << 8u16)
+}
+
+/// O(log N) exact `node_id -> FileSpanLoc` lookup directly inside a packed `FS01` blob!
+pub fn lookup_span_by_node_id(blob: [u8], node_id: str) -> Option<FileSpanLoc> {
+    if blob.len() < FS_HDR_LEN { return .None }
+    for i in 0..4u64 { if blob[i] != FS_MAGIC[i] { return .None } }
+    let n = peek_u32_le(blob, 4u64).to_u64()
+    let off_idx = peek_u32_le(blob, 8u64).to_u64()
+    if n == 0u64 || off_idx < FS_HDR_LEN || off_idx > blob.len() || n * 12u64 > blob.len() - off_idx {
+        return .None
+    }
+    let th = span_id_hash64(node_id)
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        let mh = peek_u64_le(blob, off_idx + (mid * 12u64))
+        if mh < th { lo = mid + 1u64 } else { hi = mid }
+    }
+    while lo < n {
+        let base = off_idx + (lo * 12u64)
+        if peek_u64_le(blob, base) != th { break }
+        let eoff = peek_u32_le(blob, base + 8u64).to_u64()
+        if eoff >= FS_HDR_LEN && off_idx >= 14u64 && eoff <= off_idx - 14u64 {
+            let id_len = peek_u16_le_s(blob, eoff + 12u64).to_u64()
+            if id_len <= off_idx - (eoff + 14u64) && str_eq_bytes(node_id, blob, eoff + 14u64, eoff + 14u64 + id_len) {
+                return .Some(FileSpanLoc {
+                    start_line: peek_u32_le(blob, eoff),
+                    end_line: peek_u32_le(blob, eoff + 4u64),
+                    start_col: peek_u16_le_s(blob, eoff + 8u64),
+                    end_col: peek_u16_le_s(blob, eoff + 10u64),
+                })
+            }
+        }
+        lo += 1u64
+    }
+    .None
+}
+
+/// Finds the innermost enclosing symbol at 1-indexed `line` inside a packed `FS01` blob
+/// (replaces `idx_nodes_file_line` with 1 single-row point read + in-RAM scan!).
+priv fn find_enclosing_symbol_in_spans(blob: [u8], line: u32) -> Option<FileSpanHit> {
+    if blob.len() < FS_HDR_LEN { return .None }
+    for i in 0..4u64 { if blob[i] != FS_MAGIC[i] { return .None } }
+    let n = peek_u32_le(blob, 4u64).to_u64()
+    let off_idx = peek_u32_le(blob, 8u64).to_u64()
+    if n == 0u64 || off_idx < FS_HDR_LEN || off_idx > blob.len() { return .None }
+
+    let p = FS_HDR_LEN
+    let best_found = false
+    let best_width: u32 = std.u32.MAX
+    let best_sl: u32 = 0u32; let best_el: u32 = 0u32
+    let best_sc: u16 = 0u16; let best_ec: u16 = 0u16
+    let best_id_off: u64 = 0u64; let best_id_len: u64 = 0u64
+
+    for _ in 0..n {
+        if off_idx < 14u64 || p > off_idx - 14u64 { break }
+        let sl = peek_u32_le(blob, p)
+        let el = peek_u32_le(blob, p + 4u64)
+        let sc = peek_u16_le_s(blob, p + 8u64)
+        let ec = peek_u16_le_s(blob, p + 10u64)
+        let id_len = peek_u16_le_s(blob, p + 12u64).to_u64()
+        let id_off = p + 14u64
+        if id_len > off_idx - id_off { break }
+        if sl > line { break } // sorted ascending by start_line -> early exit!
+        if line >= sl && line <= el {
+            let width = el - sl
+            if !best_found || width <= best_width {
+                best_found = true
+                best_width = width
+                best_sl = sl; best_el = el; best_sc = sc; best_ec = ec
+                best_id_off = id_off; best_id_len = id_len
+            }
+        }
+        p = id_off + id_len
+    }
+    if !best_found { return .None }
+    .Some(FileSpanHit {
+        node_id: std.text.from_utf8_lossy(blob[best_id_off..(best_id_off + best_id_len)]),
+        start_line: best_sl, end_line: best_el, start_col: best_sc, end_col: best_ec,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Semantic Node & Coordinate-Free Relative Edge Representation
+// ---------------------------------------------------------------------------
+
+/// Location-free semantic edge: PK is `(src_id, dst_id, kind_code, occ_ordinal)`.
+/// `rel_line` is ALWAYS caller-relative (`edge.line - caller.start_line`) for non-`contains` edges
+/// (including `file` nodes, which have `start_line = 1` in `file_spans`), and `0` for `contains`
+/// (whose declaration line is `span[dst_id].start_line`).
+pub struct SemanticEdge {
+    pub src_id: str
+    pub dst_id: str
+    pub kind_code: u8
+    pub occ_ordinal: u32
+    pub rel_line: i32
+    pub col: u16
+    pub prov_code: u8
+}
+
+/// Exact round-trip recovery of the original absolute callsite line from `file_spans` + `SemanticEdge`!
+/// Uniformly requires ONLY `file_spans` + `SemanticEdge` (no `nodes.kind` join needed!).
+pub fn resolve_exact_edge_line(span_blob: [u8], e: SemanticEdge) -> i32 {
+    if e.kind_code == 0u8 {
+        // `contains`: declaration line is the child node's exact `start_line`!
+        match lookup_span_by_node_id(span_blob, e.dst_id) {
+            .Some(loc) => return loc.start_line.to_i32()
+            .None => return e.rel_line
+        }
+    }
+    match lookup_span_by_node_id(span_blob, e.src_id) {
+        .Some(loc) => loc.start_line.to_i32() + e.rel_line
+        .None => e.rel_line
+    }
+}
+
+/// Converts a file's outgoing edges into deterministic coordinate-free `SemanticEdge`s!
+pub fn build_semantic_edges_for_file(
+    file_path: str,
+    all_nodes: Vec<GraphNode>,
+    all_edges: Vec<CompactEdge>,
+) -> Vec<SemanticEdge> {
+    let nn = all_nodes.len()
+    // Collect edges belonging to `file_path` in deterministic `(src_id, dst_id, kind, line, col)` order
+    let idxs: Vec<u32> = []
+    for ei in 0..all_edges.len() {
+        let e = all_edges[ei]
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si < nn && di < nn && all_nodes[si].file_path == file_path {
+            idxs.push(ei.to_u32())
+        }
+    }
+    idxs.sort_by { a, b =>
+        let ea = all_edges[a.to_u64()]
+        let eb = all_edges[b.to_u64()]
+        match all_nodes[ea.src_idx.to_u64()].id.cmp(all_nodes[eb.src_idx.to_u64()].id) {
+            .Equal => match all_nodes[ea.dst_idx.to_u64()].id.cmp(all_nodes[eb.dst_idx.to_u64()].id) {
+                .Equal => match ea.kind_code.cmp(eb.kind_code) {
+                    .Equal => match ea.line.cmp(eb.line) {
+                        .Equal => ea.col.cmp(eb.col)
+                        other => other
+                    }
+                    other => other
+                }
+                other => other
+            }
+            other => other
+        }
+    }
+
+    let out: Vec<SemanticEdge> = Vec.with_capacity<SemanticEdge>(idxs.len())
+    let occ_counts: Map<str, u32> = Map.with_capacity<str, u32>(idxs.len() + 16u64)
+    for i in 0..idxs.len() {
+        let e = all_edges[idxs[i].to_u64()]
+        let src = all_nodes[e.src_idx.to_u64()]
+        let dst = all_nodes[e.dst_idx.to_u64()]
+        let rel_l: i32 = if e.kind_code == 0u8 {
+            0i32
+        } else {
+            e.line - src.start_line.to_i32()
+        }
+        let pk_base = "${src.id}\0${dst.id}\0${e.kind_code}"
+        let ord = occ_counts.lookup(pk_base) ?? 0u32
+        occ_counts.insert(pk_base, ord + 1u32)
+        out.push(SemanticEdge {
+            src_id: src.id.clone(),
+            dst_id: dst.id.clone(),
+            kind_code: e.kind_code,
+            occ_ordinal: ord,
+            rel_line: rel_l,
+            col: e.col,
+            prov_code: e.prov_code,
+        })
+    }
+    out
+}
+
+/// Location-free semantic equality check for two `GraphNode`s with the same `id`!
+/// Deliberately excludes `start_line`, `end_line`, `start_col`, `end_col`.
+@inline pub fn node_semantically_equal(a: GraphNode, b: GraphNode) -> bool {
+    a.kind == b.kind
+        && a.name == b.name
+        && a.qualified_name == b.qualified_name
+        && a.file_path == b.file_path
+        && a.language == b.language
+        && a.docstring == b.docstring
+        && a.signature == b.signature
+        && a.visibility == b.visibility
+        && a.is_exported == b.is_exported
+        && a.is_async == b.is_async
+}
+
+// ---------------------------------------------------------------------------
+// 3. Semantic File Diff & Exact Legacy-vs-Decoupled Spanner Mutation Comparison
+// ---------------------------------------------------------------------------
+
+pub struct SemanticFileDiff {
+    pub shard_id: u32
+    pub repo_id: str
+    pub file: FileRecord
+    pub span_blob: Vec<u8>
+    pub nodes_insert: Vec<GraphNode>
+    pub nodes_update: Vec<GraphNode>
+    pub nodes_delete_ids: Vec<str>
+    pub edges_insert: Vec<SemanticEdge>
+    pub edges_update: Vec<SemanticEdge>     // non-key `(rel_line, col, prov)` update ONLY (0 index churn!)
+    pub edges_delete: Vec<SemanticEdge>
+    pub unchanged_nodes: u32
+    pub unchanged_edges: u32
+    pub incoming_edges_spared: u32          // cross-file edges into surviving nodes NEVER deleted/restored!
+    pub decoupled_row_mutations: u32
+    pub decoupled_total_mutations: u32      // row + secondary index writes
+    pub legacy_row_mutations: u32           // upstream `deleteFiles` + incoming restore + full re-insert
+    pub legacy_total_mutations: u32         // upstream row + 5 index writes
+}
+
+@derive(std.Json)
+pub struct SemanticDiffSummary {
+    pub file_path: str
+    pub total_nodes_after: u32
+    pub total_edges_after: u32
+    pub nodes_inserted: u32
+    pub nodes_updated: u32
+    pub nodes_deleted: u32
+    pub nodes_unchanged: u32
+    pub edges_inserted: u32
+    pub edges_updated_inplace: u32
+    pub edges_deleted: u32
+    pub edges_unchanged: u32
+    pub incoming_edges_spared: u32
+    pub span_blob_bytes: u32
+    pub decoupled_row_mutations: u32
+    pub decoupled_total_mutations: u32
+    pub legacy_row_mutations: u32
+    pub legacy_total_mutations: u32
+    pub reduction_factor_x10: u32           // e.g. 136570 = 13,657.0x fewer mutations!
+}
+
+/// Computes the exact minimal decoupled Spanner diff for a modified file, preserving
+/// 100% exact line/col navigation via `file_spans` and comparing directly against
+/// upstream SpannerCG's coupled `deleteFiles` + coordinate-PK mutation count!
+pub fn diff_file_semantic(
+    shard_id: u32,
+    repo_id: str,
+    new_file: FileRecord,
+    old_file_nodes: Vec<GraphNode>,
+    old_file_edges: Vec<SemanticEdge>,
+    new_file_nodes: Vec<GraphNode>,
+    new_file_edges: Vec<SemanticEdge>,
+    incoming_cross_file_edges: u32,
+) -> SemanticFileDiff {
+    let old_node_map: Map<str, u64> = Map.with_capacity<str, u64>(old_file_nodes.len() + 8u64)
+    for i in 0..old_file_nodes.len() {
+        if !old_node_map.contains(old_file_nodes[i].id) {
+            old_node_map.insert(old_file_nodes[i].id.clone(), i)
+        }
+    }
+    let new_node_seen: Set<str> = Set.with_capacity<str>(new_file_nodes.len() + 8u64)
+
+    let nodes_insert: Vec<GraphNode> = []
+    let nodes_update: Vec<GraphNode> = []
+    let nodes_delete_ids: Vec<str> = []
+    let unchanged_nodes: u32 = 0u32
+    let name_changed_updates: u32 = 0u32
+
+    for i in 0..new_file_nodes.len() {
+        let nd = new_file_nodes[i]
+        if new_node_seen.contains(nd.id) { continue }
+        new_node_seen.insert(nd.id.clone())
+        match old_node_map.lookup(nd.id) {
+            .Some(oi) => {
+                let old_nd = old_file_nodes[oi]
+                if node_semantically_equal(old_nd, nd) {
+                    unchanged_nodes += 1u32
+                } else {
+                    if old_nd.name != nd.name { name_changed_updates += 1u32 }
+                    nodes_update.push(nd.clone())
+                }
+            }
+            .None => nodes_insert.push(nd.clone())
+        }
+    }
+    let old_del_seen: Set<str> = Set.new()
+    for i in 0..old_file_nodes.len() {
+        let oid = old_file_nodes[i].id
+        if !new_node_seen.contains(oid) && !old_del_seen.contains(oid) {
+            old_del_seen.insert(oid.clone())
+            nodes_delete_ids.push(oid.clone())
+        }
+    }
+
+    // Semantic edge diff by coordinate-free PK `(src_id, dst_id, kind_code, occ_ordinal)`!
+    let old_edge_map: Map<str, u64> = Map.with_capacity<str, u64>(old_file_edges.len() + 16u64)
+    for i in 0..old_file_edges.len() {
+        let e = old_file_edges[i]
+        let k = "${e.src_id}\0${e.dst_id}\0${e.kind_code}\0${e.occ_ordinal}"
+        old_edge_map.insert(k, i)
+    }
+    let new_edge_seen: Set<str> = Set.with_capacity<str>(new_file_edges.len() + 16u64)
+    let edges_insert: Vec<SemanticEdge> = []
+    let edges_update: Vec<SemanticEdge> = []
+    let edges_delete: Vec<SemanticEdge> = []
+    let unchanged_edges: u32 = 0u32
+
+    for i in 0..new_file_edges.len() {
+        let e = new_file_edges[i]
+        let k = "${e.src_id}\0${e.dst_id}\0${e.kind_code}\0${e.occ_ordinal}"
+        new_edge_seen.insert(k.clone())
+        match old_edge_map.lookup(k) {
+            .Some(oi) => {
+                let oe = old_file_edges[oi]
+                if oe.rel_line == e.rel_line && oe.col == e.col && oe.prov_code == e.prov_code {
+                    unchanged_edges += 1u32
+                } else {
+                    // Coordinate-free PK unchanged -> in-place UPDATE, ZERO secondary-index mutations!
+                    edges_update.push(e.clone())
+                }
+            }
+            .None => edges_insert.push(e.clone())
+        }
+    }
+    let cascaded_edges: u32 = 0u32
+    for i in 0..old_file_edges.len() {
+        let oe = old_file_edges[i]
+        // Outgoing edges of a deleted node cascade automatically via `ON DELETE CASCADE`!
+        if old_del_seen.contains(oe.src_id) {
+            cascaded_edges += 1u32
+            continue
+        }
+        let k = "${oe.src_id}\0${oe.dst_id}\0${oe.kind_code}\0${oe.occ_ordinal}"
+        if !new_edge_seen.contains(k) {
+            edges_delete.push(oe.clone())
+        }
+    }
+
+    let span_blob = encode_file_spans(new_file_nodes)
+
+    // Exact Spanner mutation accounting (base rows + secondary index entries):
+    // Decoupled:
+    //  - 1 `files` update + 1 `file_spans` upsert = 2 base rows
+    //  - `nodes_insert`: 1 base + 2 local indexes (`idx_mt_nodes_name`, `idx_mt_nodes_lower`) = 3
+    //  - `nodes_delete`: 1 base + 2 local indexes = 3 (+ 2 per cascaded outgoing edge!)
+    //  - `nodes_update`: 1 base (+ 4 index del+ins ONLY if `name` changed!)
+    //  - `edges_insert` / `edges_delete`: 1 base + 1 `idx_mt_edges_target_kind` = 2
+    //  - `edges_update`: 1 base + 0 index writes!
+    let ni_c = nodes_insert.len().to_u32()
+    let nu_c = nodes_update.len().to_u32()
+    let nd_c = nodes_delete_ids.len().to_u32()
+    let ei_c = edges_insert.len().to_u32()
+    let eu_c = edges_update.len().to_u32()
+    let ed_c = edges_delete.len().to_u32()
+
+    let dec_rows = 2u32 + ni_c + nu_c + nd_c + ei_c + eu_c + ed_c + cascaded_edges
+    let dec_total = 2u32
+        + (ni_c * 3u32)
+        + (nd_c * 3u32)
+        + (cascaded_edges * 2u32)
+        + nu_c + (name_changed_updates * 4u32)
+        + (ei_c * 2u32)
+        + (ed_c * 2u32)
+        + eu_c
+
+    // Legacy coupled upstream SpannerCG (`spanner-push.ts` + `schema.spanner.sql`):
+    //  - `deleteFiles`: 1 `files` del + `old_nodes` del (each cascades `old_edges` + 4 secondary indexes + 1 search index = 6 writes/node + 2 writes/edge)
+    //  - incoming cross-file edges into file's nodes: deleted + restored = 2 × (base + `idx_edges_target_kind`) = 4 writes/incoming edge
+    //  - `storeFileBundles`: 1 `files` ins + `new_nodes` ins (× 6 writes/node) + `new_edges` ins (× 2 writes/edge)
+    let old_n = old_node_map.len().to_u32()
+    let new_n = new_node_seen.len().to_u32()
+    let old_e = old_file_edges.len().to_u32()
+    let new_e = new_file_edges.len().to_u32()
+    let leg_rows = 2u32 + old_n + new_n + old_e + new_e + (incoming_cross_file_edges * 2u32)
+    let leg_total = 2u32
+        + ((old_n + new_n) * 6u32)
+        + ((old_e + new_e) * 2u32)
+        + (incoming_cross_file_edges * 4u32)
+
+    let spared = if nd_c == 0u32 { incoming_cross_file_edges } else { 0u32 }
+
+    SemanticFileDiff {
+        shard_id, repo_id: repo_id.clone(), file: new_file.clone(), span_blob,
+        nodes_insert, nodes_update, nodes_delete_ids,
+        edges_insert, edges_update, edges_delete,
+        unchanged_nodes, unchanged_edges, incoming_edges_spared: spared,
+        decoupled_row_mutations: dec_rows, decoupled_total_mutations: dec_total,
+        legacy_row_mutations: leg_rows, legacy_total_mutations: leg_total,
+    }
+}
+
+pub fn summarize_semantic_diff(d: SemanticFileDiff) -> SemanticDiffSummary {
+    let red_x10: u32 = if d.decoupled_total_mutations > 0u32 {
+        ((d.legacy_total_mutations.to_u64() * 10u64) / d.decoupled_total_mutations.to_u64()).to_u32()
+    } else { 0u32 }
+    SemanticDiffSummary {
+        file_path: d.file.path.clone(),
+        total_nodes_after: d.unchanged_nodes + d.nodes_insert.len().to_u32() + d.nodes_update.len().to_u32(),
+        total_edges_after: d.unchanged_edges + d.edges_insert.len().to_u32() + d.edges_update.len().to_u32(),
+        nodes_inserted: d.nodes_insert.len().to_u32(),
+        nodes_updated: d.nodes_update.len().to_u32(),
+        nodes_deleted: d.nodes_delete_ids.len().to_u32(),
+        nodes_unchanged: d.unchanged_nodes,
+        edges_inserted: d.edges_insert.len().to_u32(),
+        edges_updated_inplace: d.edges_update.len().to_u32(),
+        edges_deleted: d.edges_delete.len().to_u32(),
+        edges_unchanged: d.unchanged_edges,
+        incoming_edges_spared: d.incoming_edges_spared,
+        span_blob_bytes: d.span_blob.len().to_u32(),
+        decoupled_row_mutations: d.decoupled_row_mutations,
+        decoupled_total_mutations: d.decoupled_total_mutations,
+        legacy_row_mutations: d.legacy_row_mutations,
+        legacy_total_mutations: d.legacy_total_mutations,
+        reduction_factor_x10: red_x10,
+    }
+}

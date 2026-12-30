@@ -1,0 +1,1691 @@
+/// Integer-Indexed, Multi-Core Heuristic Resolver in Pure Blood 0.0.26.
+/// Features for 50k-repo call-resolution accuracy & speed:
+/// 1. Exact package-qualifier resolution (`billing.ApproveInvoice` -> imported `billing` pkg FIRST!)
+/// 2. Type/Receiver-qualified method resolution (`Handler.Execute` / `Service.process` -> exact owner!)
+/// 3. 4-tier scoped resolution (imported pkg -> imported files -> same file -> same dir -> unique global)
+/// 4. 16-byte `CompactEdge` + `Set<u64>` integer dedup (zero per-edge string formatting!)
+/// 5. Strict SpannerCG SCIP partition invariant: SCIP-covered files emit 0 heuristic edges.
+namespace spannercg_blood
+
+@inline @overflow(wrap) pub fn str_eq_bytes(s: str, d: [u8], lo: u64, hi: u64) -> bool {
+    let sb: [u8] = s
+    if sb.len() != hi - lo { return false }
+    for i in 0..sb.len() {
+        if sb[i] != d[lo + i] { return false }
+    }
+    true
+}
+
+@inline @overflow(wrap) priv fn b_eq_r(d: [u8], lo: u64, hi: u64, pat: [u8]) -> bool {
+    let m = pat.len()
+    if hi - lo != m { return false }
+    for i in 0..m { if d[lo + i] != pat[i] { return false } }
+    true
+}
+
+@inline @overflow(wrap) priv fn b_starts_r(d: [u8], lo: u64, hi: u64, pat: [u8]) -> bool {
+    let m = pat.len()
+    if hi - lo < m { return false }
+    for i in 0..m { if d[lo + i] != pat[i] { return false } }
+    true
+}
+
+/// Zero-allocation language-aware raw-byte builtin filter (kept `@inline(never)` so hot
+/// extract/resolve loops stay well inside 32 KiB L1I!). Language-scoped so Go `fmt`/`log`
+/// or Python `str`/`int`/`len` never mask real TypeScript functions of the same name!
+@inline(never) @overflow(wrap)
+pub fn is_builtin_bytes(lang: str, d: [u8], lo: u64, hi: u64) -> bool {
+    let ln = hi - lo
+    if ln == 0u64 { return true }
+    if lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx" {
+        if b_starts_r(d, lo, hi, b"console.") || b_starts_r(d, lo, hi, b"Object.")
+            || b_starts_r(d, lo, hi, b"Array.") || b_starts_r(d, lo, hi, b"Math.")
+            || b_starts_r(d, lo, hi, b"JSON.") || b_starts_r(d, lo, hi, b"Promise.")
+            || b_starts_r(d, lo, hi, b"process.") || b_starts_r(d, lo, hi, b"stdout.")
+            || b_starts_r(d, lo, hi, b"stderr.") || b_starts_r(d, lo, hi, b"Buffer.")
+        {
+            return true
+        }
+        if ln == 1u64 || ln > 11u64 { return false }
+        if ln == 3u64 { return b_eq_r(d, lo, hi, b"new") || b_eq_r(d, lo, hi, b"Map") || b_eq_r(d, lo, hi, b"Set") }
+        if ln == 4u64 { return b_eq_r(d, lo, hi, b"Date") || b_eq_r(d, lo, hi, b"Math") || b_eq_r(d, lo, hi, b"JSON") }
+        if ln == 5u64 { return b_eq_r(d, lo, hi, b"super") || b_eq_r(d, lo, hi, b"fetch") || b_eq_r(d, lo, hi, b"Array") || b_eq_r(d, lo, hi, b"Error") }
+        if ln == 6u64 {
+            return b_eq_r(d, lo, hi, b"window") || b_eq_r(d, lo, hi, b"global") || b_eq_r(d, lo, hi, b"Object")
+                || b_eq_r(d, lo, hi, b"String") || b_eq_r(d, lo, hi, b"Number") || b_eq_r(d, lo, hi, b"RegExp")
+        }
+        return b_eq_r(d, lo, hi, b"console") || b_eq_r(d, lo, hi, b"document") || b_eq_r(d, lo, hi, b"process")
+            || b_eq_r(d, lo, hi, b"Promise") || b_eq_r(d, lo, hi, b"Boolean") || b_eq_r(d, lo, hi, b"require")
+            || b_eq_r(d, lo, hi, b"setTimeout") || b_eq_r(d, lo, hi, b"setInterval")
+    }
+    if ln < 2u64 { return true }
+    if lang == "go" && (b_starts_r(d, lo, hi, b"fmt.") || b_starts_r(d, lo, hi, b"strings.")
+        || b_starts_r(d, lo, hi, b"errors.") || b_starts_r(d, lo, hi, b"context.")
+        || b_starts_r(d, lo, hi, b"strconv.") || b_starts_r(d, lo, hi, b"time.")
+        || b_starts_r(d, lo, hi, b"os.") || b_starts_r(d, lo, hi, b"slog.") || b_starts_r(d, lo, hi, b"log."))
+    {
+        return true
+    }
+    if ln > 11u64 { return false }
+    if ln == 2u64 { return b_eq_r(d, lo, hi, b"os") || b_eq_r(d, lo, hi, b"io") }
+    if ln == 3u64 {
+        return b_eq_r(d, lo, hi, b"fmt") || b_eq_r(d, lo, hi, b"net") || b_eq_r(d, lo, hi, b"log")
+            || b_eq_r(d, lo, hi, b"sql") || b_eq_r(d, lo, hi, b"len") || b_eq_r(d, lo, hi, b"cap")
+            || b_eq_r(d, lo, hi, b"new") || b_eq_r(d, lo, hi, b"str") || b_eq_r(d, lo, hi, b"int")
+            || b_eq_r(d, lo, hi, b"cls")
+    }
+    if ln == 4u64 {
+        return b_eq_r(d, lo, hi, b"http") || b_eq_r(d, lo, hi, b"sort") || b_eq_r(d, lo, hi, b"sync")
+            || b_eq_r(d, lo, hi, b"time") || b_eq_r(d, lo, hi, b"path") || b_eq_r(d, lo, hi, b"json")
+            || b_eq_r(d, lo, hi, b"make") || b_eq_r(d, lo, hi, b"copy") || b_eq_r(d, lo, hi, b"list")
+            || b_eq_r(d, lo, hi, b"dict") || b_eq_r(d, lo, hi, b"open") || b_eq_r(d, lo, hi, b"self")
+            || b_eq_r(d, lo, hi, b"free")
+    }
+    if ln == 5u64 {
+        return b_eq_r(d, lo, hi, b"bytes") || b_eq_r(d, lo, hi, b"close") || b_eq_r(d, lo, hi, b"panic")
+            || b_eq_r(d, lo, hi, b"print") || b_eq_r(d, lo, hi, b"range") || b_eq_r(d, lo, hi, b"float")
+            || b_eq_r(d, lo, hi, b"tuple") || b_eq_r(d, lo, hi, b"super")
+    }
+    if ln == 6u64 {
+        return b_eq_r(d, lo, hi, b"errors") || b_eq_r(d, lo, hi, b"append") || b_eq_r(d, lo, hi, b"delete")
+            || b_eq_r(d, lo, hi, b"printf") || b_eq_r(d, lo, hi, b"malloc") || b_eq_r(d, lo, hi, b"calloc")
+            || b_eq_r(d, lo, hi, b"memcpy") || b_eq_r(d, lo, hi, b"memset") || b_eq_r(d, lo, hi, b"strlen")
+            || b_eq_r(d, lo, hi, b"strcmp") || b_eq_r(d, lo, hi, b"strcpy")
+    }
+    b_eq_r(d, lo, hi, b"strings") || b_eq_r(d, lo, hi, b"strconv") || b_eq_r(d, lo, hi, b"context")
+        || b_eq_r(d, lo, hi, b"getattr") || b_eq_r(d, lo, hi, b"setattr") || b_eq_r(d, lo, hi, b"fprintf")
+        || b_eq_r(d, lo, hi, b"sprintf") || b_eq_r(d, lo, hi, b"realloc") || b_eq_r(d, lo, hi, b"isinstance")
+}
+
+/// Zero-allocation byte-range split of `a.b.C` into `(q_lo, q_hi, nm_lo, nm_hi)`.
+@inline @overflow(wrap) pub fn split_qualifier_bytes(b: [u8]) -> (u64, u64, u64, u64) {
+    let n = b.len()
+    if n == 0u64 { return (0u64, 0u64, 0u64, 0u64) }
+    let i = n
+    let dot: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '.' { dot = i; break }
+    }
+    if dot == n || dot == 0u64 || dot + 1u64 >= n {
+        return (0u64, 0u64, 0u64, n)
+    }
+    let j = dot
+    let q_lo: u64 = 0u64
+    while j > 0u64 {
+        j -= 1u64
+        if b[j] == '.' { q_lo = j + 1u64; break }
+    }
+    (q_lo, dot, dot + 1u64, n)
+}
+
+/// Zero-allocation hash of `owner` in `file.go::Handler.Execute` (0 if no owner!).
+@inline @overflow(wrap) pub fn owner_hash_from_qname(qn: str) -> u64 {
+    let b: [u8] = qn
+    let n = b.len()
+    let sep: u64 = 0u64
+    let i = n
+    while i >= 2u64 {
+        i -= 1u64
+        if b[i] == ':' && b[i - 1u64] == ':' { sep = i + 1u64; break }
+    }
+    let k = n
+    while k > sep {
+        k -= 1u64
+        if b[k] == '.' {
+            if k > sep { return fnv1a_bytes(b[sep..k]) }
+            return 0u64
+        }
+    }
+    0u64
+}
+
+priv fn parent_dir(p: str) -> str {
+    let slash = try { p.rfind("/")? } catch { std.NotFound => 0u64 }
+    if slash > 0u64 { p[0..slash].clone() } else { "" }
+}
+
+priv fn path_basename(p: str) -> str {
+    let slash = try { p.rfind("/")? } catch { std.NotFound => 0u64 }
+    if slash > 0u64 && slash + 1u64 < p.len() { p[(slash + 1u64)..p.len()].clone() } else { p.clone() }
+}
+
+/// Zero-clone import target lookup: returns `(pkg_hash, dir_bucket_idx_or_MAX, single_file_idx_or_MAX)`.
+/// Eliminates 30,000+ `Vec<u32>.clone()` + `str.clone()` heap allocations on large Go/TS repos!
+pub fn resolve_import_target_fast(
+    file_path: str,
+    spec: str,
+    file_to_idx: Map<str, u32>,
+    dir_to_bucket: Map<str, u64>,
+    go_mod_prefix: str,
+) -> (u64, u64, u32) {
+    if spec.is_empty() { return (0u64, std.u64.MAX, std.u32.MAX) }
+
+    if !go_mod_prefix.is_empty() && spec.starts_with(go_mod_prefix) {
+        let rel_dir = spec[go_mod_prefix.len()..spec.len()]
+        if dir_to_bucket.lookup(rel_dir) is .Some(bi) {
+            let rb: [u8] = rel_dir
+            let k = rb.len()
+            let st: u64 = 0u64
+            while k > 0u64 {
+                k -= 1u64
+                if rb[k] == '/' { st = k + 1u64; break }
+            }
+            let ph = if st < rb.len() { fnv1a_bytes(rb[st..rb.len()]) } else { 0u64 }
+            return (ph, bi, std.u32.MAX)
+        }
+        return (0u64, std.u64.MAX, std.u32.MAX)
+    }
+
+    if spec.starts_with("./") || spec.starts_with("../") {
+        let base_dir = parent_dir(file_path)
+        let combined = if base_dir.is_empty() { spec.clone() } else { "$base_dir/$spec" }
+        let norm = std.path.normalize(combined)
+        // ESM TypeScript imports write `./foo.js` for `./foo.ts` (NodeNext/Bundler resolution)!
+        let esm_stem = if norm.ends_with(".js") { norm[0..(norm.len() - 3u64)].clone() }
+            else if norm.ends_with(".jsx") { norm[0..(norm.len() - 4u64)].clone() }
+            else if norm.ends_with(".mjs") { norm[0..(norm.len() - 4u64)].clone() }
+            else if norm.ends_with(".cjs") { norm[0..(norm.len() - 4u64)].clone() }
+            else { "" }
+        if !esm_stem.is_empty() {
+            let esm_cands: Vec<str> = ["$esm_stem.ts", "$esm_stem.tsx", "$esm_stem.mts", "$esm_stem.cts", "$esm_stem.d.ts", norm.clone()]
+            for ci in 0..esm_cands.len() {
+                if file_to_idx.lookup(esm_cands[ci]) is .Some(fi) {
+                    return (fnv1a_str(path_basename(esm_stem)), std.u64.MAX, fi)
+                }
+            }
+        }
+        let cands: Vec<str> = [
+            norm.clone(), "$norm.ts", "$norm.tsx", "$norm.d.ts", "$norm.js", "$norm.jsx",
+            "$norm/index.ts", "$norm/index.tsx", "$norm/index.js", "$norm/index.jsx",
+            "$norm.py", "$norm/__init__.py", "$norm.go", "$norm.rs",
+            "$norm.h", "$norm.hpp", "$norm.c", "$norm.cpp", "$norm.php", "$norm.rb",
+        ]
+        for ci in 0..cands.len() {
+            if file_to_idx.lookup(cands[ci]) is .Some(fi) {
+                return (fnv1a_str(path_basename(norm)), std.u64.MAX, fi)
+            }
+        }
+        return (0u64, std.u64.MAX, std.u32.MAX)
+    }
+
+    // TS/JS fallback path aliases (`@/...`, `~/...`, `src/...`)
+    if (file_path.ends_with(".ts") || file_path.ends_with(".tsx") || file_path.ends_with(".js") || file_path.ends_with(".jsx"))
+        && (spec.starts_with("@/") || spec.starts_with("~/") || spec.starts_with("src/")) {
+        let sub = if spec.starts_with("@/") || spec.starts_with("~/") { spec[2..spec.len()].clone() } else { spec[4..spec.len()].clone() }
+        let roots: Vec<str> = ["src/$sub", sub.clone()]
+        for ri in 0..roots.len() {
+            let norm = std.path.normalize(roots[ri])
+            let cands: Vec<str> = [norm.clone(), "$norm.ts", "$norm.tsx", "$norm.js", "$norm.jsx", "$norm/index.ts", "$norm/index.tsx", "$norm/index.js"]
+            for ci in 0..cands.len() {
+                if file_to_idx.lookup(cands[ci]) is .Some(fi) {
+                    return (fnv1a_str(path_basename(norm)), std.u64.MAX, fi)
+                }
+            }
+        }
+    }
+
+    // Python relative (`from .x`, `from ..pkg.y`) + absolute dotted imports!
+    if file_path.ends_with(".py") || file_path.ends_with(".pyi") {
+        if spec.starts_with(".") {
+            let dots: u64 = 0u64
+            while dots < spec.len() && spec.byte(dots) == '.' { dots += 1u64 }
+            let rest = spec[dots..spec.len()].clone().replace(".", "/")
+            let cur_dir = parent_dir(file_path)
+            let up: u64 = 1u64
+            while up < dots && !cur_dir.is_empty() {
+                cur_dir = parent_dir(cur_dir)
+                up += 1u64
+            }
+            let base = if cur_dir.is_empty() { rest.clone() } else if rest.is_empty() { cur_dir.clone() } else { "$cur_dir/$rest" }
+            let norm = std.path.normalize(base)
+            if file_to_idx.lookup("$norm.py") is .Some(fi) { return (fnv1a_str(path_basename(norm)), std.u64.MAX, fi) }
+            if file_to_idx.lookup("$norm/__init__.py") is .Some(fi) { return (fnv1a_str(path_basename(norm)), std.u64.MAX, fi) }
+        } else {
+            let p = spec.replace(".", "/")
+            if file_to_idx.lookup("$p.py") is .Some(fi) { return (fnv1a_str(path_basename(p)), std.u64.MAX, fi) }
+            if file_to_idx.lookup("$p/__init__.py") is .Some(fi) { return (fnv1a_str(path_basename(p)), std.u64.MAX, fi) }
+        }
+    }
+
+    // Rust `crate::`, `super::`, `self::` module resolution
+    if file_path.ends_with(".rs") {
+        let clean = spec.replace("crate::", "src/").replace("super::", "../").replace("self::", "./").replace("::", "/")
+        let base_dir = parent_dir(file_path)
+        let comb = if clean.starts_with("./") || clean.starts_with("../") {
+            if base_dir.is_empty() { clean.clone() } else { "$base_dir/$clean" }
+        } else { clean.clone() }
+        let norm = std.path.normalize(comb)
+        let cands: Vec<str> = ["$norm.rs", "$norm/mod.rs", "$norm/lib.rs"]
+        for ci in 0..cands.len() {
+            if file_to_idx.lookup(cands[ci]) is .Some(fi) { return (fnv1a_str(path_basename(norm)), std.u64.MAX, fi) }
+        }
+    }
+
+    // Java / Kotlin FQN imports (`com.acme.Foo` -> `.../com/acme/Foo.java|.kt`)
+    if file_path.ends_with(".java") || file_path.ends_with(".kt") {
+        let p = spec.replace("static ", "").replace(".*", "").replace(".", "/")
+        let pfxes: Vec<str> = ["src/main/java/$p", "src/main/kotlin/$p", "src/$p", p.clone()]
+        for pi in 0..pfxes.len() {
+            let b = pfxes[pi]
+            if file_to_idx.lookup("$b.java") is .Some(fi) { return (fnv1a_str(path_basename(b)), std.u64.MAX, fi) }
+            if file_to_idx.lookup("$b.kt") is .Some(fi) { return (fnv1a_str(path_basename(b)), std.u64.MAX, fi) }
+        }
+    }
+
+    // C / C++ `#include` & PHP `use`/`include`
+    if file_path.ends_with(".c") || file_path.ends_with(".h") || file_path.ends_with(".cpp") || file_path.ends_with(".hpp") || file_path.ends_with(".cc") {
+        let base_dir = parent_dir(file_path)
+        let cands: Vec<str> = [
+            std.path.normalize(if base_dir.is_empty() { spec.clone() } else { "$base_dir/$spec" }),
+            std.path.normalize("include/$spec"),
+            std.path.normalize("src/$spec"),
+            std.path.normalize(spec.clone()),
+        ]
+        for ci in 0..cands.len() {
+            if file_to_idx.lookup(cands[ci]) is .Some(fi) { return (fnv1a_str(path_basename(cands[ci])), std.u64.MAX, fi) }
+        }
+    }
+    if file_path.ends_with(".php") {
+        let p = spec.replace("\\", "/")
+        let cands: Vec<str> = ["$p.php", "src/$p.php", "app/$p.php", p.clone()]
+        for ci in 0..cands.len() {
+            if file_to_idx.lookup(cands[ci]) is .Some(fi) { return (fnv1a_str(path_basename(cands[ci])), std.u64.MAX, fi) }
+        }
+    }
+
+    // Go `/internal/` local lookup even without `go.mod`
+    if file_path.ends_with(".go") && spec.contains("/internal/") {
+        let iidx = try { spec.find("/internal/")? } catch { std.NotFound => 0u64 }
+        let rel_dir = spec[(iidx + 1u64)..spec.len()].clone()
+        if dir_to_bucket.lookup(rel_dir) is .Some(bi) {
+            return (fnv1a_str(path_basename(rel_dir)), bi, std.u32.MAX)
+        }
+    }
+
+    // Direct repo-relative path fallback (for expanded `tsconfig.json` `paths` and Cargo workspace crates)
+    let norm_direct = std.path.normalize(spec)
+    let d_cands: Vec<str> = [norm_direct.clone(), "$norm_direct.ts", "$norm_direct.tsx", "$norm_direct.js", "$norm_direct.jsx", "$norm_direct/index.ts", "$norm_direct/index.js"]
+    for ci in 0..d_cands.len() {
+        if file_to_idx.lookup(d_cands[ci]) is .Some(fi) {
+            return (fnv1a_str(path_basename(norm_direct)), std.u64.MAX, fi)
+        }
+    }
+
+    (0u64, std.u64.MAX, std.u32.MAX)
+}
+
+/// Flat power-of-2 open-addressed `u64 -> u32` hash table (`@overflow(wrap)`, 1-probe insert/lookup!).
+/// Eliminates double-probing (`contains` + `insert`) and `Option` boxing across 15M+ resolver probes!
+priv struct FlatU64U32Map {
+    pub keys: Vec<u64>
+    pub vals: Vec<u32>
+    pub mask: u64
+    pub len: u64
+}
+
+priv struct ShardedFlatU64U32Map {
+    pub shards: Vec<FlatU64U32Map>
+}
+
+@inline @overflow(wrap)
+priv fn shard_of_u64(k: u64) -> u64 {
+    (k ^ (k >> 32u64)) & 15u64
+}
+
+@inline @overflow(wrap)
+priv fn ShardedFlatU64U32Map.get_or_max(m: ShardedFlatU64U32Map, k: u64) -> u32 {
+    m.shards[shard_of_u64(k)].get_or_max(k)
+}
+
+@inline @overflow(wrap)
+priv fn ShardedFlatU64U32Map.get_uniq(m: ShardedFlatU64U32Map, k: u64) -> u32 {
+    m.shards[shard_of_u64(k)].get_uniq(k)
+}
+
+priv fn FlatU64U32Map.with_capacity(min_entries: u64) -> FlatU64U32Map {
+    let cap: u64 = 64u64
+    let need = if min_entries > 32u64 { min_entries * 2u64 } else { 64u64 }
+    while cap < need { cap = cap << 1u64 }
+    FlatU64U32Map {
+        keys: Vec.filled(cap, 0u64),
+        vals: Vec.filled(cap, 0u32),
+        mask: cap - 1u64,
+        len: 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn FlatU64U32Map.grow(mut m: FlatU64U32Map) {
+    let new_cap = m.keys.len() << 1u64
+    let new_mask = new_cap - 1u64
+    let nk: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let nv: Vec<u32> = Vec.filled(new_cap, 0u32)
+    for i in 0..m.keys.len() {
+        let kk = m.keys[i]
+        if kk != 0u64 {
+            let s = (kk ^ (kk >> 30u64)) & new_mask
+            while nk[s] != 0u64 { s = (s + 1u64) & new_mask }
+            nk[s] = kk
+            nv[s] = m.vals[i]
+        }
+    }
+    m.keys = nk
+    m.vals = nv
+    m.mask = new_mask
+}
+
+@inline @overflow(wrap)
+priv fn FlatU64U32Map.insert_first(mut m: FlatU64U32Map, k: u64, v: u32) {
+    if (m.len + 1u64) * 2u64 >= m.keys.len() { m.grow() }
+    let kk = if k == 0u64 { 1u64 } else { k }
+    let mask = m.mask
+    let s = (kk ^ (kk >> 30u64)) & mask
+    loop {
+        let cur = m.keys[s]
+        if cur == 0u64 {
+            m.keys[s] = kk
+            m.vals[s] = v
+            m.len += 1u64
+            return
+        }
+        if cur == kk { return }
+        s = (s + 1u64) & mask
+    }
+}
+
+@inline @overflow(wrap)
+priv fn FlatU64U32Map.insert_unique(mut m: FlatU64U32Map, k: u64, v: u32) {
+    if (m.len + 1u64) * 2u64 >= m.keys.len() { m.grow() }
+    let kk = if k == 0u64 { 1u64 } else { k }
+    let mask = m.mask
+    let s = (kk ^ (kk >> 30u64)) & mask
+    loop {
+        let cur = m.keys[s]
+        if cur == 0u64 {
+            m.keys[s] = kk
+            m.vals[s] = v + 1u32
+            m.len += 1u64
+            return
+        }
+        if cur == kk {
+            if m.vals[s] != std.u32.MAX { m.vals[s] = std.u32.MAX }
+            return
+        }
+        s = (s + 1u64) & mask
+    }
+}
+
+@inline @overflow(wrap)
+priv fn FlatU64U32Map.get_or_max(m: FlatU64U32Map, k: u64) -> u32 {
+    let kk = if k == 0u64 { 1u64 } else { k }
+    let mask = m.mask
+    let s = (kk ^ (kk >> 30u64)) & mask
+    loop {
+        let cur = m.keys[s]
+        if cur == kk { return m.vals[s] }
+        if cur == 0u64 { return std.u32.MAX }
+        s = (s + 1u64) & mask
+    }
+}
+
+@inline @overflow(wrap)
+priv fn FlatU64U32Map.get_uniq(m: FlatU64U32Map, k: u64) -> u32 {
+    let kk = if k == 0u64 { 1u64 } else { k }
+    let mask = m.mask
+    let s = (kk ^ (kk >> 30u64)) & mask
+    loop {
+        let cur = m.keys[s]
+        if cur == kk {
+            let v = m.vals[s]
+            return if v == std.u32.MAX || v == 0u32 { std.u32.MAX } else { v - 1u32 }
+        }
+        if cur == 0u64 { return std.u32.MAX }
+        s = (s + 1u64) & mask
+    }
+}
+
+@inline priv fn is_jsts_lang(lang: str) -> bool {
+    lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx"
+}
+
+@inline priv fn is_stdlib_receiver_bytes(d: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    match n {
+        1u64 => d[s] == 't' || d[s] == 'b'
+        2u64 => b_eq(d, s, e, b"tb") || b_eq(d, s, e, b"os") || b_eq(d, s, e, b"io") || b_eq(d, s, e, b"fs")
+        3u64 => b_eq(d, s, e, b"fmt") || b_eq(d, s, e, b"log") || b_eq(d, s, e, b"req") || b_eq(d, s, e, b"Req") || b_eq(d, s, e, b"Set") || b_eq(d, s, e, b"Map") || b_eq(d, s, e, b"URL")
+        4u64 => b_eq(d, s, e, b"klog") || b_eq(d, s, e, b"time") || b_eq(d, s, e, b"http") || b_eq(d, s, e, b"json") || b_eq(d, s, e, b"sync") || b_eq(d, s, e, b"math") || b_eq(d, s, e, b"Date") || b_eq(d, s, e, b"Math") || b_eq(d, s, e, b"JSON")
+        5u64 => b_eq(d, s, e, b"bytes") || b_eq(d, s, e, b"Array") || b_eq(d, s, e, b"Error")
+        6u64 => b_eq(d, s, e, b"Object") || b_eq(d, s, e, b"String") || b_eq(d, s, e, b"Number") || b_eq(d, s, e, b"RegExp") || b_eq(d, s, e, b"Buffer") || b_eq(d, s, e, b"Symbol")
+        7u64 => b_eq(d, s, e, b"context") || b_eq(d, s, e, b"strings") || b_eq(d, s, e, b"strconv") || b_eq(d, s, e, b"reflect") || b_eq(d, s, e, b"testing") || b_eq(d, s, e, b"Promise") || b_eq(d, s, e, b"console") || b_eq(d, s, e, b"process") || b_eq(d, s, e, b"Reflect")
+        _ => false
+    }
+}
+
+@inline priv fn is_generic_method_bytes(d: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    match n {
+        5u64 => b_eq(d, s, e, b"Error") || b_eq(d, s, e, b"Fatal") || b_eq(d, s, e, b"Close") || b_eq(d, s, e, b"Write") || b_eq(d, s, e, b"Reset") || b_eq(d, s, e, b"Start")
+        6u64 => b_eq(d, s, e, b"Errorf") || b_eq(d, s, e, b"Fatalf") || b_eq(d, s, e, b"String") || b_eq(d, s, e, b"Object") || b_eq(d, s, e, b"Helper") || b_eq(d, s, e, b"render")
+        7u64 => b_eq(d, s, e, b"Context")
+        _ => false
+    }
+}
+
+/// Parses `"names:foo,baz=bar"` into `(local_hash, target_fi, orig_hash)` bindings.
+priv fn parse_named_import_bindings(tag: str, target_fi: u32, mut out: Vec<(u64, u32, u64)>) {
+    if !tag.starts_with("names:") || tag.len() <= 6u64 { return }
+    let b: [u8] = tag
+    let n = b.len()
+    let p: u64 = 6u64
+    while p < n {
+        let comma = std.bytes.find_byte(b, p, n, ',')
+        if comma > p {
+            let eq = std.bytes.find_byte(b, p, comma, '=')
+            if eq > p && eq + 1u64 < comma {
+                out.push((fnv1a_bytes(b[p..eq]), target_fi, fnv1a_bytes(b[(eq + 1u64)..comma])))
+            } else {
+                let h = fnv1a_bytes(b[p..comma])
+                out.push((h, target_fi, h))
+            }
+        }
+        p = if comma < n { comma + 1u64 } else { n }
+    }
+}
+
+/// Records unresolved (external npm/Node stdlib) imported binding hashes so calls to external
+/// functions (`resolve`, `join`, `dirname`) or external namespaces (`path.join()`, `fs.write()`)
+/// are NEVER hijacked by local repository symbols!
+priv fn parse_external_import_hashes(tag: str, mut ext_names: Vec<u64>, mut ext_ns: Vec<u64>) {
+    if tag.starts_with("ns:") && tag.len() > 3u64 {
+        let b: [u8] = tag
+        ext_ns.push(fnv1a_bytes(b[3..b.len()]))
+        return
+    }
+    if !tag.starts_with("names:") || tag.len() <= 6u64 { return }
+    let b: [u8] = tag
+    let n = b.len()
+    let p: u64 = 6u64
+    while p < n {
+        let comma = std.bytes.find_byte(b, p, n, ',')
+        if comma > p {
+            let eq = std.bytes.find_byte(b, p, comma, '=')
+            let loc_hi = if eq > p && eq < comma { eq } else { comma }
+            ext_names.push(fnv1a_bytes(b[p..loc_hi]))
+        }
+        p = if comma < n { comma + 1u64 } else { n }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn vec_contains_u64(v: Vec<u64>, h: u64) -> bool {
+    for i in 0..v.len() { if v[i] == h { return true } }
+    false
+}
+
+
+
+/// Fast integer-indexed parallel heuristic resolver over flat `nodes` + per-file `imports`/`unresolved`.
+/// Used directly by `run_index` (ZERO `scip_nodes` clone!) with:
+/// - 100%-SCIP fast-path: skips `scoped_first`/`scoped_uniq` (27.6 MB!) completely when `active_files.is_empty()`!
+/// - Exact node-count map sizing (no 3.5× oversizing!).
+/// - Bare-only builtin filtering so receiver-qualified `obj.print()` / `db.close()` resolve cleanly!
+priv fn resolve_references_flat(files: std.Vec<FileRecord>, nodes: std.Vec<GraphNode>, file_base_node: std.Vec<u32>, all_imports: std.Vec<std.Vec<FileImport>>, all_unresolved: std.Vec<std.Vec<UnresolvedRef>>, all_field_types: std.Vec<std.Vec<(str, str)>>, scip_covered_files: std.Set<str>, go_mod_prefix: str) -> (std.Vec<CompactEdge>, u32) needs { std.tasks.Tasks } {
+    let (es, cnt, _) = resolve_references_flat_with_failed(files, nodes, file_base_node, all_imports, all_unresolved, all_field_types, scip_covered_files, go_mod_prefix, false);
+    (es, cnt)
+}
+
+
+/// Parallel heuristic resolver returning `(edges, failed_count, optional compact PersistedUnresolvedRef list)`.
+/// Eliminates the single-threaded 1.48M-entry `resolved_sites` Set, O(K²) map-value clones, and
+/// single-threaded 2.5M-insert symbol table build (16-shard parallel L2-resident `ShardedFlatU64U32Map`)!
+@overflow(wrap)
+pub fn resolve_references_flat_with_failed(files: std.Vec<FileRecord>, nodes: std.Vec<GraphNode>, file_base_node: std.Vec<u32>, all_imports: std.Vec<std.Vec<FileImport>>, all_unresolved: std.Vec<std.Vec<UnresolvedRef>>, all_field_types: std.Vec<std.Vec<(str, str)>>, scip_covered_files: std.Set<str>, go_mod_prefix: str, collect_failed: bool) -> (std.Vec<CompactEdge>, u32, std.Vec<PersistedUnresolvedRef>) needs { std.tasks.Tasks } {
+    let n_files = files.len()
+    let active_files: std.Vec<u32> = std.Vec.with_capacity<u32>(n_files)
+    let any_imports = false
+    for fi in 0..n_files {
+        if !all_imports[fi].is_empty() {
+            any_imports = true
+        }
+        if !scip_covered_files.contains(files[fi].path) && !all_unresolved[fi].is_empty() {
+            active_files.push(fi.to_u32())
+        }
+    }
+    if active_files.is_empty() && !any_imports {
+        return ([], 0u32, [])
+    }
+    let file_to_idx: std.Map<str, u32> = std.Map.with_capacity<str, u32>(n_files + 16u64)
+    let dir_to_bucket: std.Map<str, u64> = std.Map.with_capacity<str, u64>(n_files / 4u64 + 16u64)
+    let dir_buckets: std.Vec<std.Vec<u32>> = []
+    let file_dir_hash: std.Vec<u64> = std.Vec.with_capacity<u64>(n_files)
+    if active_files.is_empty() {
+        for fi in 0..n_files {
+            let fp = files[fi].path
+            let fi32 = fi.to_u32()
+            file_to_idx.insert(fp.clone(), fi32)
+            let d = parent_dir(fp)
+            match dir_to_bucket.lookup(d) {
+                .Some(bi) => dir_buckets[bi].push(fi32),
+                None => {
+                    dir_to_bucket.insert(d.clone(), dir_buckets.len())
+                    dir_buckets.push([fi32])
+                }
+            }
+        }
+        let import_edges: std.Vec<CompactEdge> = []
+        let seen_imp: std.Set<u64> = std.Set.new()
+        for fi in 0..n_files {
+            let imps = all_imports[fi]
+            if imps.is_empty() {
+                continue
+            }
+            let fp = files[fi].path
+            let fi32 = fi.to_u32()
+            let src_file_nd = file_base_node[fi]
+            for ii in 0..imps.len() {
+                let (_, bi_opt, single_fi) = resolve_import_target_fast(fp, imps[ii].spec, file_to_idx, dir_to_bucket, go_mod_prefix)
+                if bi_opt != std.u64.MAX {
+                    let dsts = dir_buckets[bi_opt]
+                    let rep_fi: u32 = std.u32.MAX
+                    for di in 0..dsts.len() {
+                        if dsts[di] != fi32 {
+                            rep_fi = dsts[di]
+                            break
+                        }
+                    }
+                    if rep_fi != std.u32.MAX {
+                        let ik = fi << 32u64 | rep_fi.to_u64()
+                        if !seen_imp.contains(ik) {
+                            seen_imp.insert(ik)
+                            import_edges.push(CompactEdge { src_idx: src_file_nd, dst_idx: file_base_node[rep_fi.to_u64()], line: imps[ii].line.to_i32(), col: 0u16, kind_code: 2u8, prov_code: 0u8 })
+                        }
+                    }
+                } else if single_fi != std.u32.MAX && single_fi != fi32 {
+                    let ik = fi << 32u64 | single_fi.to_u64()
+                    if !seen_imp.contains(ik) {
+                        seen_imp.insert(ik)
+                        import_edges.push(CompactEdge { src_idx: src_file_nd, dst_idx: file_base_node[single_fi.to_u64()], line: imps[ii].line.to_i32(), col: 0u16, kind_code: 2u8, prov_code: 0u8 })
+                    }
+                }
+            }
+        }
+        return (import_edges, 0u32, [])
+    }
+    let total_nodes = nodes.len() + 64u64
+    let fn_ret_type: std.Map<u64, u64> = std.Map.with_capacity<u64, u64>(total_nodes / 4u64 + 16u64)
+    let dom_file: u64 = 1229782938247303441u64
+    let dom_dir: u64 = 2459565876494606882u64
+    let dom_owner: u64 = 3689348814741910323u64
+    let dom_glob: u64 = 4919131752989213764u64
+    let dom_pkg: u64 = 6148914691236517205u64
+    let dom_file_owner: u64 = 7378697629483820646u64
+    let dom_owner_any: u64 = 8608480567731124087u64
+    let dom_lang_method: u64 = 9838263505978427528u64
+    let file_pkg_hash: std.Vec<u64> = std.Vec.with_capacity<u64>(n_files)
+    let file_lang_fam_dom: std.Vec<u64> = std.Vec.with_capacity<u64>(n_files)
+    let file_is_test: std.Vec<bool> = std.Vec.with_capacity<bool>(n_files)
+    for fi in 0..n_files {
+        let fp = files[fi].path
+        let fi32 = fi.to_u32()
+        file_to_idx.insert(fp.clone(), fi32)
+        let d = parent_dir(fp)
+        let dh = fnv1a_str(d)
+        file_dir_hash.push(dh)
+        file_pkg_hash.push(if !d.is_empty() {
+            fnv1a_str(path_basename(d))
+        } else {
+            0u64
+        })
+        file_lang_fam_dom.push(fnv1a_str(language_family(files[fi].language)) ^ dom_lang_method)
+        file_is_test.push(is_test_path(fp))
+        match dir_to_bucket.lookup(d) {
+            .Some(bi) => dir_buckets[bi].push(fi32),
+            None => {
+                dir_to_bucket.insert(d.clone(), dir_buckets.len())
+                dir_buckets.push([fi32])
+            }
+        }
+    }
+    let n_prod: u64 = if n_files >= 512u64 {
+        24u64
+    } else if n_files >= 256u64 {
+        16u64
+    } else {
+        1u64
+    }
+    let prod_rngs: std.Vec<(u64, u64)> = std.Vec.with_capacity<(u64, u64)>(n_prod)
+    let pr0: u64 = 0u64
+    let pch = if n_files > 0u64 {
+        (n_files + n_prod - 1u64) / n_prod
+    } else {
+        1u64
+    }
+    loop {
+        if pr0 < n_files {
+            let pr1 = if pr0 + pch < n_files {
+                pr0 + pch
+            } else {
+                n_files
+            }
+            prod_rngs.push((pr0, pr1))
+            pr0 = pr1
+            continue
+        } else {
+            break
+        }
+    }
+    let prod_parts: std.Vec<(std.Vec<std.Vec<(u64, u32)>>, std.Vec<std.Vec<(u64, u32)>>, std.Vec<(u64, u64)>)> = if prod_rngs.len() > 1u64 {
+        std.tasks.par_map(prod_rngs) { rng =>
+            let (s0, s1) = rng
+            let est_per = total_nodes / prod_rngs.len() / 4u64 + 16u64
+            let f_bins: std.Vec<std.Vec<(u64, u32)>> = std.Vec.with_capacity<std.Vec<(u64, u32)>>(16u64)
+            let u_bins: std.Vec<std.Vec<(u64, u32)>> = std.Vec.with_capacity<std.Vec<(u64, u32)>>(16u64)
+            for _ in 0..16u64 {
+                f_bins.push(std.Vec.with_capacity<(u64, u32)>(est_per))
+                u_bins.push(std.Vec.with_capacity<(u64, u32)>(est_per / 2u64 + 8u64))
+            }
+            let rets: std.Vec<(u64, u64)> = []
+            for fi in s0..s1 {
+                let base_nd = file_base_node[fi]
+                let ncnt = files[fi].node_count.to_u64()
+                let is_test = file_is_test[fi]
+                let dh = file_dir_hash[fi]
+                let pkg_h = file_pkg_hash[fi]
+                let file_lang_fam_h = file_lang_fam_dom[fi]
+                for ni in 1..ncnt {
+                    let gidx = base_nd + ni.to_u32()
+                    let nd = nodes[gidx.to_u64()]
+                    if nd.kind == "import" {
+                        continue
+                    }
+                    let nh = fnv1a_str(nd.name)
+                    let k1 = mix_u64(fi ^ dom_file, nh)
+                    f_bins[shard_of_u64(k1)].push((k1, gidx))
+                    let k2 = mix_u64(dh ^ dom_dir, nh)
+                    f_bins[shard_of_u64(k2)].push((k2, gidx))
+                    let is_meth = nd.kind == "method"
+                    let oh: u64 = if is_meth && !is_test {
+                        owner_hash_from_qname(nd.qualified_name)
+                    } else {
+                        0u64
+                    }
+                    if !nd.return_type.is_empty() && !is_test {
+                        let rh = fnv1a_str(nd.return_type)
+                        rets.push((nh, rh))
+                        if oh != 0u64 {
+                            rets.push((mix_u64(oh, nh), rh))
+                        }
+                    }
+                    if !is_test {
+                        if oh != 0u64 {
+                            let k3 = mix_u64(fi ^ dom_file_owner, mix_u64(oh, nh))
+                            f_bins[shard_of_u64(k3)].push((k3, gidx))
+                            let k4 = mix_u64(oh ^ dom_owner_any, nh)
+                            f_bins[shard_of_u64(k4)].push((k4, gidx))
+                            if nd.is_exported {
+                                let k5 = mix_u64(file_lang_fam_h, nh)
+                                f_bins[shard_of_u64(k5)].push((k5, gidx))
+                            }
+                            let ku1 = mix_u64(oh ^ dom_owner, nh)
+                            u_bins[shard_of_u64(ku1)].push((ku1, gidx))
+                        }
+                        if nd.is_exported {
+                            let ku2 = nh ^ dom_glob
+                            u_bins[shard_of_u64(ku2)].push((ku2, gidx))
+                            if pkg_h != 0u64 {
+                                let ku3 = mix_u64(pkg_h ^ dom_pkg, nh)
+                                u_bins[shard_of_u64(ku3)].push((ku3, gidx))
+                            }
+                        }
+                    }
+                }
+            };
+            (move f_bins, move u_bins, move rets)
+        }
+    } else {
+        let f_bins: std.Vec<std.Vec<(u64, u32)>> = std.Vec.with_capacity<std.Vec<(u64, u32)>>(16u64)
+        let u_bins: std.Vec<std.Vec<(u64, u32)>> = std.Vec.with_capacity<std.Vec<(u64, u32)>>(16u64)
+        for _ in 0..16u64 {
+            f_bins.push([])
+            u_bins.push([])
+        }
+        let rets: std.Vec<(u64, u64)> = []
+        for fi in 0..n_files {
+            let base_nd = file_base_node[fi]
+            let ncnt = files[fi].node_count.to_u64()
+            let is_test = file_is_test[fi]
+            let dh = file_dir_hash[fi]
+            let pkg_h = file_pkg_hash[fi]
+            let file_lang_fam_h = file_lang_fam_dom[fi]
+            for ni in 1..ncnt {
+                let gidx = base_nd + ni.to_u32()
+                let nd = nodes[gidx.to_u64()]
+                if nd.kind == "import" {
+                    continue
+                }
+                let nh = fnv1a_str(nd.name)
+                let k1 = mix_u64(fi ^ dom_file, nh)
+                f_bins[shard_of_u64(k1)].push((k1, gidx))
+                let k2 = mix_u64(dh ^ dom_dir, nh)
+                f_bins[shard_of_u64(k2)].push((k2, gidx))
+                let is_meth = nd.kind == "method"
+                let oh: u64 = if is_meth && !is_test {
+                    owner_hash_from_qname(nd.qualified_name)
+                } else {
+                    0u64
+                }
+                if !nd.return_type.is_empty() && !is_test {
+                    let rh = fnv1a_str(nd.return_type)
+                    rets.push((nh, rh))
+                    if oh != 0u64 {
+                        rets.push((mix_u64(oh, nh), rh))
+                    }
+                }
+                if !is_test {
+                    if oh != 0u64 {
+                        let k3 = mix_u64(fi ^ dom_file_owner, mix_u64(oh, nh))
+                        f_bins[shard_of_u64(k3)].push((k3, gidx))
+                        let k4 = mix_u64(oh ^ dom_owner_any, nh)
+                        f_bins[shard_of_u64(k4)].push((k4, gidx))
+                        if nd.is_exported {
+                            let k5 = mix_u64(file_lang_fam_h, nh)
+                            f_bins[shard_of_u64(k5)].push((k5, gidx))
+                        }
+                        let ku1 = mix_u64(oh ^ dom_owner, nh)
+                        u_bins[shard_of_u64(ku1)].push((ku1, gidx))
+                    }
+                    if nd.is_exported {
+                        let ku2 = nh ^ dom_glob
+                        u_bins[shard_of_u64(ku2)].push((ku2, gidx))
+                        if pkg_h != 0u64 {
+                            let ku3 = mix_u64(pkg_h ^ dom_pkg, nh)
+                            u_bins[shard_of_u64(ku3)].push((ku3, gidx))
+                        }
+                    }
+                }
+            }
+        };
+        [(move f_bins, move u_bins, move rets)]
+    }
+    for pi in 0..prod_parts.len() {
+        let rs = prod_parts[pi].2
+        for ri in 0..rs.len() {
+            let (rk, rv) = rs[ri]
+            if !fn_ret_type.contains(rk) {
+                fn_ret_type.insert(rk, rv)
+            }
+        }
+    }
+    let built_shards: std.Vec<(FlatU64U32Map, FlatU64U32Map)> = if prod_rngs.len() > 1u64 {
+        std.tasks.run_workers(16u64) { sid =>
+            let f_cnt: u64 = 0u64
+            let u_cnt: u64 = 0u64
+            for pi in 0..prod_parts.len() {
+                f_cnt = f_cnt + prod_parts[pi].0[sid].len()
+                u_cnt = u_cnt + prod_parts[pi].1[sid].len()
+            }
+            let fm = spannercg_blood.FlatU64U32Map.with_capacity(f_cnt + 16u64)
+            let um = spannercg_blood.FlatU64U32Map.with_capacity(u_cnt + 16u64)
+            for pi in 0..prod_parts.len() {
+                let fv = prod_parts[pi].0[sid]
+                for i in 0..fv.len() {
+                    fm.insert_first(fv[i].0, fv[i].1)
+                }
+                let uv = prod_parts[pi].1[sid]
+                for i in 0..uv.len() {
+                    um.insert_unique(uv[i].0, uv[i].1)
+                }
+            };
+            (move fm, move um)
+        }
+    } else {
+        let out_s: std.Vec<(FlatU64U32Map, FlatU64U32Map)> = std.Vec.with_capacity<(FlatU64U32Map, FlatU64U32Map)>(16u64)
+        for sid in 0..16u64 {
+            let fv = prod_parts[0].0[sid]
+            let uv = prod_parts[0].1[sid]
+            let fm = spannercg_blood.FlatU64U32Map.with_capacity(fv.len() + 16u64)
+            let um = spannercg_blood.FlatU64U32Map.with_capacity(uv.len() + 16u64)
+            for i in 0..fv.len() {
+                fm.insert_first(fv[i].0, fv[i].1)
+            }
+            for i in 0..uv.len() {
+                um.insert_unique(uv[i].0, uv[i].1)
+            }
+            out_s.push((move fm, move um))
+        }
+        out_s
+    }
+    let sf_vec: std.Vec<FlatU64U32Map> = std.Vec.with_capacity<FlatU64U32Map>(16u64)
+    let su_vec: std.Vec<FlatU64U32Map> = std.Vec.with_capacity<FlatU64U32Map>(16u64)
+    for pair in move built_shards {
+        let (fm, um) = pair
+        sf_vec.push(move fm)
+        su_vec.push(move um)
+    }
+    let scoped_first = ShardedFlatU64U32Map { shards: move sf_vec }
+    let scoped_uniq = ShardedFlatU64U32Map { shards: move su_vec }
+    let type_parents_idx: std.Map<u64, u32> = std.Map.with_capacity<u64, u32>(128u64)
+    let type_parents_vecs: std.Vec<std.Vec<u64>> = []
+    let field_type_map: std.Map<u64, u64> = std.Map.with_capacity<u64, u64>(128u64)
+    for fi in 0..n_files {
+        if fi < all_field_types.len() && !is_test_path(files[fi].path) && (is_jsts_lang(files[fi].language) || files[fi].language == "go") {
+            let lf_h = fnv1a_str(language_family(files[fi].language))
+            let fts = all_field_types[fi]
+            for fti in 0..fts.len() {
+                let (fnm, fty) = fts[fti]
+                let fh = mix_u64(lf_h, fnv1a_str(fnm))
+                let th = fnv1a_str(fty)
+                match field_type_map.lookup(fh) {
+                    .Some(prev) => if prev != th && prev != std.u64.MAX {
+                        field_type_map.insert(fh, std.u64.MAX)
+                    },
+                    None => field_type_map.insert(fh, th)
+                }
+            }
+        }
+    }
+    let nw_imp: u64 = if n_files >= 512u64 {
+        24u64
+    } else if n_files >= 64u64 {
+        8u64
+    } else {
+        1u64
+    }
+    let imp_rngs: std.Vec<(u64, u64)> = []
+    let ir0: u64 = 0u64
+    let ich = if n_files > 0u64 {
+        (n_files + nw_imp - 1u64) / nw_imp
+    } else {
+        1u64
+    }
+    loop {
+        if ir0 < n_files {
+            let ir1 = if ir0 + ich < n_files {
+                ir0 + ich
+            } else {
+                n_files
+            }
+            imp_rngs.push((ir0, ir1))
+            ir0 = ir1
+            continue
+        } else {
+            break
+        }
+    }
+    let imp_chunks: std.Vec<(std.Vec<(u64, u64)>, std.Vec<CompactEdge>, std.Vec<std.Vec<u32>>, std.Vec<std.Vec<(u64, u64)>>, std.Vec<std.Vec<(u64, u32, u64)>>, std.Vec<std.Vec<u64>>, std.Vec<std.Vec<u64>>, std.Vec<std.Vec<u32>>)> = if imp_rngs.len() > 1u64 {
+        std.tasks.par_map(imp_rngs) { rng =>
+            let (s0, s1) = rng
+            let cnt = s1 - s0
+            let h_pairs: std.Vec<(u64, u64)> = []
+            let i_edges: std.Vec<CompactEdge> = std.Vec.with_capacity<CompactEdge>(cnt * 4u64)
+            let c_targs: std.Vec<std.Vec<u32>> = std.Vec.with_capacity<std.Vec<u32>>(cnt)
+            let c_pdirs: std.Vec<std.Vec<(u64, u64)>> = std.Vec.with_capacity<std.Vec<(u64, u64)>>(cnt)
+            let c_named: std.Vec<std.Vec<(u64, u32, u64)>> = std.Vec.with_capacity<std.Vec<(u64, u32, u64)>>(cnt)
+            let c_extn: std.Vec<std.Vec<u64>> = std.Vec.with_capacity<std.Vec<u64>>(cnt)
+            let c_extq: std.Vec<std.Vec<u64>> = std.Vec.with_capacity<std.Vec<u64>>(cnt)
+            let c_reexp: std.Vec<std.Vec<u32>> = std.Vec.with_capacity<std.Vec<u32>>(cnt)
+            let seen_f_imp: std.Set<u32> = std.Set.with_capacity<u32>(32u64)
+            for fi in s0..s1 {
+                let base_nd = file_base_node[fi]
+                let urefs = all_unresolved[fi]
+                for ui in 0..urefs.len() {
+                    let r = urefs[ui]
+                    if r.reference_kind == 4u8 || r.reference_kind == 5u8 {
+                        let c_idx = (base_nd + r.from_local).to_u64()
+                        if c_idx < nodes.len() {
+                            h_pairs.push((fnv1a_str(nodes[c_idx].name), fnv1a_str(r.reference_name)))
+                        }
+                    }
+                }
+                let fp = files[fi].path
+                let fi32 = fi.to_u32()
+                let imps = all_imports[fi]
+                let skip_heur = scip_covered_files.contains(fp)
+                let targets: std.Vec<u32> = []
+                let pkg_dirs: std.Vec<(u64, u64)> = []
+                let named_b: std.Vec<(u64, u32, u64)> = []
+                let ext_n: std.Vec<u64> = []
+                let ext_q: std.Vec<u64> = []
+                let reexp_f: std.Vec<u32> = []
+                seen_f_imp.clear()
+                for ii in 0..imps.len() {
+                    let (raw_pkg_h, bi_opt, single_fi) = resolve_import_target_fast(fp, imps[ii].spec, file_to_idx, dir_to_bucket, go_mod_prefix)
+                    let pkg_h = if imps[ii].file_path.starts_with("go_alias:") {
+                        fnv1a_str(imps[ii].file_path[9..imps[ii].file_path.len()])
+                    } else if imps[ii].file_path.starts_with("ns:") {
+                        fnv1a_str(imps[ii].file_path[3..imps[ii].file_path.len()])
+                    } else {
+                        raw_pkg_h
+                    }
+                    if bi_opt != std.u64.MAX {
+                        let dsts = dir_buckets[bi_opt]
+                        if dsts.is_empty() {
+                            continue
+                        }
+                        let rep_fi: u32 = std.u32.MAX
+                        for di in 0..dsts.len() {
+                            if dsts[di] != fi32 {
+                                rep_fi = dsts[di]
+                                break
+                            }
+                        }
+                        if rep_fi != std.u32.MAX {
+                            if !seen_f_imp.contains(rep_fi) {
+                                seen_f_imp.insert(rep_fi)
+                                i_edges.push(CompactEdge { src_idx: base_nd, dst_idx: file_base_node[rep_fi.to_u64()], line: imps[ii].line.to_i32(), col: 0u16, kind_code: 2u8, prov_code: 0u8 })
+                            }
+                            if !skip_heur && pkg_h != 0u64 {
+                                pkg_dirs.push((pkg_h, file_dir_hash[rep_fi.to_u64()]))
+                            }
+                        }
+                        if !skip_heur {
+                            let lim = if dsts.len() > 24u64 {
+                                24u64
+                            } else {
+                                dsts.len()
+                            }
+                            for di in 0..lim {
+                                if dsts[di] != fi32 {
+                                    targets.push(dsts[di])
+                                }
+                            }
+                        }
+                    } else if single_fi != std.u32.MAX && single_fi != fi32 {
+                        if imps[ii].file_path == "reexport" {
+                            reexp_f.push(single_fi)
+                        } else if !skip_heur && imps[ii].file_path.starts_with("names:") {
+                            parse_named_import_bindings(imps[ii].file_path, single_fi, mut named_b)
+                        }
+                        if !seen_f_imp.contains(single_fi) {
+                            seen_f_imp.insert(single_fi)
+                            i_edges.push(CompactEdge { src_idx: base_nd, dst_idx: file_base_node[single_fi.to_u64()], line: imps[ii].line.to_i32(), col: 0u16, kind_code: 2u8, prov_code: 0u8 })
+                        }
+                        if !skip_heur {
+                            if pkg_h != 0u64 {
+                                pkg_dirs.push((pkg_h, file_dir_hash[single_fi.to_u64()]))
+                            }
+                            targets.push(single_fi)
+                        }
+                    } else if !skip_heur && !imps[ii].file_path.is_empty() && imps[ii].file_path != "reexport" {
+                        parse_external_import_hashes(imps[ii].file_path, mut ext_n, mut ext_q)
+                    }
+                }
+                c_targs.push(move targets)
+                c_pdirs.push(move pkg_dirs)
+                c_named.push(move named_b)
+                c_extn.push(move ext_n)
+                c_extq.push(move ext_q)
+                c_reexp.push(move reexp_f)
+            };
+            (move h_pairs, move i_edges, move c_targs, move c_pdirs, move c_named, move c_extn, move c_extq, move c_reexp)
+        }
+    } else if imp_rngs.len() == 1u64 {
+        let (s0, s1) = imp_rngs[0]
+        let cnt = s1 - s0
+        let h_pairs: std.Vec<(u64, u64)> = []
+        let i_edges: std.Vec<CompactEdge> = std.Vec.with_capacity<CompactEdge>(cnt * 4u64)
+        let c_targs: std.Vec<std.Vec<u32>> = std.Vec.with_capacity<std.Vec<u32>>(cnt)
+        let c_pdirs: std.Vec<std.Vec<(u64, u64)>> = std.Vec.with_capacity<std.Vec<(u64, u64)>>(cnt)
+        let c_named: std.Vec<std.Vec<(u64, u32, u64)>> = std.Vec.with_capacity<std.Vec<(u64, u32, u64)>>(cnt)
+        let c_extn: std.Vec<std.Vec<u64>> = std.Vec.with_capacity<std.Vec<u64>>(cnt)
+        let c_extq: std.Vec<std.Vec<u64>> = std.Vec.with_capacity<std.Vec<u64>>(cnt)
+        let c_reexp: std.Vec<std.Vec<u32>> = std.Vec.with_capacity<std.Vec<u32>>(cnt)
+        let seen_f_imp: std.Set<u32> = std.Set.with_capacity<u32>(32u64)
+        for fi in s0..s1 {
+            let base_nd = file_base_node[fi]
+            let urefs = all_unresolved[fi]
+            for ui in 0..urefs.len() {
+                let r = urefs[ui]
+                if r.reference_kind == 4u8 || r.reference_kind == 5u8 {
+                    let c_idx = (base_nd + r.from_local).to_u64()
+                    if c_idx < nodes.len() {
+                        h_pairs.push((fnv1a_str(nodes[c_idx].name), fnv1a_str(r.reference_name)))
+                    }
+                }
+            }
+            let fp = files[fi].path
+            let fi32 = fi.to_u32()
+            let imps = all_imports[fi]
+            let skip_heur = scip_covered_files.contains(fp)
+            let targets: std.Vec<u32> = []
+            let pkg_dirs: std.Vec<(u64, u64)> = []
+            let named_b: std.Vec<(u64, u32, u64)> = []
+            let ext_n: std.Vec<u64> = []
+            let ext_q: std.Vec<u64> = []
+            let reexp_f: std.Vec<u32> = []
+            seen_f_imp.clear()
+            for ii in 0..imps.len() {
+                let (raw_pkg_h, bi_opt, single_fi) = resolve_import_target_fast(fp, imps[ii].spec, file_to_idx, dir_to_bucket, go_mod_prefix)
+                let pkg_h = if imps[ii].file_path.starts_with("go_alias:") {
+                    fnv1a_str(imps[ii].file_path[9..imps[ii].file_path.len()])
+                } else if imps[ii].file_path.starts_with("ns:") {
+                    fnv1a_str(imps[ii].file_path[3..imps[ii].file_path.len()])
+                } else {
+                    raw_pkg_h
+                }
+                if bi_opt != std.u64.MAX {
+                    let dsts = dir_buckets[bi_opt]
+                    if dsts.is_empty() {
+                        continue
+                    }
+                    let rep_fi: u32 = std.u32.MAX
+                    for di in 0..dsts.len() {
+                        if dsts[di] != fi32 {
+                            rep_fi = dsts[di]
+                            break
+                        }
+                    }
+                    if rep_fi != std.u32.MAX {
+                        if !seen_f_imp.contains(rep_fi) {
+                            seen_f_imp.insert(rep_fi)
+                            i_edges.push(CompactEdge { src_idx: base_nd, dst_idx: file_base_node[rep_fi.to_u64()], line: imps[ii].line.to_i32(), col: 0u16, kind_code: 2u8, prov_code: 0u8 })
+                        }
+                        if !skip_heur && pkg_h != 0u64 {
+                            pkg_dirs.push((pkg_h, file_dir_hash[rep_fi.to_u64()]))
+                        }
+                    }
+                    if !skip_heur {
+                        let lim = if dsts.len() > 24u64 {
+                            24u64
+                        } else {
+                            dsts.len()
+                        }
+                        for di in 0..lim {
+                            if dsts[di] != fi32 {
+                                targets.push(dsts[di])
+                            }
+                        }
+                    }
+                } else if single_fi != std.u32.MAX && single_fi != fi32 {
+                    if imps[ii].file_path == "reexport" {
+                        reexp_f.push(single_fi)
+                    } else if !skip_heur && imps[ii].file_path.starts_with("names:") {
+                        parse_named_import_bindings(imps[ii].file_path, single_fi, mut named_b)
+                    }
+                    if !seen_f_imp.contains(single_fi) {
+                        seen_f_imp.insert(single_fi)
+                        i_edges.push(CompactEdge { src_idx: base_nd, dst_idx: file_base_node[single_fi.to_u64()], line: imps[ii].line.to_i32(), col: 0u16, kind_code: 2u8, prov_code: 0u8 })
+                    }
+                    if !skip_heur {
+                        if pkg_h != 0u64 {
+                            pkg_dirs.push((pkg_h, file_dir_hash[single_fi.to_u64()]))
+                        }
+                        targets.push(single_fi)
+                    }
+                } else if !skip_heur && !imps[ii].file_path.is_empty() && imps[ii].file_path != "reexport" {
+                    parse_external_import_hashes(imps[ii].file_path, mut ext_n, mut ext_q)
+                }
+            }
+            c_targs.push(move targets)
+            c_pdirs.push(move pkg_dirs)
+            c_named.push(move named_b)
+            c_extn.push(move ext_n)
+            c_extq.push(move ext_q)
+            c_reexp.push(move reexp_f)
+        };
+        [(move h_pairs, move i_edges, move c_targs, move c_pdirs, move c_named, move c_extn, move c_extq, move c_reexp)]
+    } else {
+        []
+    }
+    let import_edges: std.Vec<CompactEdge> = []
+    let file_imp_targets: std.Vec<std.Vec<u32>> = std.Vec.with_capacity<std.Vec<u32>>(n_files)
+    let file_pkg_dirs: std.Vec<std.Vec<(u64, u64)>> = std.Vec.with_capacity<std.Vec<(u64, u64)>>(n_files)
+    let file_named_imps: std.Vec<std.Vec<(u64, u32, u64)>> = std.Vec.with_capacity<std.Vec<(u64, u32, u64)>>(n_files)
+    let file_ext_names: std.Vec<std.Vec<u64>> = std.Vec.with_capacity<std.Vec<u64>>(n_files)
+    let file_ext_ns: std.Vec<std.Vec<u64>> = std.Vec.with_capacity<std.Vec<u64>>(n_files)
+    let reexport_adj: std.Vec<std.Vec<u32>> = std.Vec.with_capacity<std.Vec<u32>>(n_files)
+    for ch_it in move imp_chunks {
+        let (hp, ie, ct, cp, cn, cen, ceq, cre) = ch_it
+        for i in 0..hp.len() {
+            let (ch, ph) = hp[i]
+            match type_parents_idx.lookup(ch) {
+                .Some(ti) => if !type_parents_vecs[ti.to_u64()].contains(ph) {
+                    type_parents_vecs[ti.to_u64()].push(ph)
+                },
+                None => {
+                    type_parents_idx.insert(ch, type_parents_vecs.len().to_u32())
+                    type_parents_vecs.push([ph])
+                }
+            }
+        }
+        for e in move ie {
+            import_edges.push(e)
+        }
+        for v in move ct {
+            file_imp_targets.push(move v)
+        }
+        for v in move cp {
+            file_pkg_dirs.push(move v)
+        }
+        for v in move cn {
+            file_named_imps.push(move v)
+        }
+        for v in move cen {
+            file_ext_names.push(move v)
+        }
+        for v in move ceq {
+            file_ext_ns.push(move v)
+        }
+        for v in move cre {
+            reexport_adj.push(move v)
+        }
+    }
+    let direct_imp_counts: std.Vec<u32> = std.Vec.with_capacity<u32>(n_files)
+    for fi in 0..n_files {
+        let base_t = file_imp_targets[fi]
+        direct_imp_counts.push(base_t.len().to_u32())
+        if base_t.is_empty() {
+            continue
+        }
+        let has_re = false
+        for ti in 0..base_t.len() {
+            if !reexport_adj[base_t[ti].to_u64()].is_empty() {
+                has_re = true
+                break
+            }
+        }
+        if !has_re {
+            continue
+        }
+        let exp_t: std.Vec<u32> = base_t.clone()
+        let exp_depth: std.Vec<u32> = std.Vec.filled(base_t.len(), 0u32)
+        let seen_t: std.Set<u32> = std.Set.new()
+        seen_t.insert(fi.to_u32())
+        for ti in 0..exp_t.len() {
+            seen_t.insert(exp_t[ti])
+        }
+        let cursor: u64 = 0u64
+        loop {
+            if cursor < exp_t.len() && exp_t.len() < 128u64 {
+                let cur_f = exp_t[cursor].to_u64()
+                let cur_d = exp_depth[cursor]
+                cursor = cursor + 1u64
+                if cur_d >= 4u32 {
+                    continue
+                }
+                let re_list = reexport_adj[cur_f]
+                for ri in 0..re_list.len() {
+                    let nxt = re_list[ri]
+                    if !seen_t.contains(nxt) {
+                        seen_t.insert(nxt)
+                        exp_t.push(nxt)
+                        exp_depth.push(cur_d + 1u32)
+                        if exp_t.len() >= 128u64 {
+                            break
+                        }
+                    }
+                }
+                continue
+            } else {
+                break
+            }
+        }
+        file_imp_targets[fi] = exp_t
+    }
+    let na = active_files.len()
+    let n_w: u64 = if na >= 512u64 {
+        28u64
+    } else if na >= 48u64 {
+        8u64
+    } else {
+        1u64
+    }
+    let next_ai = std.sync.Atomic.new<u64>(0u64)
+    let ctor_name_h: u64 = fnv1a_str("constructor")
+    let resolved_chunks: std.Vec<(std.Vec<CompactEdge>, u32, std.Vec<PersistedUnresolvedRef>)> = std.tasks.run_workers(n_w) { _wid =>
+        let ok_edges: std.Vec<CompactEdge> = std.Vec.with_capacity<CompactEdge>((na / n_w + 16u64) * 16u64)
+        let failed_out: std.Vec<PersistedUnresolvedRef> = if collect_failed {
+            std.Vec.with_capacity<PersistedUnresolvedRef>((na / n_w + 16u64) * 8u64)
+        } else {
+            []
+        }
+        let seen_local: std.Set<(u64, u64)> = std.Set.with_capacity<(u64, u64)>(256u64)
+        let fail_n: u32 = 0u32
+        loop {
+            let s_ai = next_ai.fetch_add(16u64, std.sync.Ordering.Relaxed)
+            if s_ai >= na {
+                break
+            }
+            let e_ai = if s_ai + 16u64 < na {
+                s_ai + 16u64
+            } else {
+                na
+            }
+            for ai in s_ai..e_ai {
+                let fi_u = active_files[ai].to_u64()
+                let lang = files[fi_u].language
+                let is_js_f = is_jsts_lang(lang)
+                let lang_fam_dom = fnv1a_str(language_family(lang)) ^ dom_lang_method
+                let base_nd = file_base_node[fi_u]
+                let urefs = all_unresolved[fi_u]
+                let imp_fs = file_imp_targets[fi_u]
+                let direct_imp_n = direct_imp_counts[fi_u].to_u64()
+                let pds = file_pkg_dirs[fi_u]
+                let named_imps = file_named_imps[fi_u]
+                let ext_names = file_ext_names[fi_u]
+                let ext_ns = file_ext_ns[fi_u]
+                let dh = file_dir_hash[fi_u]
+                seen_local.clear()
+                for ui in 0..urefs.len() {
+                    let r = urefs[ui]
+                    let rb: [u8] = r.reference_name
+                    if is_builtin_bytes(lang, rb, 0u64, rb.len()) {
+                        continue
+                    }
+                    let (q_lo, q_hi, nm_lo, nm_hi) = split_qualifier_bytes(rb)
+                    let has_qual = q_hi > q_lo
+                    if !has_qual && is_builtin_bytes(lang, rb, nm_lo, nm_hi) {
+                        continue
+                    }
+                    let nh = fnv1a_bytes(rb[nm_lo..nm_hi])
+                    let from_global = base_nd + r.from_local
+                    if !has_qual && !ext_names.is_empty() && vec_contains_u64(ext_names, nh) {
+                        continue
+                    }
+                    let qh: u64 = 0u64
+                    let is_chain_qual = false
+                    if has_qual {
+                        if q_hi >= q_lo + 2u64 && rb[q_hi - 2u64] == 40 && rb[q_hi - 1u64] == 41 {
+                            is_chain_qual = true
+                            let inner_hi = q_hi - 2u64
+                            let col_p = std.bytes.find_byte(rb, q_lo, inner_hi, 58)
+                            if col_p > q_lo && col_p + 1u64 < inner_hi {
+                                let oh_r = fnv1a_bytes(rb[q_lo..col_p])
+                                let mh_r = fnv1a_bytes(rb[col_p + 1u64..inner_hi])
+                                let is_pascal_o = rb[q_lo] >= 65 && rb[q_lo] <= 90
+                                qh = (fn_ret_type.lookup(mix_u64(oh_r, mh_r)) ?? if is_pascal_o {
+                                    (fn_ret_type.lookup(mh_r) ?? 0u64)
+                                } else {
+                                    0u64
+                                })
+                            } else {
+                                let fn_h = fnv1a_bytes(rb[q_lo..inner_hi])
+                                qh = (fn_ret_type.lookup(fn_h) ?? 0u64)
+                            }
+                        } else {
+                            qh = fnv1a_bytes(rb[q_lo..q_hi])
+                            if !ext_ns.is_empty() && vec_contains_u64(ext_ns, qh) {
+                                continue
+                            }
+                        }
+                    }
+                    if is_js_f && nm_hi == nm_lo + 11u64 && b_eq(rb, nm_lo, nm_hi, [99u8, 111u8, 110u8, 115u8, 116u8, 114u8, 117u8, 99u8, 116u8, 111u8, 114u8]) {
+                        continue
+                    }
+                    let target_idx: u32 = std.u32.MAX
+                    let allow_self = false
+                    if !has_qual && !named_imps.is_empty() {
+                        for ni_b in 0..named_imps.len() {
+                            let (lh, tfi, orig_h) = named_imps[ni_b]
+                            if lh == nh {
+                                let tid = scoped_first.get_or_max(mix_u64(tfi.to_u64() ^ dom_file, orig_h))
+                                if tid != std.u32.MAX && (orig_h != nh || str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi)) {
+                                    target_idx = tid
+                                    break
+                                }
+                                let re_list = reexport_adj[tfi.to_u64()]
+                                for ri in 0..re_list.len() {
+                                    let rtid = scoped_first.get_or_max(mix_u64(re_list[ri].to_u64() ^ dom_file, orig_h))
+                                    if rtid != std.u32.MAX && (orig_h != nh || str_eq_bytes(nodes[rtid.to_u64()].name, rb, nm_lo, nm_hi)) {
+                                        target_idx = rtid
+                                        break
+                                    }
+                                }
+                                if target_idx != std.u32.MAX {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if target_idx == std.u32.MAX && has_qual && qh != 0u64 {
+                        for pi in 0..pds.len() {
+                            if pds[pi].0 == qh {
+                                let tid = scoped_first.get_or_max(mix_u64(pds[pi].1 ^ dom_dir, nh))
+                                if tid != std.u32.MAX && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) {
+                                    target_idx = tid
+                                    break
+                                }
+                            }
+                        }
+                        if target_idx == std.u32.MAX {
+                            let tid = scoped_first.get_or_max(mix_u64(fi_u ^ dom_file_owner, mix_u64(qh, nh)))
+                            if tid != std.u32.MAX && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) {
+                                target_idx = tid
+                                allow_self = true
+                            }
+                        }
+                        if target_idx == std.u32.MAX {
+                            for ii in 0..imp_fs.len() {
+                                let tid = scoped_first.get_or_max(mix_u64(imp_fs[ii].to_u64() ^ dom_file_owner, mix_u64(qh, nh)))
+                                if tid != std.u32.MAX && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) {
+                                    target_idx = tid
+                                    break
+                                }
+                            }
+                        }
+                        if target_idx == std.u32.MAX {
+                            let tid = scoped_uniq.get_uniq(mix_u64(qh ^ dom_owner, nh))
+                            if tid != std.u32.MAX && same_language_family(lang, nodes[tid.to_u64()].language) && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) {
+                                target_idx = tid
+                                allow_self = true
+                            }
+                        }
+                        if target_idx == std.u32.MAX {
+                            if type_parents_idx.lookup(qh) is .Some(tpi) {
+                                let pars = type_parents_vecs[tpi.to_u64()]
+                                for pi in 0..pars.len() {
+                                    let ph = pars[pi]
+                                    let tid = scoped_first.get_or_max(mix_u64(ph ^ dom_owner_any, nh))
+                                    if tid != std.u32.MAX && same_language_family(lang, nodes[tid.to_u64()].language) && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) {
+                                        target_idx = tid
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if target_idx == std.u32.MAX {
+                            let tid = scoped_first.get_or_max(mix_u64(qh ^ dom_owner_any, nh))
+                            if tid != std.u32.MAX && same_language_family(lang, nodes[tid.to_u64()].language) && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) {
+                                target_idx = tid
+                                allow_self = true
+                            }
+                        }
+                        if target_idx == std.u32.MAX && (is_jsts_lang(lang) || lang == "go") {
+                            let fkey = mix_u64(fnv1a_str(language_family(lang)), qh)
+                            if field_type_map.lookup(fkey) is .Some(fth) && fth != std.u64.MAX {
+                                let tid = scoped_first.get_or_max(mix_u64(fth ^ dom_owner_any, nh))
+                                if tid != std.u32.MAX && same_language_family(lang, nodes[tid.to_u64()].language) && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) {
+                                    target_idx = tid
+                                }
+                            }
+                        }
+                    }
+                    let block_unqual_stdlib = has_qual && (is_stdlib_receiver_bytes(rb, q_lo, q_hi) || is_chain_qual && qh == 0u64)
+                    let js_untyped_qual = is_js_f && has_qual
+                    if target_idx == std.u32.MAX && !block_unqual_stdlib {
+                        let tid = scoped_first.get_or_max(mix_u64(fi_u ^ dom_file, nh))
+                        if tid != std.u32.MAX && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) && (!is_js_f || (if has_qual {
+                            nodes[tid.to_u64()].kind == "method"
+                        } else {
+                            nodes[tid.to_u64()].kind != "method"
+                        })) {
+                            if !has_qual || tid != from_global {
+                                target_idx = tid
+                                if !has_qual {
+                                    allow_self = true
+                                }
+                            } else {
+                                for ii in 0..imp_fs.len() {
+                                    let itid = scoped_first.get_or_max(mix_u64(imp_fs[ii].to_u64() ^ dom_file, nh))
+                                    if itid != std.u32.MAX && str_eq_bytes(nodes[itid.to_u64()].name, rb, nm_lo, nm_hi) && (!is_js_f || nodes[itid.to_u64()].kind == "method") {
+                                        target_idx = itid
+                                        break
+                                    }
+                                }
+                                if target_idx == std.u32.MAX {
+                                    target_idx = tid
+                                }
+                            }
+                        }
+                    }
+                    if target_idx == std.u32.MAX && !block_unqual_stdlib {
+                        if is_js_f && has_qual {
+                            let lim = if direct_imp_n < imp_fs.len() {
+                                direct_imp_n
+                            } else {
+                                imp_fs.len()
+                            }
+                            let cand_tid: u32 = std.u32.MAX
+                            let ambig = false
+                            for ii in 0..lim {
+                                let tid = scoped_first.get_or_max(mix_u64(imp_fs[ii].to_u64() ^ dom_file, nh))
+                                if tid != std.u32.MAX && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) && nodes[tid.to_u64()].kind == "method" {
+                                    if cand_tid == std.u32.MAX {
+                                        cand_tid = tid
+                                    } else if cand_tid != tid {
+                                        ambig = true
+                                        break
+                                    }
+                                }
+                            }
+                            if cand_tid != std.u32.MAX && !ambig {
+                                target_idx = cand_tid
+                            }
+                        } else {
+                            for ii in 0..imp_fs.len() {
+                                let tid = scoped_first.get_or_max(mix_u64(imp_fs[ii].to_u64() ^ dom_file, nh))
+                                if tid != std.u32.MAX && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) && (!is_js_f || nodes[tid.to_u64()].kind != "method") {
+                                    target_idx = tid
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if target_idx == std.u32.MAX && !block_unqual_stdlib && !pds.is_empty() && !js_untyped_qual {
+                        for pi in 0..pds.len() {
+                            let tid = scoped_first.get_or_max(mix_u64(pds[pi].1 ^ dom_dir, nh))
+                            if tid != std.u32.MAX && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) {
+                                target_idx = tid
+                                break
+                            }
+                        }
+                    }
+                    if target_idx == std.u32.MAX && !block_unqual_stdlib && !js_untyped_qual {
+                        let tid = scoped_first.get_or_max(mix_u64(dh ^ dom_dir, nh))
+                        if tid != std.u32.MAX && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) && (!is_js_f || nodes[tid.to_u64()].kind != "method") {
+                            target_idx = tid
+                        }
+                    }
+                    if target_idx == std.u32.MAX && !block_unqual_stdlib && has_qual && qh != 0u64 && !js_untyped_qual {
+                        let tid = scoped_uniq.get_uniq(mix_u64(qh ^ dom_pkg, nh))
+                        if tid != std.u32.MAX && same_language_family(lang, nodes[tid.to_u64()].language) && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) {
+                            target_idx = tid
+                        }
+                    }
+                    if target_idx == std.u32.MAX && !block_unqual_stdlib && !js_untyped_qual {
+                        let tid = scoped_uniq.get_uniq(nh ^ dom_glob)
+                        if tid != std.u32.MAX && same_language_family(lang, nodes[tid.to_u64()].language) && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) && (!is_js_f || nodes[tid.to_u64()].kind != "method") {
+                            target_idx = tid
+                        }
+                    }
+                    if target_idx == std.u32.MAX && !block_unqual_stdlib && has_qual && r.reference_kind == 1u8 && lang == "go" && nm_hi - nm_lo >= 5u64 && rb[nm_lo] >= 65 && rb[nm_lo] <= 90 && !is_generic_method_bytes(rb, nm_lo, nm_hi) {
+                        let tid = scoped_first.get_or_max(mix_u64(lang_fam_dom, nh))
+                        if tid != std.u32.MAX && same_language_family(lang, nodes[tid.to_u64()].language) && str_eq_bytes(nodes[tid.to_u64()].name, rb, nm_lo, nm_hi) {
+                            target_idx = tid
+                        }
+                    }
+                    if target_idx != std.u32.MAX && (target_idx != from_global || allow_self) {
+                        let ce = CompactEdge { src_idx: from_global, dst_idx: target_idx, line: r.line.to_i32(), col: r.col, kind_code: r.reference_kind, prov_code: 2u8 }
+                        let ek = compact_edge_exact_key(ce)
+                        if !seen_local.contains(ek) {
+                            seen_local.insert(ek)
+                            ok_edges.push(ce)
+                        }
+                        if is_js_f && r.reference_kind == 9u8 && nodes[target_idx.to_u64()].kind == "class" {
+                            let ctor_tid = scoped_first.get_or_max(mix_u64(nh ^ dom_owner_any, ctor_name_h))
+                            if ctor_tid != std.u32.MAX && ctor_tid != from_global && nodes[ctor_tid.to_u64()].file_path == nodes[target_idx.to_u64()].file_path && nodes[ctor_tid.to_u64()].name == "constructor" {
+                                let ctor_e = CompactEdge { src_idx: from_global, dst_idx: ctor_tid, line: r.line.to_i32(), col: r.col, kind_code: 1u8, prov_code: 2u8 }
+                                let cek = compact_edge_exact_key(ctor_e)
+                                if !seen_local.contains(cek) {
+                                    seen_local.insert(cek)
+                                    ok_edges.push(ctor_e)
+                                }
+                            }
+                        }
+                        if is_js_f && has_qual && qh != 0u64 && rb[q_lo] >= 65 && rb[q_lo] <= 90 && nodes[target_idx.to_u64()].kind == "method" {
+                            let cls_tid = scoped_uniq.get_uniq(qh ^ dom_glob)
+                            if cls_tid != std.u32.MAX && cls_tid != from_global && nodes[cls_tid.to_u64()].file_path == nodes[target_idx.to_u64()].file_path && str_eq_bytes(nodes[cls_tid.to_u64()].name, rb, q_lo, q_hi) {
+                                let cls_e = CompactEdge { src_idx: from_global, dst_idx: cls_tid, line: r.line.to_i32(), col: 0u16, kind_code: 6u8, prov_code: 2u8 }
+                                let clek = compact_edge_exact_key(cls_e)
+                                if !seen_local.contains(clek) {
+                                    seen_local.insert(clek)
+                                    ok_edges.push(cls_e)
+                                }
+                            }
+                        }
+                    } else {
+                        fail_n = fail_n + 1u32
+                        if collect_failed && from_global.to_u64() < nodes.len() {
+                            failed_out.push(PersistedUnresolvedRef { from_node_id: "", file_path: "", reference_name: r.reference_name.clone(), name_tail: "", reference_kind: r.reference_kind, line: r.line, col: r.col, status: "failed", from_node_idx: from_global })
+                        }
+                    }
+                }
+            }
+        };
+        (ok_edges, fail_n, failed_out)
+    }
+    let total_est = import_edges.len()
+    let total_fail_est: u64 = 0u64
+    for ri in 0..resolved_chunks.len() {
+        total_est = total_est + resolved_chunks[ri].0.len()
+        total_fail_est = total_fail_est + resolved_chunks[ri].2.len()
+    }
+    let all_edges: std.Vec<CompactEdge> = std.Vec.with_capacity<CompactEdge>(total_est + 1024u64)
+    for ii in 0..import_edges.len() {
+        all_edges.push(import_edges[ii])
+    }
+    let all_failed: std.Vec<PersistedUnresolvedRef> = std.Vec.with_capacity<PersistedUnresolvedRef>(total_fail_est)
+    let total_unres: u32 = 0u32
+    for chunk in move resolved_chunks {
+        let (es, fn_cnt, fs) = chunk
+        total_unres = total_unres + fn_cnt
+        for ei in 0..es.len() {
+            all_edges.push(es[ei])
+        }
+        for f_ur in move fs {
+            all_failed.push(move f_ur)
+        }
+    }
+    let go_struct_idx: std.Map<u64, u32> = std.Map.new()
+    let go_iface_idx: std.Map<u64, u32> = std.Map.new()
+    let go_struct_m_slot: std.Map<u64, u32> = std.Map.new()
+    let go_struct_m_sets: std.Vec<std.Set<u64>> = []
+    let go_struct_m_keys: std.Vec<u64> = []
+    let go_iface_m_slot: std.Map<u64, u32> = std.Map.new()
+    let go_iface_m_vecs: std.Vec<std.Vec<u64>> = []
+    let go_iface_m_gidx: std.Vec<u32> = []
+    for fi in 0..n_files {
+        if files[fi].language != "go" || scip_covered_files.contains(files[fi].path) {
+            continue
+        }
+        let base_nd = file_base_node[fi]
+        let ncnt = files[fi].node_count.to_u64()
+        let dh = file_dir_hash[fi]
+        for ni in 1..ncnt {
+            let gidx = base_nd + ni.to_u32()
+            let nd = nodes[gidx.to_u64()]
+            if nd.kind == "struct" {
+                let sk = mix_u64(dh, fnv1a_str(nd.name))
+                if !go_struct_idx.contains(sk) {
+                    go_struct_idx.insert(sk, gidx)
+                }
+            } else if nd.kind == "interface" {
+                let ik = mix_u64(dh, fnv1a_str(nd.name))
+                if !go_iface_idx.contains(ik) {
+                    go_iface_idx.insert(ik, gidx)
+                }
+            }
+        }
+    }
+    if !go_struct_idx.is_empty() && !go_iface_idx.is_empty() {
+        for fi in 0..n_files {
+            if files[fi].language != "go" || scip_covered_files.contains(files[fi].path) {
+                continue
+            }
+            let base_nd = file_base_node[fi]
+            let ncnt = files[fi].node_count.to_u64()
+            let dh = file_dir_hash[fi]
+            for ni in 1..ncnt {
+                let gidx = base_nd + ni.to_u32()
+                let nd = nodes[gidx.to_u64()]
+                if nd.kind != "method" {
+                    continue
+                }
+                let oh = owner_hash_from_qname(nd.qualified_name)
+                if oh == 0u64 {
+                    continue
+                }
+                let ok = mix_u64(dh, oh)
+                let mh = fnv1a_str(nd.name)
+                if go_struct_idx.contains(ok) {
+                    if go_struct_m_slot.lookup(ok) is .Some(slot) {
+                        go_struct_m_sets[slot.to_u64()].insert(mh)
+                    } else {
+                        let s: std.Set<u64> = std.Set.new()
+                        s.insert(mh)
+                        go_struct_m_slot.insert(ok, go_struct_m_sets.len().to_u32())
+                        go_struct_m_sets.push(s)
+                        go_struct_m_keys.push(ok)
+                    }
+                } else if go_iface_idx.lookup(ok) is .Some(ig) {
+                    if go_iface_m_slot.lookup(ok) is .Some(slot) {
+                        if !go_iface_m_vecs[slot.to_u64()].contains(mh) {
+                            go_iface_m_vecs[slot.to_u64()].push(mh)
+                        }
+                    } else {
+                        go_iface_m_slot.insert(ok, go_iface_m_vecs.len().to_u32())
+                        go_iface_m_vecs.push([mh])
+                        go_iface_m_gidx.push(ig)
+                    }
+                }
+            }
+        }
+        let ifaces_m0_slot: std.Map<u64, u32> = std.Map.new()
+        let ifaces_m0_buckets: std.Vec<std.Vec<u32>> = []
+        for ii in 0..go_iface_m_vecs.len() {
+            if go_iface_m_vecs[ii].len() >= 2u64 {
+                let m0 = go_iface_m_vecs[ii][0]
+                if ifaces_m0_slot.lookup(m0) is .Some(bslot) {
+                    ifaces_m0_buckets[bslot.to_u64()].push(ii.to_u32())
+                } else {
+                    ifaces_m0_slot.insert(m0, ifaces_m0_buckets.len().to_u32())
+                    ifaces_m0_buckets.push([ii.to_u32()])
+                }
+            }
+        }
+        for si in 0..go_struct_m_sets.len() {
+            let smset = go_struct_m_sets[si]
+            if smset.len() < 2u64 {
+                continue
+            }
+            let sk = go_struct_m_keys[si]
+            let .Some(s_gidx) = go_struct_idx.lookup(sk) else {
+                continue
+            }
+            let sitems = smset.items_view()
+            let emitted_for_struct: u32 = 0u32
+            for mi in 0..sitems.len() {
+                if emitted_for_struct >= 16u32 {
+                    break
+                }
+                if ifaces_m0_slot.lookup(sitems[mi]) is .Some(bslot) {
+                    let cands = ifaces_m0_buckets[bslot.to_u64()]
+                    for ci in 0..cands.len() {
+                        if emitted_for_struct >= 16u32 {
+                            break
+                        }
+                        let islot = cands[ci].to_u64()
+                        let ims = go_iface_m_vecs[islot]
+                        if ims.len() > smset.len() {
+                            continue
+                        }
+                        let all_ok = true
+                        for k in 1..ims.len() {
+                            if !smset.contains(ims[k]) {
+                                all_ok = false
+                                break
+                            }
+                        }
+                        if all_ok {
+                            all_edges.push(CompactEdge { src_idx: s_gidx, dst_idx: go_iface_m_gidx[islot], line: nodes[s_gidx.to_u64()].start_line.to_i32(), col: 0u16, kind_code: 5u8, prov_code: 2u8 })
+                            emitted_for_struct = emitted_for_struct + 1u32
+                        }
+                    }
+                }
+            }
+        }
+    };
+    (all_edges, total_unres, all_failed)
+}

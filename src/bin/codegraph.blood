@@ -1,0 +1,1465 @@
+/// SpannerCG-Blood CLI entrypoint (mirrors `src/bin/codegraph.ts`).
+namespace spannercg_blood
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let _ = stdio_write_quiet("$s\n")
+}
+
+priv fn parse_u32_flag(s: str, fb: u32) -> u32 {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return fb
+        std.Overflow { .. } => return fb
+    }
+    v.to_u32()
+}
+
+@derive(std.Json)
+priv struct FleetDeltaOut {
+    pub ok: bool
+    pub repo_id: str
+    pub shard_id: u32
+    pub elapsed_ms: u64
+}
+
+@derive(std.Json)
+priv struct SemanticDiffBenchOut {
+    pub summary: SemanticDiffSummary
+    pub proto_bytes: u64
+    pub grpc_frame_bytes: u64
+    pub exact_nav_verified_nodes: u32
+    pub exact_nav_verified_edges: u32
+    pub nav_mismatches: u32
+    pub diff_and_encode_us: u64
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            write_line("spannercg-blood v2 — Pure-Blood 0.0.26 compiler-backed (SCIP) code knowledge graph (50k+ repo scale)")
+            write_line("Commands:")
+            write_line("  census [path] [--json]")
+            write_line("  index [path] [--scip <file|dir>...] [--sqlite] [--json]")
+            write_line("  sync [path] [--scip <file|dir>...] [--sqlite] [--json]")
+            write_line("  file <rel_path> [-p <path>] [--json]          (O(log F) zero-copy mmap point lookup)")
+            write_line("  query <search> [-p <path>] [-l <limit>] [-k <kind>] [--fuzzy] [--json]")
+            write_line("  callers <symbol> [-p <path>] [-d <depth>] [--json]")
+            write_line("  callees <symbol> [-p <path>] [-d <depth>] [--json]")
+            write_line("  impact <symbol> [-p <path>] [-d <depth>] [--json]")
+            write_line("  affected <files...> [-p <path>] [--json]")
+            write_line("  explore <query> [-p <path>]")
+            write_line("  status [-p <path>] [--json]")
+            write_line("  mcp [path]")
+            write_line("  gen-bench <out_dir> <num_files> [--scip <out.scip>]")
+            write_line("  fleet-bench <out_dir> <num_repos> [--shards N] [--sqlite] [--json]")
+            write_line("  fleet-status <fleet.bcgf> [--json]")
+            write_line("  fleet-repo <fleet.bcgf> <repo_id> [--json]")
+            write_line("  fleet-who-defines <fleet.bcgf> <scip_symbol> [--json]")
+            write_line("  fleet-who-calls <fleet.bcgf> <scip_symbol> [-l <limit>] [--json]")
+            write_line("  fleet-blast-radius <fleet.bcgf> <repo_id> [-l <limit>] [--json]")
+            write_line("  fleet-delta <fleet.db> <repo_id> [--shards N] [--json]")
+            write_line("  semantic-diff-bench <before_file> <after_file> [--path <rel>] [--incoming N] [--out-proto <file.pb>] [--json]")
+            write_line("  wire-bench <repo_path> [--out-proto <p1.pb>] [--out-edge-proto <p2.pb>] [--json]")
+            write_line("  fleet-wire-bench <num_repos> [--shards N] [--out-p1 <p1.pb>] [--out-p2 <p2.pb>] [--json]")
+            write_line("  roaring-blast-bench <num_repos> <root_repo> [--shards N] [--hops H] [--abi-changed] [--json]")
+            write_line("  abi-check <before_file> <after_file> [--path <rel>] [--json]")
+            write_line("  grpc-push-fleet <host> <port> <num_repos> [--shards N] [--channels C] [--pipeline P] [--gzip] [--json]")
+            write_line("  grpc-bench-server <port> [--workers W]")
+            return 0u8
+        }
+
+        let cmd = args[0]
+        let as_json = args.contains("--json") || args.contains("-j")
+
+        if cmd == "fleet-bench" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("usage: spannercg-blood fleet-bench <out_dir> <num_repos> [--shards N] [--sqlite] [--json]")
+                return 2u8
+            }
+            let out_dir = args[1]
+            let n_repos = parse_u32_flag(args[2], 50000u32)
+            let n_shards: u32 = FLEET_DEFAULT_SHARDS
+            let write_sql = false
+            let ai: u64 = 3u64
+            while ai < args.len() {
+                if args[ai] == "--shards" && ai + 1u64 < args.len() {
+                    n_shards = parse_u32_flag(args[ai + 1u64], FLEET_DEFAULT_SHARDS)
+                    ai += 2u64
+                } else if args[ai] == "--sqlite" {
+                    write_sql = true
+                    ai += 1u64
+                } else { ai += 1u64 }
+            }
+            let _ = fs_mkdir_quiet(out_dir)
+            let t0 = std.perf.now_ns()
+            let fdata = generate_fleet_dataset(n_repos, n_shards)
+            let t_gen = std.perf.now_ns()
+            let repo_ids: Vec<str> = Vec.with_capacity<str>(fdata.repos.len())
+            for ri in 0..fdata.repos.len() { repo_ids.push(fdata.repos[ri].repo_id.clone()) }
+            let shard_rep = analyze_fleet_shards(repo_ids, n_shards)
+            let t_sh = std.perf.now_ns()
+            let bcgf_path = "$out_dir/fleet.bcgf"
+            let bcgf_bytes = match save_fleet_binary(bcgf_path, fdata) {
+                .Ok(b) => b
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let t_bin = std.perf.now_ns()
+            let sql_ms: u64 = 0u64
+            if write_sql {
+                let ts0 = std.perf.now_ns()
+                match save_fleet_sqlite("$out_dir/fleet.db", fdata) {
+                    .Ok(_) => { sql_ms = (std.perf.now_ns() - ts0) / 1_000_000u64 }
+                    .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                }
+            }
+            let gen_ms = (t_gen - t0) / 1_000_000u64
+            let shard_ms = (t_sh - t_gen) / 1_000_000u64
+            let bin_ms = (t_bin - t_sh) / 1_000_000u64
+            if as_json {
+                write_line("{\"repos\":${fdata.repos.len()},\"defs\":${fdata.defs.len()},\"refs\":${fdata.refs.len()},\"shards\":${shard_rep.num_shards},\"min_per_shard\":${shard_rep.min_per_shard},\"max_per_shard\":${shard_rep.max_per_shard},\"skew_x100\":${shard_rep.max_over_mean_x100},\"spanner_dbs_needed\":${shard_rep.spanner_dbs_needed},\"gen_ms\":$gen_ms,\"shard_ms\":$shard_ms,\"bcgf_ms\":$bin_ms,\"bcgf_bytes\":$bcgf_bytes,\"sqlite_ms\":$sql_ms}")
+            } else {
+                write_line("Fleet built: ${fdata.repos.len()} repos, ${fdata.defs.len()} defs, ${fdata.refs.len()} refs | shards=${shard_rep.num_shards} (min=${shard_rep.min_per_shard}, max=${shard_rep.max_per_shard}, skew=${shard_rep.max_over_mean_x100}%) | dbs=${shard_rep.spanner_dbs_needed} | gen=${gen_ms}ms bcgf=${bin_ms}ms (${bcgf_bytes / 1048576u64}MB) sqlite=${sql_ms}ms")
+            }
+            return 0u8
+        }
+
+        if cmd == "fleet-status" {
+            if args.len() < 2u64 { std.sys.Stdio.eprintln("usage: spannercg-blood fleet-status <fleet.bcgf> [--json]"); return 2u8 }
+            match fleet_status_cold(args[1]) {
+                .Ok(st) => { write_line(std.json.encode(st)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "fleet-repo" {
+            if args.len() < 3u64 { std.sys.Stdio.eprintln("usage: spannercg-blood fleet-repo <fleet.bcgf> <repo_id> [--json]"); return 2u8 }
+            match fleet_lookup_repo_cold(args[1], args[2]) {
+                .Ok(.Some(r)) => { write_line(std.json.encode(r)); return 0u8 }
+                .Ok(.None) => { std.sys.Stdio.eprintln("repo not found: ${args[2]}"); return 1u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "fleet-who-defines" {
+            if args.len() < 3u64 { std.sys.Stdio.eprintln("usage: spannercg-blood fleet-who-defines <fleet.bcgf> <scip_symbol> [--json]"); return 2u8 }
+            match fleet_who_defines_cold(args[1], args[2]) {
+                .Ok(hits) => { write_line(std.json.encode(hits)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "fleet-who-calls" {
+            if args.len() < 3u64 { std.sys.Stdio.eprintln("usage: spannercg-blood fleet-who-calls <fleet.bcgf> <scip_symbol> [-l limit] [--json]"); return 2u8 }
+            let lim: u64 = 50u64
+            let ai: u64 = 3u64
+            while ai < args.len() {
+                if (args[ai] == "-l" || args[ai] == "--limit") && ai + 1u64 < args.len() {
+                    lim = parse_u32_flag(args[ai + 1u64], 50u32).to_u64()
+                    ai += 2u64
+                } else { ai += 1u64 }
+            }
+            match fleet_who_calls_cold(args[1], args[2], lim) {
+                .Ok(hits) => { write_line(std.json.encode(hits)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "fleet-blast-radius" {
+            if args.len() < 3u64 { std.sys.Stdio.eprintln("usage: spannercg-blood fleet-blast-radius <fleet.bcgf> <repo_id> [-l limit] [--json]"); return 2u8 }
+            let lim: u64 = 50u64
+            let ai: u64 = 3u64
+            while ai < args.len() {
+                if (args[ai] == "-l" || args[ai] == "--limit") && ai + 1u64 < args.len() {
+                    lim = parse_u32_flag(args[ai + 1u64], 50u32).to_u64()
+                    ai += 2u64
+                } else { ai += 1u64 }
+            }
+            match fleet_blast_radius_cold(args[1], args[2], lim) {
+                .Ok(br) => { write_line(std.json.encode(br)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "fleet-delta" {
+            if args.len() < 3u64 { std.sys.Stdio.eprintln("usage: spannercg-blood fleet-delta <fleet.db> <repo_id> [--shards N] [--json]"); return 2u8 }
+            let db_p = args[1]
+            let rid = args[2]
+            let n_shards: u32 = FLEET_DEFAULT_SHARDS
+            let ai: u64 = 3u64
+            while ai < args.len() {
+                if args[ai] == "--shards" && ai + 1u64 < args.len() {
+                    n_shards = parse_u32_flag(args[ai + 1u64], FLEET_DEFAULT_SHARDS)
+                    ai += 2u64
+                } else { ai += 1u64 }
+            }
+            let sh = repo_shard_id(rid, n_shards)
+            let upd = FleetRepoRecord {
+                shard_id: sh, repo_id: rid.clone(), head_sha: "d31ta99",
+                languages: "go", files_count: 41u32, nodes_count: 425u32, edges_count: 1120u32,
+                scip_covered: 39u32, writer_epoch: 2u32, status: "healthy",
+            }
+            let norm = "scip-go gomod $rid . main/Serve()."
+            let df = FleetDefRecord {
+                repo_idx: 0u32, file_path: "main.go", symbol_norm: norm.clone(),
+                symbol_hash: sym_hash256_of_str(norm), node_id: make_node_id("main.go", "Serve"), kind: "function",
+            }
+            let ref_norm = "scip-go gomod acme/core-lib-0 . pkg/Api0()."
+            let rf = FleetRefRecord {
+                repo_idx: 0u32, file_path: "main.go", symbol_norm: ref_norm.clone(),
+                symbol_hash: sym_hash256_of_str(ref_norm), edge_kind: "calls",
+                node_id: make_node_id("main.go", "Serve"), occ_count: 5u32, first_line: 19i32,
+            }
+            let t0 = std.perf.now_ns()
+            match apply_fleet_repo_delta(db_p, upd, [df], [rf]) {
+                .Ok(_) => {
+                    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                    write_line(std.json.encode(FleetDeltaOut { ok: true, repo_id: rid.clone(), shard_id: sh, elapsed_ms: ms }))
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "semantic-diff-bench" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("usage: spannercg-blood semantic-diff-bench <before_file> <after_file> [--path <rel>] [--incoming N] [--out-proto <file.pb>] [--json]")
+                return 2u8
+            }
+            let before_p = args[1]
+            let after_p = args[2]
+            let incoming_n: u32 = 0u32
+            let out_proto = ""
+            let rel_path = ""
+            let ai: u64 = 3u64
+            while ai < args.len() {
+                if args[ai] == "--incoming" && ai + 1u64 < args.len() {
+                    incoming_n = parse_u32_flag(args[ai + 1u64], 0u32)
+                    ai += 2u64
+                } else if args[ai] == "--out-proto" && ai + 1u64 < args.len() {
+                    out_proto = args[ai + 1u64].clone()
+                    ai += 2u64
+                } else if args[ai] == "--path" && ai + 1u64 < args.len() {
+                    rel_path = args[ai + 1u64].clone()
+                    ai += 2u64
+                } else { ai += 1u64 }
+            }
+            if rel_path.is_empty() {
+                let parts = before_p.split("/")
+                let bn = if !parts.is_empty() { parts[parts.len() - 1u64] } else { before_p }
+                rel_path = "src/$bn"
+            }
+            let b_raw = try { std.sys.Fs.read(before_p)? } catch { e => { std.sys.Stdio.eprintln("read before: $e"); return 1u8 } }
+            let a_raw = try { std.sys.Fs.read(after_p)? } catch { e => { std.sys.Stdio.eprintln("read after: $e"); return 1u8 } }
+            let lang = detect_language(rel_path)
+            let ex_old = extract_file_source(rel_path, lang, b_raw.view_of())
+            let ex_new = extract_file_source(rel_path, lang, a_raw.view_of())
+
+            // Build intra-file resolved edges for old & new so callsites are included!
+            let old_edges_c: Vec<CompactEdge> = []
+            for li in 0..ex_old.local_edges.len() {
+                let le = ex_old.local_edges[li]
+                old_edges_c.push(CompactEdge { src_idx: le.src_local, dst_idx: le.dst_local, line: le.line, col: 0u16, kind_code: le.kind_code, prov_code: 0u8 })
+            }
+            let old_name_map: Map<str, u32> = Map.with_capacity<str, u32>(ex_old.nodes.len() + 8u64)
+            for i in 0..ex_old.nodes.len() {
+                if ex_old.nodes[i].kind != "file" && !old_name_map.contains(ex_old.nodes[i].name) {
+                    old_name_map.insert(ex_old.nodes[i].name.clone(), i.to_u32())
+                }
+            }
+            for ui in 0..ex_old.unresolved.len() {
+                let u = ex_old.unresolved[ui]
+                match old_name_map.lookup(u.reference_name) {
+                    .Some(di) => old_edges_c.push(CompactEdge { src_idx: u.from_local, dst_idx: di, line: u.line.to_i32(), col: u.col, kind_code: u.reference_kind, prov_code: 1u8 })
+                    .None => {}
+                }
+            }
+
+            let new_edges_c: Vec<CompactEdge> = []
+            for li in 0..ex_new.local_edges.len() {
+                let le = ex_new.local_edges[li]
+                new_edges_c.push(CompactEdge { src_idx: le.src_local, dst_idx: le.dst_local, line: le.line, col: 0u16, kind_code: le.kind_code, prov_code: 0u8 })
+            }
+            let new_name_map: Map<str, u32> = Map.with_capacity<str, u32>(ex_new.nodes.len() + 8u64)
+            for i in 0..ex_new.nodes.len() {
+                if ex_new.nodes[i].kind != "file" && !new_name_map.contains(ex_new.nodes[i].name) {
+                    new_name_map.insert(ex_new.nodes[i].name.clone(), i.to_u32())
+                }
+            }
+            for ui in 0..ex_new.unresolved.len() {
+                let u = ex_new.unresolved[ui]
+                match new_name_map.lookup(u.reference_name) {
+                    .Some(di) => new_edges_c.push(CompactEdge { src_idx: u.from_local, dst_idx: di, line: u.line.to_i32(), col: u.col, kind_code: u.reference_kind, prov_code: 1u8 })
+                    .None => {}
+                }
+            }
+
+            let t0 = std.perf.now_ns()
+            let old_sem = build_semantic_edges_for_file(rel_path, ex_old.nodes, old_edges_c)
+            let new_sem = build_semantic_edges_for_file(rel_path, ex_new.nodes, new_edges_c)
+            let sh = repo_shard_id("acme/demo", FLEET_DEFAULT_SHARDS)
+            let diff = diff_file_semantic(sh, "acme/demo", ex_new.file, ex_old.nodes, old_sem, ex_new.nodes, new_sem, incoming_n)
+            let proto = encode_semantic_diff_batch_write("projects/p/instances/i/databases/d/sessions/s1", diff, 1735000000000i64)
+            let frame = wrap_grpc_frame(proto.view_of())
+            let dt_us = (std.perf.now_ns() - t0) / 1000u64
+
+            // Verify 100% EXACT line/col round-trip recovery from `file_spans` against raw extracted nodes & edges!
+            let nav_nodes: u32 = 0u32
+            let nav_edges: u32 = 0u32
+            let mismatches: u32 = 0u32
+            for i in 0..ex_new.nodes.len() {
+                let nd = ex_new.nodes[i]
+                match lookup_span_by_node_id(diff.span_blob.view_of(), nd.id) {
+                    .Some(loc) => {
+                        if loc.start_line == nd.start_line && loc.end_line == nd.end_line
+                            && loc.start_col == nd.start_col.to_u16() && loc.end_col == nd.end_col.to_u16()
+                        { nav_nodes += 1u32 } else { mismatches += 1u32 }
+                    }
+                    .None => mismatches += 1u32
+                }
+            }
+            // Sort raw `new_edges_c` in the exact same deterministic order as `build_semantic_edges_for_file`
+            // and verify EVERY edge's recovered absolute line equals the raw `CompactEdge.line`!
+            let exp_ord: Vec<u32> = Vec.with_capacity<u32>(new_edges_c.len())
+            for ei in 0..new_edges_c.len() { exp_ord.push(ei.to_u32()) }
+            exp_ord.sort_by { a, b =>
+                let ea = new_edges_c[a.to_u64()]
+                let eb = new_edges_c[b.to_u64()]
+                match ex_new.nodes[ea.src_idx.to_u64()].id.cmp(ex_new.nodes[eb.src_idx.to_u64()].id) {
+                    .Equal => match ex_new.nodes[ea.dst_idx.to_u64()].id.cmp(ex_new.nodes[eb.dst_idx.to_u64()].id) {
+                        .Equal => match ea.kind_code.cmp(eb.kind_code) {
+                            .Equal => match ea.line.cmp(eb.line) {
+                                .Equal => ea.col.cmp(eb.col)
+                                other => other
+                            }
+                            other => other
+                        }
+                        other => other
+                    }
+                    other => other
+                }
+            }
+            for i in 0..new_sem.len() {
+                let se = new_sem[i]
+                let raw_e = new_edges_c[exp_ord[i].to_u64()]
+                let exp_line = if raw_e.kind_code == 0u8 { ex_new.nodes[raw_e.dst_idx.to_u64()].start_line.to_i32() } else { raw_e.line }
+                let recovered = resolve_exact_edge_line(diff.span_blob.view_of(), se)
+                if recovered == exp_line && se.col == raw_e.col { nav_edges += 1u32 } else { mismatches += 1u32 }
+            }
+
+            if !out_proto.is_empty() {
+                let _ = try { std.sys.Fs.write(out_proto, proto)? } catch { e => { std.sys.Stdio.eprintln("write proto: $e"); return 1u8 } }
+            }
+            let sum = summarize_semantic_diff(diff)
+            let out = SemanticDiffBenchOut {
+                summary: sum,
+                proto_bytes: proto.len(),
+                grpc_frame_bytes: frame.len(),
+                exact_nav_verified_nodes: nav_nodes,
+                exact_nav_verified_edges: nav_edges,
+                nav_mismatches: mismatches,
+                diff_and_encode_us: dt_us,
+            }
+            if as_json {
+                write_line(std.json.encode(out))
+            } else {
+                write_line("Semantic Diff: legacy=${out.summary.legacy_total_mutations} muts -> decoupled=${out.summary.decoupled_total_mutations} muts (${out.summary.reduction_factor_x10 / 10u32}x reduction) | proto=${out.proto_bytes}B | ${out.diff_and_encode_us}us | nav_mismatches=${out.nav_mismatches}")
+            }
+            return 0u8
+        }
+
+        if cmd == "wire-bench" {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("usage: spannercg-blood wire-bench <repo_path> [--out-proto <p1.pb>] [--out-edge-proto <p2.pb>] [--json]")
+                return 2u8
+            }
+            let repo_p = args[1]
+            let out_proto = ""
+            let out_edge_proto = ""
+            let ai: u64 = 2u64
+            while ai < args.len() {
+                if args[ai] == "--out-proto" && ai + 1u64 < args.len() {
+                    out_proto = args[ai + 1u64].clone()
+                    ai += 2u64
+                } else if args[ai] == "--out-edge-proto" && ai + 1u64 < args.len() {
+                    out_edge_proto = args[ai + 1u64].clone()
+                    ai += 2u64
+                } else { ai += 1u64 }
+            }
+            let bcg_p = "$repo_p/.spannercg-blood/graph.bcg"
+            let g = match load_binary_graph(bcg_p) {
+                .Ok(v) => v
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let sh = repo_shard_id("acme/bench", FLEET_DEFAULT_SHARDS)
+            let phased = encode_graph_batch_write_parallel(
+                "projects/p/instances/i/databases/d/sessions/s1",
+                "acme/bench",
+                sh,
+                g,
+                500u32,
+                1735000000000i64,
+            )
+            if !out_proto.is_empty() && !phased.phase1_base_frames.is_empty() {
+                let f0 = phased.phase1_base_frames[0]
+                if f0.len() >= 5u64 {
+                    let body = std.bytes.Bytes.with_capacity(f0.len() - 5u64)
+                    body.push_bytes(f0[5..f0.len()])
+                    let _ = try { std.sys.Fs.write(out_proto, std.bytes.Bytes.into_vec(move body))? } catch { e => { std.sys.Stdio.eprintln("write proto: $e"); return 1u8 } }
+                }
+            }
+            if !out_edge_proto.is_empty() && !phased.phase2_edge_frames.is_empty() {
+                let e0 = phased.phase2_edge_frames[0]
+                if e0.len() >= 5u64 {
+                    let body = std.bytes.Bytes.with_capacity(e0.len() - 5u64)
+                    body.push_bytes(e0[5..e0.len()])
+                    let _ = try { std.sys.Fs.write(out_edge_proto, std.bytes.Bytes.into_vec(move body))? } catch { e => { std.sys.Stdio.eprintln("write edge proto: $e"); return 1u8 } }
+                }
+            }
+            let st = phased.stats
+            if as_json {
+                write_line(std.json.encode(st))
+            } else {
+                write_line("Wire Bench: ${st.total_rows} rows (${st.file_spans_rows} file_spans) -> ${st.mutation_groups} groups, P1=${st.phase1_rpc_requests} + P2=${st.phase2_rpc_requests} gRPC frames, ${st.total_wire_bytes}B in ${st.encode_ms}ms (${st.throughput_mb_s} MB/s)")
+            }
+            return 0u8
+        }
+
+        if cmd == "fleet-wire-bench" {
+            let n_repos: u32 = 50000u32
+            let ai: u64 = 1u64
+            if args.len() >= 2u64 && !args[1].starts_with("-") {
+                n_repos = parse_u32_flag(args[1], 50000u32)
+                ai = 2u64
+            }
+            let n_shards: u32 = FLEET_DEFAULT_SHARDS
+            let out_p1 = ""
+            let out_p2 = ""
+            while ai < args.len() {
+                if args[ai] == "--shards" && ai + 1u64 < args.len() {
+                    n_shards = parse_u32_flag(args[ai + 1u64], FLEET_DEFAULT_SHARDS)
+                    ai += 2u64
+                } else if args[ai] == "--out-p1" && ai + 1u64 < args.len() {
+                    out_p1 = args[ai + 1u64].clone()
+                    ai += 2u64
+                } else if args[ai] == "--out-p2" && ai + 1u64 < args.len() {
+                    out_p2 = args[ai + 1u64].clone()
+                    ai += 2u64
+                } else { ai += 1u64 }
+            }
+            let fleet = generate_fleet_dataset(n_repos, n_shards)
+            let phased = encode_fleet_batch_write_parallel(
+                "projects/p/instances/i/databases/fleet-db-0/sessions/s1",
+                fleet,
+                500u32,
+                "2026-12-29T22:40:00Z",
+            )
+            if !out_p1.is_empty() && !phased.phase1_repo_frames.is_empty() {
+                let f0 = phased.phase1_repo_frames[0]
+                if f0.len() >= 5u64 {
+                    let body = std.bytes.Bytes.with_capacity(f0.len() - 5u64)
+                    body.push_bytes(f0[5..f0.len()])
+                    let _ = try { std.sys.Fs.write(out_p1, std.bytes.Bytes.into_vec(move body))? } catch { e => { std.sys.Stdio.eprintln("write p1: $e"); return 1u8 } }
+                }
+            }
+            if !out_p2.is_empty() && !phased.phase2_symbol_frames.is_empty() {
+                let f0 = phased.phase2_symbol_frames[0]
+                if f0.len() >= 5u64 {
+                    let body = std.bytes.Bytes.with_capacity(f0.len() - 5u64)
+                    body.push_bytes(f0[5..f0.len()])
+                    let _ = try { std.sys.Fs.write(out_p2, std.bytes.Bytes.into_vec(move body))? } catch { e => { std.sys.Stdio.eprintln("write p2: $e"); return 1u8 } }
+                }
+            }
+            let st = phased.stats
+            if as_json {
+                write_line(std.json.encode(st))
+            } else {
+                write_line("Fleet Wire Bench (${st.num_repos} separate repos / ${st.num_shards} shards): ${st.total_rows} rows -> ${st.mutation_groups} shard-local groups, P1=${st.phase1_rpc_requests} + P2=${st.phase2_rpc_requests} gRPC frames, ${st.total_wire_bytes}B in ${st.encode_ms}ms (${st.throughput_mb_s} MB/s)")
+            }
+            return 0u8
+        }
+
+        if cmd == "roaring-blast-bench" {
+            let n_repos: u32 = if args.len() >= 2u64 { parse_u32_flag(args[1], 50000u32) } else { 50000u32 }
+            let root_repo = if args.len() >= 3u64 && !args[2].starts_with("-") { args[2].clone() } else { "acme/core-lib-0" }
+            let n_shards: u32 = FLEET_DEFAULT_SHARDS
+            let max_hops: u32 = 8u32
+            let abi_ch = false
+            let ai: u64 = 3u64
+            while ai < args.len() {
+                if args[ai] == "--shards" && ai + 1u64 < args.len() {
+                    n_shards = parse_u32_flag(args[ai + 1u64], FLEET_DEFAULT_SHARDS)
+                    ai += 2u64
+                } else if args[ai] == "--hops" && ai + 1u64 < args.len() {
+                    max_hops = parse_u32_flag(args[ai + 1u64], 8u32)
+                    ai += 2u64
+                } else if args[ai] == "--abi-changed" {
+                    abi_ch = true
+                    ai += 1u64
+                } else { ai += 1u64 }
+            }
+            let fleet = generate_fleet_dataset(n_repos, n_shards)
+            let ridx = build_roaring_fleet_index(fleet)
+            match roaring_transitive_blast_radius(ridx, root_repo, max_hops, abi_ch) {
+                .Some(res) => {
+                    if as_json { write_line(std.json.encode(res)) }
+                    else { write_line("Roaring Blast (${res.num_repos} repos): hop1=${res.hop1_repos} transitive=${res.transitive_repos} (${res.hops_run} hops) in ${res.query_us}us | ABI rebuilds=${res.abi_early_cutoff_rebuilds} | roaring=${res.index_roaring_bytes}B") }
+                    return 0u8
+                }
+                .None => { std.sys.Stdio.eprintln("repo not found: $root_repo"); return 1u8 }
+            }
+        }
+
+        if cmd == "abi-check" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("usage: spannercg-blood abi-check <before_file> <after_file> [--path <rel>] [--json]")
+                return 2u8
+            }
+            let before_p = args[1]
+            let after_p = args[2]
+            let rel_path = ""
+            let ai: u64 = 3u64
+            while ai < args.len() {
+                if args[ai] == "--path" && ai + 1u64 < args.len() { rel_path = args[ai + 1u64].clone(); ai += 2u64 }
+                else { ai += 1u64 }
+            }
+            if rel_path.is_empty() {
+                let parts = before_p.split("/")
+                let bn = if !parts.is_empty() { parts[parts.len() - 1u64] } else { before_p }
+                rel_path = "src/$bn"
+            }
+            let b_raw = try { std.sys.Fs.read(before_p)? } catch { e => { std.sys.Stdio.eprintln("read before: $e"); return 1u8 } }
+            let a_raw = try { std.sys.Fs.read(after_p)? } catch { e => { std.sys.Stdio.eprintln("read after: $e"); return 1u8 } }
+            let lang = detect_language(rel_path)
+            let ex_old = extract_file_source(rel_path, lang, b_raw.view_of())
+            let ex_new = extract_file_source(rel_path, lang, a_raw.view_of())
+            let res = check_abi_early_cutoff(ex_old.nodes, ex_old.imports, ex_new.nodes, ex_new.imports)
+            if as_json { write_line(std.json.encode(res)) }
+            else { write_line("ABI Check: changed=${res.abi_changed} downstream_recheck_skipped=${res.downstream_recheck_skipped} (${res.old_abi_hash} -> ${res.new_abi_hash})") }
+            return 0u8
+        }
+
+        if cmd == "grpc-bench-server" {
+            let port = if args.len() >= 2u64 { parse_u32_flag(args[1], 19090u32).to_u16() } else { 19090u16 }
+            let workers: u64 = 8u64
+            let ai: u64 = 2u64
+            while ai < args.len() {
+                if args[ai] == "--workers" && ai + 1u64 < args.len() {
+                    workers = parse_u32_flag(args[ai + 1u64], 8u32).to_u64()
+                    ai += 2u64
+                } else { ai += 1u64 }
+            }
+            match run_spanner_grpc_bench_server(port, workers) {
+                .Ok(_) => return 0u8
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "grpc-push-fleet" {
+            if args.len() < 4u64 {
+                std.sys.Stdio.eprintln("usage: spannercg-blood grpc-push-fleet <host> <port> <num_repos> [--shards N] [--channels C] [--pipeline P] [--gzip] [--json]")
+                return 2u8
+            }
+            let host = args[1]
+            let port = parse_u32_flag(args[2], 9010u32).to_u16()
+            let n_repos = parse_u32_flag(args[3], 50000u32)
+            let n_shards: u32 = FLEET_DEFAULT_SHARDS
+            let n_ch: u32 = 8u32
+            let pipe_d: u32 = 16u32
+            let use_gz = false
+            let ai: u64 = 4u64
+            while ai < args.len() {
+                if args[ai] == "--shards" && ai + 1u64 < args.len() { n_shards = parse_u32_flag(args[ai + 1u64], FLEET_DEFAULT_SHARDS); ai += 2u64 }
+                else if args[ai] == "--channels" && ai + 1u64 < args.len() { n_ch = parse_u32_flag(args[ai + 1u64], 8u32); ai += 2u64 }
+                else if args[ai] == "--pipeline" && ai + 1u64 < args.len() { pipe_d = parse_u32_flag(args[ai + 1u64], 8u32); ai += 2u64 }
+                else if args[ai] == "--gzip" { use_gz = true; ai += 1u64 }
+                else { ai += 1u64 }
+            }
+            let fleet = generate_fleet_dataset(n_repos, n_shards)
+            let res = provide { http.DnsLookup } {
+                push_fleet_over_grpc(host, port, fleet, n_ch, pipe_d, use_gz)
+            }
+            match res {
+                .Ok(st) => {
+                    if as_json { write_line(std.json.encode(st)) }
+                    else { write_line("gRPC Push (${st.endpoint}, ${st.channels} HTTP/2 channels): ${st.total_rows} rows, ${st.phase1_rpcs}+${st.phase2_rpcs} RPCs, ${st.responses_received} responses, ${st.wire_bytes_sent}B in encode=${st.encode_ms}ms rpc=${st.rpc_ms}ms (${st.rpc_throughput_mb_s} MB/s)") }
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("grpc push error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "version" || cmd == "--version" || cmd == "-V" {
+            write_line("spannercg-blood $APP_VERSION (extraction=v$EXTRACTION_VERSION schema=v$SCHEMA_VERSION)")
+            return 0u8
+        }
+
+        if cmd == "unlock" {
+            let root = if args.len() >= 2u64 && !args[1].starts_with("-") { args[1].clone() } else { "." }
+            let ddir = resolve_data_dir(root)
+            if force_unlock_repo(ddir) {
+                write_line("Removed lock at $ddir/index.lock")
+            } else {
+                write_line("No lock present at $ddir/index.lock")
+            }
+            return 0u8
+        }
+
+        if cmd == "census" {
+            let root = "."
+            let write_excl = false
+            for i in 1..args.len() {
+                let a = args[i]
+                if a == "-y" || a == "--yes" || a == "--write" {
+                    write_excl = true
+                } else if !a.starts_with("-") {
+                    root = a.clone()
+                }
+            }
+            let rep = run_census(root)
+            if write_excl {
+                match apply_census_excludes(root, rep) {
+                    .Ok(added) => {
+                        if !as_json { write_line("Wrote $added recommended exclude pattern(s) to $root/spannercg.json") }
+                    }
+                    .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                }
+            }
+            if as_json {
+                write_line(std.json.encode(rep))
+            } else {
+                write_line("Census — ${rep.root} (${rep.elapsed_ms} ms)")
+                write_line("  ${rep.indexable_files} indexable files · ${rep.total_code} code · ${rep.total_test} test · ${rep.total_fixture} fixtures · ${rep.total_generated} generated")
+                for i in 0..rep.languages.len() {
+                    let l = rep.languages[i]
+                    let tool = if l.scip_tool.is_empty() { "heuristic" } else { "-> ${l.scip_tool}" }
+                    write_line("  ${l.language}: ${l.files} files ($tool)")
+                }
+            }
+            return 0u8
+        }
+
+        if cmd == "index" {
+            let root = "."
+            let scip_paths: Vec<str> = []
+            let use_sqlite = false
+            let force_root = false
+            let quiet = false
+            let verbose = false
+            let no_scip_guard = false
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--scip" && i + 1u64 < args.len() {
+                    scip_paths.push(args[i + 1u64].clone())
+                    i += 2u64
+                } else if a == "--sqlite" {
+                    use_sqlite = true
+                    i += 1u64
+                } else if a == "--force" {
+                    force_root = true
+                    i += 1u64
+                } else if a == "-q" || a == "--quiet" {
+                    quiet = true
+                    i += 1u64
+                } else if a == "-v" || a == "--verbose" {
+                    verbose = true
+                    i += 1u64
+                } else if a == "--no-scip-guard" {
+                    no_scip_guard = true
+                    i += 1u64
+                } else if a == "--json" || a == "-j" || a == "--store-source" || a == "--no-local-state" {
+                    i += 1u64
+                } else if !a.starts_with("-") {
+                    root = a.clone()
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+            if !force_root {
+                if unsafe_index_root_reason(root) is .Some(reason) {
+                    std.sys.Stdio.eprintln("error: $reason")
+                    return 1u8
+                }
+            }
+            let lock = match acquire_repo_lock(resolve_data_dir(root)) {
+                .Ok(lk) => lk
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let idx_res = run_index(root, scip_paths, use_sqlite)
+            release_repo_lock(mut lock)
+            let _ = no_scip_guard
+            match idx_res {
+                .Ok(st) => {
+                    if as_json {
+                        write_line(std.json.encode(st))
+                    } else if !quiet {
+                        if should_emit_timing(verbose) {
+                            write_line("Indexed ${st.files_indexed} files (${st.nodes_count} nodes, ${st.edges_count} edges; scip=${st.scip_edges} across ${st.scip_covered_files} files, heuristic=${st.heuristic_edges}) in ${st.total_ms} ms [walk=${st.walk_ms}ms extract=${st.extract_ms}ms scip=${st.scip_ms}ms resolve=${st.resolve_ms}ms store=${st.store_ms}ms]")
+                        } else {
+                            write_line("Indexed ${st.files_indexed} files (${st.nodes_count} nodes, ${st.edges_count} edges; scip=${st.scip_edges} across ${st.scip_covered_files} files, heuristic=${st.heuristic_edges}) in ${st.total_ms} ms")
+                        }
+                    }
+                    return 0u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: $e")
+                    return 1u8
+                }
+            }
+        }
+
+        if cmd == "sync" {
+            let root = "."
+            let scip_paths: Vec<str> = []
+            let use_sqlite = false
+            let quiet = false
+            let verbose = false
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--scip" && i + 1u64 < args.len() {
+                    scip_paths.push(args[i + 1u64].clone())
+                    i += 2u64
+                } else if a == "--sqlite" {
+                    use_sqlite = true
+                    i += 1u64
+                } else if a == "-q" || a == "--quiet" {
+                    quiet = true
+                    i += 1u64
+                } else if a == "-v" || a == "--verbose" {
+                    verbose = true
+                    i += 1u64
+                } else if a == "--json" || a == "-j" || a == "--store-source" || a == "--no-local-state" || a == "--no-scip-guard" {
+                    i += 1u64
+                } else if !a.starts_with("-") {
+                    root = a.clone()
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let lock = match acquire_repo_lock(resolve_data_dir(root)) {
+                .Ok(lk) => lk
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let sync_res = run_sync_delta(root, scip_paths, use_sqlite)
+            release_repo_lock(mut lock)
+            match sync_res {
+                .Ok(st) => {
+                    if as_json {
+                        write_line(std.json.encode(st))
+                    } else if !quiet {
+                        if should_emit_timing(verbose) {
+                            write_line("sync (${st.mode}): mod=${st.changed_files} add=${st.added_files} del=${st.deleted_files} unchanged=${st.unchanged_files} -> ${st.total_files} files, ${st.nodes_count} nodes, ${st.edges_count} edges | mutations=${st.mutations_emitted} in ${st.mutation_groups} groups (${st.rpc_chunks} RPCs, ${st.cascaded_edge_deletes} cascaded edge deletes, ${st.naive_groups_saved} row-groups saved) in ${st.total_ms} ms [walk=${st.walk_ms}ms extract=${st.extract_ms}ms splice=${st.splice_ms}ms store=${st.store_ms}ms]")
+                        } else {
+                            write_line("sync (${st.mode}): mod=${st.changed_files} add=${st.added_files} del=${st.deleted_files} unchanged=${st.unchanged_files} -> ${st.total_files} files, ${st.nodes_count} nodes, ${st.edges_count} edges in ${st.total_ms} ms")
+                        }
+                    }
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "gen-bench" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("usage: spannercg-blood gen-bench <out_dir> <num_files> [--scip <out.scip>]")
+                return 2u8
+            }
+            let out_dir = args[1]
+            let n = parse_u32_flag(args[2], 1000u32)
+            let scip_out = ""
+            for i in 3..args.len() {
+                if args[i] == "--scip" && i + 1u64 < args.len() { scip_out = args[i + 1u64].clone() }
+            }
+            match generate_benchmark_repo(out_dir, n, scip_out) {
+                .Ok(msg) => { write_line(msg); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "mcp" || cmd == "serve" {
+            let root = "."
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if (a == "-p" || a == "--path") && i + 1u64 < args.len() {
+                    root = args[i + 1u64].clone(); i += 2u64
+                } else if !a.starts_with("-") {
+                    root = a.clone(); i += 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+            return run_mcp_server(root)
+        }
+
+        if cmd == "connect" || cmd == "setup" {
+            let project = ""
+            let instance = ""
+            let database = ""
+            let omni_ep = ""
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--project" && i + 1u64 < args.len() { project = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--instance" && i + 1u64 < args.len() { instance = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--database" && i + 1u64 < args.len() { database = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--omni" && i + 1u64 < args.len() { omni_ep = args[i + 1u64].clone(); i += 2u64 }
+                else { i += 1u64 }
+            }
+            match run_connect_command(project, instance, database, omni_ep) {
+                .Ok(msg) => { write_line(msg); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "push" {
+            let root = "."
+            let project = ""
+            let instance = ""
+            let database = ""
+            let repo_id = ""
+            let shard_id: u32 = 0u32
+            let channels: u64 = 4u64
+            let dry_run = false
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--project" && i + 1u64 < args.len() { project = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--instance" && i + 1u64 < args.len() { instance = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--database" && i + 1u64 < args.len() { database = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--repo" && i + 1u64 < args.len() { repo_id = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--shard" && i + 1u64 < args.len() { shard_id = (parse_u32_opt(args[i + 1u64]) ?? 0u32); i += 2u64 }
+                else if a == "--channels" && i + 1u64 < args.len() { channels = (parse_u64_opt(args[i + 1u64]) ?? 4u64); i += 2u64 }
+                else if a == "--dry-run" { dry_run = true; i += 1u64 }
+                else if !a.starts_with("-") { root = a.clone(); i += 1u64 }
+                else { i += 1u64 }
+            }
+            let bcg_p = "${resolve_data_dir(root)}/graph.bcg"
+            let gd = match load_binary_graph(bcg_p) {
+                .Ok(g) => g
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let eff_repo = if !repo_id.is_empty() { repo_id } else { path_basename(root) }
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let plan = compute_push_plan(gd.files.len().to_u32(), gd.nodes.len() + gd.edges.len())
+            if dry_run {
+                let framed = encode_graph_batch_write_parallel("projects/dry/instances/dry/databases/dry/sessions/dry", eff_repo, shard_id, gd, 500u32, now_ms)
+                write_line("{\"dry_run\":true,\"repo\":\"$eff_repo\",\"workers\":${plan.workers},\"split_points\":${plan.split_points},\"phase1_rpcs\":${framed.phase1_base_frames.len()},\"phase2_rpcs\":${framed.phase2_edge_frames.len()},\"total_rows\":${framed.stats.total_rows},\"mutation_groups\":${framed.stats.mutation_groups}}")
+                return 0u8
+            }
+            let prof = match resolve_connection_profile(root, project, instance, database) {
+                .Ok(p) => p
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let tok = match resolve_access_token(prof) {
+                .Ok(t) => t
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let db_res = spanner_database_resource(prof, false)
+            let push_res: Result<(u32, u32), str> = provide { http.DnsLookup } {
+                let framed = encode_graph_batch_write_parallel("projects/p/instances/i/databases/d/sessions/s", eff_repo, shard_id, gd, 500u32, now_ms)
+                let p1_keys: Vec<str> = []
+                let p1_grps: Vec<Vec<u8>> = []
+                for fi in 0..framed.phase1_base_frames.len() {
+                    let f = framed.phase1_base_frames[fi]
+                    if f.len() > 5u64 {
+                        let mgs = extract_batch_write_mutation_groups(f.slice(5u64, f.len()).view_of())
+                        for mi in 0..mgs.len() {
+                            p1_keys.push("p1:$fi:$mi")
+                            p1_grps.push(mgs[mi].clone())
+                        }
+                    }
+                }
+                let r1 = spanner_batch_write_parallel(prof, db_res, tok, p1_keys, p1_grps, channels, 32u64, 1_500_000u64, 4u32, false)
+                let p2_keys: Vec<str> = []
+                let p2_grps: Vec<Vec<u8>> = []
+                for fi in 0..framed.phase2_edge_frames.len() {
+                    let f = framed.phase2_edge_frames[fi]
+                    if f.len() > 5u64 {
+                        let mgs = extract_batch_write_mutation_groups(f.slice(5u64, f.len()).view_of())
+                        for mi in 0..mgs.len() {
+                            p2_keys.push("p2:$fi:$mi")
+                            p2_grps.push(mgs[mi].clone())
+                        }
+                    }
+                }
+                match r1 {
+                    .Ok((c1, rpc1)) => match spanner_batch_write_parallel(prof, db_res, tok, p2_keys, p2_grps, channels, 32u64, 1_500_000u64, 4u32, false) {
+                        .Ok((c2, rpc2)) => .Ok((c1 + c2, rpc1 + rpc2))
+                        .Err(e) => .Err(e)
+                    }
+                    .Err(e) => .Err(e)
+                }
+            }
+            match push_res {
+                .Ok((committed, rpcs)) => {
+                    write_line("{\"pushed\":true,\"repo\":\"$eff_repo\",\"channels\":$channels,\"committed_groups\":$committed,\"rpcs\":$rpcs}")
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "push-delta" {
+            let root = "."
+            let rel_file = ""
+            let project = ""
+            let instance = ""
+            let database = ""
+            let repo_id = ""
+            let shard_id: u32 = 0u32
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--file" && i + 1u64 < args.len() { rel_file = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--project" && i + 1u64 < args.len() { project = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--instance" && i + 1u64 < args.len() { instance = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--database" && i + 1u64 < args.len() { database = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--repo" && i + 1u64 < args.len() { repo_id = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--shard" && i + 1u64 < args.len() { shard_id = (parse_u32_opt(args[i + 1u64]) ?? 0u32); i += 2u64 }
+                else if !a.starts_with("-") { root = a.clone(); i += 1u64 }
+                else { i += 1u64 }
+            }
+            if rel_file.is_empty() {
+                std.sys.Stdio.eprintln("error: push-delta requires --file <rel_path>")
+                return 1u8
+            }
+            let prof = match resolve_connection_profile(root, project, instance, database) {
+                .Ok(p) => p
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let eff_repo = if !repo_id.is_empty() { repo_id } else { path_basename(root) }
+            let d_res = provide { http.DnsLookup } {
+                spanner_push_file_delta(prof, root, rel_file, eff_repo, shard_id)
+            }
+            match d_res {
+                .Ok(st) => { write_line(std.json.encode(st)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "spanner-init" {
+            let root = "."
+            let project = ""
+            let instance = ""
+            let database = ""
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--project" && i + 1u64 < args.len() { project = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--instance" && i + 1u64 < args.len() { instance = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--database" && i + 1u64 < args.len() { database = args[i + 1u64].clone(); i += 2u64 }
+                else if !a.starts_with("-") { root = a.clone(); i += 1u64 }
+                else { i += 1u64 }
+            }
+            let prof = match resolve_connection_profile(root, project, instance, database) {
+                .Ok(p) => p
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let tok = match resolve_access_token(prof) {
+                .Ok(t) => t
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let init_res: Result<(bool, bool), str> = provide { http.DnsLookup } {
+                match open_spanner_channel(prof) {
+                    .Err(e) => .Err(e)
+                    .Ok(ch) => {
+                        let r_inst = spanner_create_instance(mut ch, prof.project_id, prof.instance_id, tok)
+                        let r_both: Result<(bool, bool), str> = match r_inst {
+                            .Ok(ci) => match spanner_create_database(mut ch, prof.project_id, prof.instance_id, prof.database_id, spanner_codegraph_ddl(), tok) {
+                                .Ok(cd) => .Ok((ci, cd))
+                                .Err(e) => .Err(e)
+                            }
+                            .Err(e) => .Err(e)
+                        }
+                        grpc.Channel.close(move ch)
+                        r_both
+                    }
+                }
+            }
+            match init_res {
+                .Ok((ci, cd)) => {
+                    write_line("{\"initialized\":true,\"backend\":\"${prof.backend}\",\"database\":\"${spanner_database_resource(prof, false)}\",\"created_instance\":$ci,\"created_database\":$cd}")
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "hydrate" {
+            let out_root = "."
+            let project = ""
+            let instance = ""
+            let database = ""
+            let repo_id = ""
+            let shard_id: u32 = 0u32
+            let write_sqlite = false
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--project" && i + 1u64 < args.len() { project = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--instance" && i + 1u64 < args.len() { instance = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--database" && i + 1u64 < args.len() { database = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--repo" && i + 1u64 < args.len() { repo_id = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--shard" && i + 1u64 < args.len() { shard_id = (parse_u32_opt(args[i + 1u64]) ?? 0u32); i += 2u64 }
+                else if a == "--sqlite" { write_sqlite = true; i += 1u64 }
+                else if !a.starts_with("-") { out_root = a.clone(); i += 1u64 }
+                else { i += 1u64 }
+            }
+            let prof = match resolve_connection_profile(out_root, project, instance, database) {
+                .Ok(p) => p
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let eff_repo = if !repo_id.is_empty() { repo_id } else { prof.repo_id.clone() }
+            let h_res = provide { http.DnsLookup } {
+                spanner_hydrate_repo(prof, eff_repo, shard_id, out_root, write_sqlite)
+            }
+            match h_res {
+                .Ok(st) => { write_line(std.json.encode(st)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "preflight" {
+            let root = if args.len() >= 2u64 && !args[1].starts_with("-") { args[1].clone() } else { "." }
+            let prof = match resolve_connection_profile(root, "", "", "") {
+                .Ok(p) => p
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let pf_res = provide { http.DnsLookup } { preflight_spanner(prof) }
+            match pf_res {
+                .Ok(msg) => { write_line(msg); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "install" {
+            let targets: Vec<str> = []
+            let print_cfg = false
+            let bin_cmd = "spannercg-blood"
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--print-config" { print_cfg = true; i += 1u64 }
+                else if a == "--bin" && i + 1u64 < args.len() { bin_cmd = args[i + 1u64].clone(); i += 2u64 }
+                else if !a.starts_with("-") { targets.push(a.clone()); i += 1u64 }
+                else { i += 1u64 }
+            }
+            if targets.is_empty() { targets = detect_installed_agent_targets() }
+            if targets.is_empty() { targets = ["claude"] }
+            for ti in 0..targets.len() {
+                if print_cfg {
+                    write_line("# ${targets[ti]}\n${render_agent_mcp_snippet(targets[ti], bin_cmd)}")
+                } else {
+                    match install_agent_target(targets[ti], bin_cmd) {
+                        .Ok(msg) => write_line(msg)
+                        .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                    }
+                }
+            }
+            return 0u8
+        }
+
+        if cmd == "uninstall" {
+            let targets: Vec<str> = []
+            for i in 1..args.len() {
+                if !args[i].starts_with("-") { targets.push(args[i].clone()) }
+            }
+            if targets.is_empty() { targets = all_installer_targets() }
+            for ti in 0..targets.len() {
+                match uninstall_agent_target(targets[ti]) {
+                    .Ok(msg) => write_line(msg)
+                    .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                }
+            }
+            return 0u8
+        }
+
+        if cmd == "upgrade" {
+            let check_only = args.contains("--check")
+            write_line(run_upgrade_check(check_only))
+            return 0u8
+        }
+
+        if cmd == "uninit" {
+            let root = if args.len() >= 2u64 && !args[1].starts_with("-") { args[1].clone() } else { "." }
+            match run_uninit_repo(root) {
+                .Ok(msg) => { write_line(msg); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "hooks" {
+            let sub = if args.len() >= 2u64 { args[1] } else { "status" }
+            let root = if args.len() >= 3u64 && !args[2].starts_with("-") { args[2].clone() } else { "." }
+            if sub == "install" {
+                match install_git_sync_hook(root, "spannercg-blood") {
+                    .Ok(hs) => { write_line("Installed git sync hooks: ${std.text.join(hs, ", ")}"); return 0u8 }
+                    .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                }
+            } else if sub == "remove" || sub == "uninstall" {
+                match remove_git_sync_hook(root) {
+                    .Ok(n) => { write_line("Removed $n git sync hook block(s)"); return 0u8 }
+                    .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                }
+            } else {
+                write_line(if is_sync_hook_installed(root) { "installed" } else { "not-installed" })
+                return 0u8
+            }
+        }
+
+        if cmd == "watch" {
+            let root = if args.len() >= 2u64 && !args[1].starts_with("-") { args[1].clone() } else { "." }
+            let use_sqlite = args.contains("--sqlite")
+            match run_watch_loop(root, use_sqlite, 0u32) {
+                .Ok(_) => return 0u8
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "prompt-hook" {
+            let root = if args.len() >= 2u64 && !args[1].starts_with("-") { args[1].clone() } else { "." }
+            let msg = run_prompt_hook(root)
+            if !msg.is_empty() { write_line(msg) }
+            return 0u8
+        }
+
+        if cmd == "repos" {
+            let root = if args.len() >= 2u64 && !args[1].starts_with("-") { args[1].clone() } else { "." }
+            let gcfg = load_global_config()
+            let bcg = "${resolve_data_dir(root)}/graph.bcg"
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let recs: Vec<FleetRepoRecord> = match status_cold(bcg) {
+                .Ok(h) => [FleetRepoRecord {
+                    shard_id: 0u32, repo_id: path_basename(std.path.normalize(root)),
+                    head_sha: "local", languages: "", files_count: h.n_files, nodes_count: h.n_nodes,
+                    edges_count: h.n_edges, scip_covered: h.scip_covered_files, writer_epoch: 1u32,
+                    status: "healthy", indexed_at_ms: now_ms,
+                }]
+                .Err(_) => []
+            }
+            let summary = compute_portal_summary(recs, now_ms)
+            if as_json { write_line(std.json.encode(recs)) }
+            else { write_line("${format_portal_text_status(summary, recs, now_ms)}backend=${gcfg.backend}") }
+            return 0u8
+        }
+
+        if cmd == "drop-repo" {
+            let root = "."
+            let remote = false
+            let project = ""
+            let instance = ""
+            let database = ""
+            let repo_id = ""
+            let shard_id: u32 = 0u32
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--remote" { remote = true; i += 1u64 }
+                else if a == "--project" && i + 1u64 < args.len() { project = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--instance" && i + 1u64 < args.len() { instance = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--database" && i + 1u64 < args.len() { database = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--repo" && i + 1u64 < args.len() { repo_id = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--shard" && i + 1u64 < args.len() { shard_id = (parse_u32_opt(args[i + 1u64]) ?? 0u32); i += 2u64 }
+                else if !a.starts_with("-") { root = a.clone(); i += 1u64 }
+                else { i += 1u64 }
+            }
+            if remote {
+                let prof = match resolve_connection_profile(root, project, instance, database) {
+                    .Ok(p) => p
+                    .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                }
+                let eff_repo = if !repo_id.is_empty() { repo_id } else { prof.repo_id.clone() }
+                let dr = provide { http.DnsLookup } { spanner_drop_repo(prof, eff_repo, shard_id) }
+                match dr {
+                    .Ok(msg) => { write_line(msg); return 0u8 }
+                    .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                }
+            }
+            match run_uninit_repo(root) {
+                .Ok(msg) => { write_line(msg); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        // Parse common query flags
+        let root = "."
+        let depth: u32 = if cmd == "impact" { 2u32 } else if cmd == "affected" { 5u32 } else { 1u32 }
+        let limit: u64 = 15u64
+        let kind_f = ""
+        let force_fuzzy = args.contains("--fuzzy")
+        let want_html = args.contains("--html")
+        let want_dash = args.contains("--dashboard")
+        let dash_port: u16 = 8099u16
+        let pos: Vec<str> = []
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if (a == "-p" || a == "--path") && i + 1u64 < args.len() {
+                root = args[i + 1u64].clone(); i += 2u64
+            } else if (a == "-d" || a == "--depth") && i + 1u64 < args.len() {
+                depth = parse_u32_flag(args[i + 1u64], depth); i += 2u64
+            } else if (a == "-l" || a == "--limit") && i + 1u64 < args.len() {
+                limit = parse_u32_flag(args[i + 1u64], 15u32).to_u64(); i += 2u64
+            } else if (a == "-k" || a == "--kind") && i + 1u64 < args.len() {
+                kind_f = args[i + 1u64].clone(); i += 2u64
+            } else if a == "--port" && i + 1u64 < args.len() {
+                dash_port = parse_u32_flag(args[i + 1u64], 8099u32).to_u16(); i += 2u64
+            } else if a == "--repo" && i + 1u64 < args.len() {
+                i += 2u64
+            } else if a == "--json" || a == "-j" || a == "--fuzzy" || a == "--html" || a == "--dashboard" || a == "--no-daemon" {
+                i += 1u64
+            } else {
+                pos.push(a.clone()); i += 1u64
+            }
+        }
+
+        if (cmd == "status" || cmd == "dead-code" || cmd == "cycles") && root == "." && !pos.is_empty() {
+            root = pos[0].clone()
+        }
+        let bcg_path = "${resolve_data_dir(root)}/graph.bcg"
+
+        // ZERO-COPY `mmap` FAST PATHS (sub-millisecond on 50,000+ file repos!)
+        if cmd == "status" {
+            if want_dash {
+                match start_portal_dashboard(root, dash_port) {
+                    .Ok(_) => return 0u8
+                    .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                }
+            }
+            match status_cold(bcg_path) {
+                .Ok(h) => {
+                    if want_html {
+                        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                        let r: Vec<FleetRepoRecord> = [FleetRepoRecord {
+                            shard_id: 0u32, repo_id: path_basename(std.path.normalize(root)),
+                            head_sha: "local", languages: "", files_count: h.n_files, nodes_count: h.n_nodes,
+                            edges_count: h.n_edges, scip_covered: h.scip_covered_files, writer_epoch: 1u32,
+                            status: "healthy", indexed_at_ms: now_ms,
+                        }]
+                        write_line(render_portal_html(compute_portal_summary(r, now_ms), r, now_ms))
+                    } else if as_json {
+                        write_line("{\"files\":${h.n_files},\"nodes\":${h.n_nodes},\"edges\":${h.n_edges},\"scip_covered\":${h.scip_covered_files},\"scip_edges\":${h.scip_edges},\"heuristic_edges\":${h.heuristic_edges},\"extraction_version\":$EXTRACTION_VERSION,\"schema_version\":$SCHEMA_VERSION}")
+                    } else {
+                        write_line("files=${h.n_files} nodes=${h.n_nodes} edges=${h.n_edges} scip_covered=${h.scip_covered_files} scip_edges=${h.scip_edges} heuristic_edges=${h.heuristic_edges}")
+                    }
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "dead-code" {
+            let loaded = match load_binary_graph(bcg_path) {
+                .Ok(g) => g
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let g = build_indexed_graph(move loaded)
+            let dead = find_dead_code(g, limit)
+            if as_json { write_line(std.json.encode(dead)) }
+            else { for i in 0..dead.len() { write_line("${dead[i].kind} ${dead[i].name} (${dead[i].file_path}:${dead[i].start_line})") } }
+            return 0u8
+        }
+
+        if cmd == "cycles" {
+            let loaded = match load_binary_graph(bcg_path) {
+                .Ok(g) => g
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let g = build_indexed_graph(move loaded)
+            let cycs = find_circular_dependencies(g, limit)
+            if as_json { write_line(std.json.encode(cycs)) }
+            else { for i in 0..cycs.len() { write_line(std.text.join(cycs[i], " -> ")) } }
+            return 0u8
+        }
+
+        if pos.is_empty() {
+            std.sys.Stdio.eprintln("missing argument for `$cmd`")
+            return 2u8
+        }
+
+        if cmd == "file" {
+            match lookup_file_cold(bcg_path, pos[0]) {
+                .Ok(rep) => {
+                    if as_json {
+                        write_line(std.json.encode(rep))
+                    } else {
+                        let out = std.bytes.Bytes.with_capacity(4096u64)
+                        out.push_str("File ${rep.path} [${rep.language}, ${rep.size} B, ${rep.symbols.len()} symbols] (${rep.elapsed_us} us):\n")
+                        for si in 0..rep.symbols.len() {
+                            let s = rep.symbols[si]
+                            out.push_str("  ${s.kind} ${s.name} (L${s.start_line}-${s.end_line})\n")
+                        }
+                        out.push_str("  outgoing cross-file (${rep.outgoing.len()}), incoming cross-file (${rep.incoming.len()})\n")
+                        let _ = stdio_write_quiet(bytes_to_str_opt(out) ?? "")
+                    }
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "callers" || cmd == "callees" {
+            let dir = if cmd == "callers" { "incoming" } else { "outgoing" }
+            match traverse_cold(bcg_path, pos[0], dir, depth, limit) {
+                .Ok(hops) => {
+                    if as_json {
+                        write_line(std.json.encode(hops))
+                    } else {
+                        for hi in 0..hops.len() {
+                            let h = hops[hi]
+                            write_line("d=${h.depth} ${h.edge_kind} ${h.name} (${h.file_path}:${h.start_line}) [${h.provenance}]")
+                        }
+                    }
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "impact" {
+            match compute_impact_cold(bcg_path, pos[0], depth) {
+                .Ok(rep) => {
+                    if as_json {
+                        write_line(std.json.encode(rep))
+                    } else {
+                        write_line("Impact for ${rep.target_name} (${rep.target_file}:${rep.target_line}, depth=${rep.max_depth}) in ${rep.elapsed_us} us:")
+                        write_line("  ${rep.total_impacted_nodes} impacted symbols across ${rep.total_impacted_files} files (${rep.impacted_tests.len()} test files)")
+                        for hi in 0..rep.hops.len() {
+                            if hi >= 20u64 { break }
+                            let h = rep.hops[hi]
+                            write_line("  [d${h.depth}] ${h.edge_kind} <- ${h.name} (${h.file_path}:${h.start_line}) [${h.provenance}]")
+                        }
+                    }
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "affected" {
+            match compute_affected_cold(bcg_path, pos, depth) {
+                .Ok(tests) => {
+                    if as_json { write_line(std.json.encode(tests)) }
+                    else { for ti in 0..tests.len() { write_line(tests[ti]) } }
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "query" || cmd == "search" {
+            let q = std.text.join(pos, " ")
+            let has_field_op = q.contains("kind:") || q.contains("lang:") || q.contains("path:") || q.contains("name:") || q.contains("*")
+            let k_norm = normalize_kind_alias(kind_f)
+            // Fast O(log N) exact + `#173` qualified + O(log S) sorted `seg_idx` prose lookup via `mmap`!
+            if !force_fuzzy && !has_field_op {
+                if query_cold_mmap(bcg_path, q, k_norm, limit) is .Ok((mmap_hits, qual_miss)) {
+                    if !mmap_hits.is_empty() || qual_miss {
+                        if as_json {
+                            write_line(std.json.encode(mmap_hits))
+                        } else {
+                            let out = std.bytes.Bytes.with_capacity(1024u64)
+                            for hi in 0..mmap_hits.len() {
+                                let h = mmap_hits[hi]
+                                out.push_str("${h.kind} ${h.name} (${h.file_path}:${h.start_line}) score=${h.score}\n")
+                            }
+                            let _ = stdio_write_quiet(bytes_to_str_opt(out) ?? "")
+                        }
+                        return 0u8
+                    }
+                }
+            }
+            let loaded = match load_binary_graph(bcg_path) {
+                .Ok(g) => g
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let g = build_indexed_graph(move loaded)
+            let hits = search_symbols_qualified(g, q, k_norm, limit)
+            if as_json {
+                write_line(std.json.encode(hits))
+            } else {
+                let out = std.bytes.Bytes.with_capacity(1024u64)
+                for hi in 0..hits.len() {
+                    let h = hits[hi]
+                    out.push_str("${h.kind} ${h.name} (${h.file_path}:${h.start_line}) score=${h.score}\n")
+                }
+                let _ = stdio_write_quiet(bytes_to_str_opt(out) ?? "")
+            }
+            return 0u8
+        }
+
+        if cmd == "context" {
+            let loaded = match load_binary_graph(bcg_path) {
+                .Ok(g) => g
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let g = build_indexed_graph(move loaded)
+            write_line(build_task_context(g, std.text.join(pos, " "), 20u64, 5u64, 1500u64))
+            return 0u8
+        }
+
+        if cmd == "path" {
+            if pos.len() < 2u64 { std.sys.Stdio.eprintln("usage: spannercg-blood path <from_symbol> <to_symbol>"); return 2u8 }
+            let loaded = match load_binary_graph(bcg_path) {
+                .Ok(g) => g
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let g = build_indexed_graph(move loaded)
+            match find_shortest_path(g, pos[0], pos[1], [], depth) {
+                .Ok(steps) => {
+                    if as_json { write_line(std.json.encode(steps)) }
+                    else { for i in 0..steps.len() { write_line("${steps[i].via_edge} -> ${steps[i].name} (${steps[i].file_path}:${steps[i].start_line})") } }
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "hierarchy" {
+            let loaded = match load_binary_graph(bcg_path) {
+                .Ok(g) => g
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let g = build_indexed_graph(move loaded)
+            match get_type_hierarchy(g, pos[0], depth) {
+                .Ok(rep) => { write_line(std.json.encode(rep)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "metrics" || cmd == "node" {
+            let loaded = match load_binary_graph(bcg_path) {
+                .Ok(g) => g
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let g = build_indexed_graph(move loaded)
+            match get_node_metrics(g, pos[0]) {
+                .Ok(m) => { write_line(std.json.encode(m)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+        }
+
+        if cmd == "explore" {
+            let q = std.text.join(pos, " ")
+            // Zero-copy `mmap` explore first (`< 2 ms` / `4 MB` RSS vs `250 ms` / `227 MB`!)
+            if explore_cold_mmap(bcg_path, root, q) is .Ok(.Some(txt)) {
+                write_line(txt)
+                return 0u8
+            }
+            let loaded = match load_binary_graph(bcg_path) {
+                .Ok(g) => g
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let g = build_indexed_graph(move loaded)
+            write_line(format_explore(g, q))
+            return 0u8
+        }
+
+        std.sys.Stdio.eprintln("unknown command: $cmd")
+        2u8
+    }
+}

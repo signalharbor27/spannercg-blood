@@ -1,0 +1,1192 @@
+/// Direct-to-Wire Google Spanner v1 `BatchWriteRequest` Protobuf + gRPC Framer
+/// in Pure Blood 0.0.26.
+///
+/// Emits 100% wire-exact `google.spanner.v1.BatchWriteRequest` protobuf messages
+/// (verified by decoding with Google's official `@google-cloud/spanner` protobufjs
+/// decoder in Node.js!) directly from flat Blood structs into reused `std.bytes.Bytes`
+/// scratch slabs — ZERO intermediate JS/JSON/ListValue objects, ZERO GC, and
+/// multi-core parallel per-RPC encoding!
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 1. Exact Protobuf Wire Primitives (varint, tags, Spanner Value encodings)
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap) priv fn sw_push_varint(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    while v >= 0x80u64 {
+        b.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    b.push_byte(v.to_u8())
+}
+
+@inline @overflow(wrap) priv fn sw_push_tag(mut b: std.bytes.Bytes, field_no: u32, wire_type: u32) {
+    sw_push_varint(mut b, ((field_no << 3u32) | wire_type).to_u64())
+}
+
+@inline priv fn pb_push_str_field(mut b: std.bytes.Bytes, field_no: u32, s: str) {
+    let sb: [u8] = s
+    if sb.is_empty() { return }
+    sw_push_tag(mut b, field_no, 2u32)
+    sw_push_varint(mut b, sb.len())
+    b.push_bytes(sb)
+}
+
+@inline priv fn pb_push_bytes_msg(mut b: std.bytes.Bytes, field_no: u32, msg: [u8]) {
+    sw_push_tag(mut b, field_no, 2u32)
+    sw_push_varint(mut b, msg.len())
+    if !msg.is_empty() { b.push_bytes(msg) }
+}
+
+/// Encodes `google.protobuf.Value { string_value (3): s }` wrapped in `ListValue.values (1)`.
+@inline priv fn pb_lv_push_str(mut lv: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    let n = sb.len()
+    // Inner Value: tag(3, 2)=0x1a + varint(n) + sb
+    let val_len = 1u64 + pb_varint_len_u64(n) + n
+    lv.push_byte(0x0au8) // ListValue.values (field 1, wire 2)
+    sw_push_varint(mut lv, val_len)
+    lv.push_byte(0x1au8) // Value.string_value (field 3, wire 2)
+    sw_push_varint(mut lv, n)
+    if n > 0u64 { lv.push_bytes(sb) }
+}
+
+/// Encodes Spanner INT64 as decimal string in `google.protobuf.Value.string_value (3)`
+/// (exact Google Spanner v1 wire convention — avoids IEEE-754 double truncation!).
+@inline @overflow(wrap) priv fn pb_lv_push_i64(mut lv: std.bytes.Bytes, v: i64) {
+    let dig: [u8; 24] = [0u8; 24]
+    let pos: u64 = 24u64
+    let neg = v < 0i64
+    let u: u64 = if neg { (0i64 - v).to_u64() } else { v.to_u64() }
+    if u == 0u64 {
+        pos -= 1u64
+        dig[pos] = '0'
+    } else {
+        while u > 0u64 {
+            pos -= 1u64
+            dig[pos] = (48u64 + (u % 10u64)).to_u8()
+            u = u / 10u64
+        }
+    }
+    if neg {
+        pos -= 1u64
+        dig[pos] = '-'
+    }
+    let n = 24u64 - pos
+    let val_len = 2u64 + n // n <= 20 < 128 -> varint(n) is always 1 byte!
+    lv.push_byte(0x0au8)
+    lv.push_byte(val_len.to_u8())
+    lv.push_byte(0x1au8)
+    lv.push_byte(n.to_u8())
+    for i in pos..24u64 { lv.push_byte(dig[i]) }
+}
+
+/// Encodes `google.protobuf.Value { bool_value (4): b }` wrapped in `ListValue.values (1)`.
+@inline priv fn pb_lv_push_bool(mut lv: std.bytes.Bytes, v: bool) {
+    lv.push_byte(0x0au8) // ListValue.values (field 1, wire 2)
+    lv.push_byte(2u8)    // Value len = 2 bytes: [0x20, 0|1]
+    lv.push_byte(0x20u8) // Value.bool_value (field 4, wire 0)
+    lv.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+/// Encodes Spanner BYTES as standard base64 string in `google.protobuf.Value.string_value (3)`.
+@overflow(wrap) priv fn pb_lv_push_bytes_b64(mut lv: std.bytes.Bytes, raw: [u8]) {
+    let tbl: [u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = raw.len()
+    let b64_len = ((n + 2u64) / 3u64) * 4u64
+    let val_len = 1u64 + pb_varint_len_u64(b64_len) + b64_len
+    lv.push_byte(0x0au8)
+    sw_push_varint(mut lv, val_len)
+    lv.push_byte(0x1au8)
+    sw_push_varint(mut lv, b64_len)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let a = raw[i].to_u32(); let b = raw[i + 1u64].to_u32(); let c = raw[i + 2u64].to_u32()
+        let tri = (a << 16u32) | (b << 8u32) | c
+        lv.push_byte(tbl[((tri >> 18u32) & 63u32).to_u64()])
+        lv.push_byte(tbl[((tri >> 12u32) & 63u32).to_u64()])
+        lv.push_byte(tbl[((tri >> 6u32) & 63u32).to_u64()])
+        lv.push_byte(tbl[(tri & 63u32).to_u64()])
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let a = raw[i].to_u32()
+        lv.push_byte(tbl[((a >> 2u32) & 63u32).to_u64()])
+        lv.push_byte(tbl[((a << 4u32) & 63u32).to_u64()])
+        lv.push_byte('=')
+        lv.push_byte('=')
+    } else if rem == 2u64 {
+        let a = raw[i].to_u32(); let b = raw[i + 1u64].to_u32()
+        let pair = (a << 8u32) | b
+        lv.push_byte(tbl[((pair >> 10u32) & 63u32).to_u64()])
+        lv.push_byte(tbl[((pair >> 4u32) & 63u32).to_u64()])
+        lv.push_byte(tbl[((pair << 2u32) & 63u32).to_u64()])
+        lv.push_byte('=')
+    }
+}
+
+@inline priv fn pb_varint_len_u64(v: u64) -> u64 {
+    if v < 0x80u64 { return 1u64 }
+    if v < 0x4000u64 { return 2u64 }
+    if v < 0x200000u64 { return 3u64 }
+    if v < 0x10000000u64 { return 4u64 }
+    5u64
+}
+
+/// Wraps a `Mutation.Write` buffer into `Mutation { op_field (1=insert|2=update|3=insert_or_update|4=replace) }`
+/// and appends it to `MutationGroup.mutations (field 1)`.
+@inline priv fn pb_grp_push_write(mut grp: std.bytes.Bytes, op_field: u32, write_msg: [u8]) {
+    let inner_len = 1u64 + pb_varint_len_u64(write_msg.len()) + write_msg.len()
+    grp.push_byte(0x0au8) // MutationGroup.mutations (field 1, wire 2)
+    sw_push_varint(mut grp, inner_len)
+    sw_push_tag(mut grp, op_field, 2u32)
+    sw_push_varint(mut grp, write_msg.len())
+    grp.push_bytes(write_msg)
+}
+
+/// Wraps a `Mutation.Delete` buffer into `Mutation { delete (5) }` and appends to `MutationGroup`.
+@inline priv fn pb_grp_push_delete(mut grp: std.bytes.Bytes, del_msg: [u8]) {
+    let inner_len = 1u64 + pb_varint_len_u64(del_msg.len()) + del_msg.len()
+    grp.push_byte(0x0au8) // MutationGroup.mutations (field 1, wire 2)
+    sw_push_varint(mut grp, inner_len)
+    sw_push_tag(mut grp, 5u32, 2u32)
+    sw_push_varint(mut grp, del_msg.len())
+    grp.push_bytes(del_msg)
+}
+
+/// Prepends standard 5-byte gRPC HTTP/2 DATA frame header (`[0x00, u32_be(len)]`) onto a protobuf message.
+pub fn wrap_grpc_frame(proto: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64 + proto.len())
+    out.push_byte(0u8) // uncompressed
+    out.push_u32_be(proto.len().to_u32())
+    out.push_bytes(proto)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Direct-to-Wire Encoders for Decoupled Semantic Diff & Full-Repo BatchWrite
+// ---------------------------------------------------------------------------
+
+priv fn write_hdr_columns(mut w: std.bytes.Bytes, table: str, cols: Vec<str>) {
+    w.clear()
+    pb_push_str_field(mut w, 1u32, table)
+    for i in 0..cols.len() { pb_push_str_field(mut w, 2u32, cols[i]) }
+}
+
+priv fn push_node_lv(mut lv: std.bytes.Bytes, shard_id: i64, repo_id: str, nd: GraphNode, ts: i64) {
+    lv.clear()
+    pb_lv_push_i64(mut lv, shard_id)
+    pb_lv_push_str(mut lv, repo_id)
+    pb_lv_push_str(mut lv, nd.id)
+    pb_lv_push_str(mut lv, nd.kind)
+    pb_lv_push_str(mut lv, nd.name)
+    pb_lv_push_str(mut lv, nd.qualified_name)
+    pb_lv_push_str(mut lv, nd.file_path)
+    pb_lv_push_str(mut lv, nd.language)
+    pb_lv_push_str(mut lv, nd.docstring)
+    pb_lv_push_str(mut lv, nd.signature)
+    pb_lv_push_str(mut lv, nd.visibility)
+    pb_lv_push_bool(mut lv, nd.is_exported)
+    pb_lv_push_bool(mut lv, nd.is_async)
+    pb_lv_push_i64(mut lv, ts)
+}
+
+priv fn push_edge_lv(mut lv: std.bytes.Bytes, shard_id: i64, repo_id: str, file_path: str, e: SemanticEdge) {
+    lv.clear()
+    pb_lv_push_i64(mut lv, shard_id)
+    pb_lv_push_str(mut lv, repo_id)
+    pb_lv_push_str(mut lv, e.src_id)
+    pb_lv_push_str(mut lv, e.dst_id)
+    pb_lv_push_str(mut lv, edge_kind_from_code(e.kind_code))
+    pb_lv_push_i64(mut lv, e.occ_ordinal.to_i64())
+    pb_lv_push_i64(mut lv, e.rel_line.to_i64())
+    pb_lv_push_i64(mut lv, e.col.to_i64())
+    pb_lv_push_str(mut lv, prov_from_code(e.prov_code))
+    pb_lv_push_str(mut lv, file_path)
+}
+
+/// Encodes a `SemanticFileDiff` directly into ONE wire-exact `google.spanner.v1.BatchWriteRequest`
+/// protobuf byte buffer (decoded directly by `@google-cloud/spanner`'s `BatchWriteRequest.decode`!).
+pub fn encode_semantic_diff_batch_write(session: str, d: SemanticFileDiff, now_ms: i64) -> Vec<u8> {
+    let req = std.bytes.Bytes.with_capacity(d.span_blob.len() * 2u64 + 2048u64)
+    pb_push_str_field(mut req, 1u32, session)
+
+    let grp = std.bytes.Bytes.with_capacity(d.span_blob.len() * 2u64 + 1024u64)
+    let w = std.bytes.Bytes.with_capacity(4096u64)
+    let lv = std.bytes.Bytes.with_capacity(1024u64)
+    let ks = std.bytes.Bytes.with_capacity(512u64)
+    let sh_i = d.shard_id.to_i64()
+
+    // 1. `files` insertOrUpdate (field 3) — includes ALL `NOT NULL` columns (`modified_at`, `indexed_at`)!
+    write_hdr_columns(mut w, "files", ["shard_id", "repo_id", "path", "content_hash", "language", "size", "node_count", "modified_at", "indexed_at"])
+    lv.clear()
+    pb_lv_push_i64(mut lv, sh_i)
+    pb_lv_push_str(mut lv, d.repo_id)
+    pb_lv_push_str(mut lv, d.file.path)
+    pb_lv_push_str(mut lv, d.file.content_hash)
+    pb_lv_push_str(mut lv, d.file.language)
+    pb_lv_push_i64(mut lv, d.file.size.to_i64())
+    pb_lv_push_i64(mut lv, d.file.node_count.to_i64())
+    pb_lv_push_i64(mut lv, (d.file.mtime_ns / 1_000_000u64).to_i64())
+    pb_lv_push_i64(mut lv, now_ms)
+    pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+    pb_grp_push_write(mut grp, 3u32, w.view_of())
+
+    // 2. `file_spans` insertOrUpdate (1 single packed row for ALL shifted coordinates; span_count read from FS01 header!)
+    let span_cnt: i64 = if d.span_blob.len() >= 8u64 { peek_u32_le(d.span_blob.view_of(), 4u64).to_i64() } else { 0i64 }
+    write_hdr_columns(mut w, "file_spans", ["shard_id", "repo_id", "file_path", "span_count", "span_blob", "updated_at"])
+    lv.clear()
+    pb_lv_push_i64(mut lv, sh_i)
+    pb_lv_push_str(mut lv, d.repo_id)
+    pb_lv_push_str(mut lv, d.file.path)
+    pb_lv_push_i64(mut lv, span_cnt)
+    pb_lv_push_bytes_b64(mut lv, d.span_blob.view_of())
+    pb_lv_push_i64(mut lv, now_ms)
+    pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+    pb_grp_push_write(mut grp, 3u32, w.view_of())
+
+    // 3. `nodes` deletes (only genuinely removed symbols!)
+    if !d.nodes_delete_ids.is_empty() {
+        ks.clear()
+        for i in 0..d.nodes_delete_ids.len() {
+            lv.clear()
+            pb_lv_push_i64(mut lv, sh_i)
+            pb_lv_push_str(mut lv, d.repo_id)
+            pb_lv_push_str(mut lv, d.nodes_delete_ids[i])
+            pb_push_bytes_msg(mut ks, 1u32, lv.view_of())
+        }
+        w.clear()
+        pb_push_str_field(mut w, 1u32, "nodes")
+        pb_push_bytes_msg(mut w, 2u32, ks.view_of())
+        pb_grp_push_delete(mut grp, w.view_of())
+    }
+
+    // 4. `nodes` inserts (op=1) and updates (op=2) — 0 rows on pure line shifts!
+    let node_cols: Vec<str> = [
+        "shard_id", "repo_id", "id", "kind", "name", "qualified_name",
+        "file_path", "language", "docstring", "signature", "visibility",
+        "is_exported", "is_async", "updated_at",
+    ]
+    if !d.nodes_insert.is_empty() {
+        write_hdr_columns(mut w, "nodes", node_cols)
+        for i in 0..d.nodes_insert.len() {
+            push_node_lv(mut lv, sh_i, d.repo_id, d.nodes_insert[i], now_ms)
+            pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+        }
+        pb_grp_push_write(mut grp, 1u32, w.view_of())
+    }
+    if !d.nodes_update.is_empty() {
+        write_hdr_columns(mut w, "nodes", node_cols)
+        for i in 0..d.nodes_update.len() {
+            push_node_lv(mut lv, sh_i, d.repo_id, d.nodes_update[i], now_ms)
+            pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+        }
+        pb_grp_push_write(mut grp, 2u32, w.view_of())
+    }
+
+    // 5. `edges` deletes, inserts (op=1), and in-place updates (op=2 — ZERO index churn!)
+    if !d.edges_delete.is_empty() {
+        ks.clear()
+        for i in 0..d.edges_delete.len() {
+            let e = d.edges_delete[i]
+            lv.clear()
+            pb_lv_push_i64(mut lv, sh_i)
+            pb_lv_push_str(mut lv, d.repo_id)
+            pb_lv_push_str(mut lv, e.src_id)
+            pb_lv_push_str(mut lv, e.dst_id)
+            pb_lv_push_str(mut lv, edge_kind_from_code(e.kind_code))
+            pb_lv_push_i64(mut lv, e.occ_ordinal.to_i64())
+            pb_push_bytes_msg(mut ks, 1u32, lv.view_of())
+        }
+        w.clear()
+        pb_push_str_field(mut w, 1u32, "edges")
+        pb_push_bytes_msg(mut w, 2u32, ks.view_of())
+        pb_grp_push_delete(mut grp, w.view_of())
+    }
+    let edge_cols: Vec<str> = [
+        "shard_id", "repo_id", "id", "target", "kind", "occ_ordinal",
+        "rel_line", "col", "provenance", "source_file_path",
+    ]
+    if !d.edges_insert.is_empty() {
+        write_hdr_columns(mut w, "edges", edge_cols)
+        for i in 0..d.edges_insert.len() {
+            push_edge_lv(mut lv, sh_i, d.repo_id, d.file.path, d.edges_insert[i])
+            pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+        }
+        pb_grp_push_write(mut grp, 1u32, w.view_of())
+    }
+    if !d.edges_update.is_empty() {
+        write_hdr_columns(mut w, "edges", ["shard_id", "repo_id", "id", "target", "kind", "occ_ordinal", "rel_line", "col", "provenance"])
+        for i in 0..d.edges_update.len() {
+            let e = d.edges_update[i]
+            lv.clear()
+            pb_lv_push_i64(mut lv, sh_i)
+            pb_lv_push_str(mut lv, d.repo_id)
+            pb_lv_push_str(mut lv, e.src_id)
+            pb_lv_push_str(mut lv, e.dst_id)
+            pb_lv_push_str(mut lv, edge_kind_from_code(e.kind_code))
+            pb_lv_push_i64(mut lv, e.occ_ordinal.to_i64())
+            pb_lv_push_i64(mut lv, e.rel_line.to_i64())
+            pb_lv_push_i64(mut lv, e.col.to_i64())
+            pb_lv_push_str(mut lv, prov_from_code(e.prov_code))
+            pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+        }
+        pb_grp_push_write(mut grp, 2u32, w.view_of())
+    }
+
+    pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+    std.bytes.Bytes.into_vec(move req)
+}
+
+@derive(std.Json)
+pub struct BatchWriteEncodeStats {
+    pub total_rows: u64
+    pub file_spans_rows: u64
+    pub mutation_groups: u32
+    pub phase1_rpc_requests: u32
+    pub phase2_rpc_requests: u32
+    pub rpc_requests: u32
+    pub total_wire_bytes: u64
+    pub encode_ms: u64
+    pub throughput_mb_s: u64
+}
+
+/// Phased Cloud Spanner `BatchWrite` wire plan respecting `INTERLEAVE IN PARENT`:
+/// - `phase1_base_frames`: `files` + `file_spans` + `nodes` (parent rows — apply in parallel first!)
+/// - `phase2_edge_frames`: `edges` (interleaved child rows with exact per-`(src, dst, kind)` 0-based `occ_ordinal`!)
+pub struct PhasedBatchWriteFrames {
+    pub phase1_base_frames: Vec<Vec<u8>>
+    pub phase2_edge_frames: Vec<Vec<u8>>
+    pub stats: BatchWriteEncodeStats
+}
+
+/// Multi-core parallel direct-to-wire `google.spanner.v1.BatchWriteRequest` encoder for a full
+/// `CodeGraphData` (`files` + `file_spans` + `nodes` in Phase 1; `edges` in Phase 2!), obeying
+/// Spanner RPC byte/group caps, `NOT NULL` columns, interleaved parent-first ordering, and exact
+/// per-`(src_id, dst_id, kind)` 0-based `occ_ordinal` parity with `diff_file_semantic`!
+pub fn encode_graph_batch_write_parallel(
+    session: str,
+    repo_id: str,
+    shard_id: u32,
+    g: CodeGraphData,
+    max_rows_per_group: u32,
+    now_ms: i64,
+) -> PhasedBatchWriteFrames needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let sh_i = shard_id.to_i64()
+    let nf = g.files.len()
+    let nn = g.nodes.len()
+    let ne = g.edges.len()
+    let grp_cap = if max_rows_per_group > 0u32 { max_rows_per_group.to_u64() } else { 500u64 }
+
+    // 1. Canonicalize duplicate `node.id`s (e.g. multiple Go `func init()` in one file!) in O(N)
+    //    so Phase 1 `nodes`/`file_spans` NEVER emit duplicate PKs and Phase 2 `edges` groups by
+    //    canonical `src_id` (assigning 0-based `occ_ordinal` identically to `build_semantic_edges_for_file`!).
+    let id_to_canon: Map<str, u32> = Map.with_capacity<str, u32>(nn + 16u64)
+    let canon_idx: Vec<u32> = Vec.with_capacity<u32>(nn)
+    let is_canon: Vec<bool> = Vec.with_capacity<bool>(nn)
+    for ni in 0..nn {
+        let nid = g.nodes[ni].id
+        match id_to_canon.lookup(nid) {
+            .Some(ci) => {
+                canon_idx.push(ci)
+                is_canon.push(false)
+            }
+            .None => {
+                let ci = ni.to_u32()
+                id_to_canon.insert(nid.clone(), ci)
+                canon_idx.push(ci)
+                is_canon.push(true)
+            }
+        }
+    }
+
+    // 2. Pre-group canonical node indices per file in O(N) so workers build `file_spans` in parallel!
+    let file_idx_map: Map<str, u64> = Map.with_capacity<str, u64>(nf + 16u64)
+    for fi in 0..nf {
+        if !file_idx_map.contains(g.files[fi].path) {
+            file_idx_map.insert(g.files[fi].path.clone(), fi)
+        }
+    }
+    let file_node_counts: Vec<u32> = Vec.with_capacity<u32>(nf)
+    for _ in 0..nf { file_node_counts.push(0u32) }
+    let node_file_idx: Vec<u32> = Vec.with_capacity<u32>(nn)
+    for ni in 0..nn {
+        if !is_canon[ni] {
+            node_file_idx.push(std.u32.MAX)
+            continue
+        }
+        match file_idx_map.lookup(g.nodes[ni].file_path) {
+            .Some(fi) => {
+                node_file_idx.push(fi.to_u32())
+                file_node_counts[fi] = file_node_counts[fi] + 1u32
+            }
+            .None => node_file_idx.push(std.u32.MAX)
+        }
+    }
+    let file_csr: Vec<u32> = Vec.with_capacity<u32>(nf + 1u64)
+    let f_acc: u32 = 0u32
+    for fi in 0..nf {
+        file_csr.push(f_acc)
+        f_acc += file_node_counts[fi]
+    }
+    file_csr.push(f_acc)
+    let file_nodes_flat: Vec<u32> = Vec.with_capacity<u32>(f_acc.to_u64())
+    for _ in 0..f_acc.to_u64() { file_nodes_flat.push(0u32) }
+    let f_cur: Vec<u32> = file_csr.clone()
+    for ni in 0..nn {
+        let fi = node_file_idx[ni]
+        if fi != std.u32.MAX {
+            let pos = f_cur[fi.to_u64()]
+            file_nodes_flat[pos.to_u64()] = ni.to_u32()
+            f_cur[fi.to_u64()] = pos + 1u32
+        }
+    }
+
+    // 3. Pre-bucket edges by CANONICAL `src_id` index in O(E) so duplicate `src.id`s merge and get
+    //    exact per-`(src_id, dst_id, kind)` 0-based `occ_ordinal` in `(line, col)` order!
+    let src_counts: Vec<u32> = Vec.with_capacity<u32>(nn)
+    for _ in 0..nn { src_counts.push(0u32) }
+    for ei in 0..ne {
+        let si = g.edges[ei].src_idx.to_u64()
+        let di = g.edges[ei].dst_idx.to_u64()
+        if si < nn && di < nn {
+            let csi = canon_idx[si].to_u64()
+            src_counts[csi] = src_counts[csi] + 1u32
+        }
+    }
+    let edge_csr: Vec<u32> = Vec.with_capacity<u32>(nn + 1u64)
+    let e_acc: u32 = 0u32
+    for ni in 0..nn {
+        edge_csr.push(e_acc)
+        e_acc += src_counts[ni]
+    }
+    edge_csr.push(e_acc)
+    let edges_by_src: Vec<u32> = Vec.with_capacity<u32>(e_acc.to_u64())
+    for _ in 0..e_acc.to_u64() { edges_by_src.push(0u32) }
+    let e_cur: Vec<u32> = edge_csr.clone()
+    for ei in 0..ne {
+        let si = g.edges[ei].src_idx.to_u64()
+        let di = g.edges[ei].dst_idx.to_u64()
+        if si < nn && di < nn {
+            let csi = canon_idx[si].to_u64()
+            let pos = e_cur[csi]
+            edges_by_src[pos.to_u64()] = ei.to_u32()
+            e_cur[csi] = pos + 1u32
+        }
+    }
+
+    let nw: u64 = if nn + ne >= 8192u64 { 12u64 } else { 1u64 }
+    let wids: Vec<u64> = Vec.with_capacity<u64>(nw)
+    for i in 0..nw { wids.push(i) }
+
+    let kind_strs: Vec<str> = Vec.with_capacity<str>(12u64)
+    for kc in 0..12u8 { kind_strs.push(edge_kind_from_code(kc)) }
+    let prov_strs: Vec<str> = Vec.with_capacity<str>(4u64)
+    for pc in 0..4u8 { prov_strs.push(prov_from_code(pc)) }
+
+    let worker_outs: Vec<(Vec<Vec<u8>>, Vec<Vec<u8>>, u32, u64, u64)> = std.tasks.par_map(wids) { wi =>
+        let p1_reqs: Vec<Vec<u8>> = []
+        let p2_reqs: Vec<Vec<u8>> = []
+        let grps_emitted: u32 = 0u32
+        let rows_emitted: u64 = 0u64
+        let fspans_emitted: u64 = 0u64
+
+        let req = std.bytes.Bytes.with_capacity(65536u64)
+        let grp = std.bytes.Bytes.with_capacity(32768u64)
+        let w = std.bytes.Bytes.with_capacity(32768u64)
+        let lv = std.bytes.Bytes.with_capacity(512u64)
+        let cur_grps_in_req: u32 = 0u32
+        pb_push_str_field(mut req, 1u32, session)
+
+        // --- PHASE 1A: `files` + `file_spans` partitioned across all `nw` workers! ---
+        let f_chunk = (nf + nw - 1u64) / nw
+        let f0 = wi * f_chunk
+        let f1 = if f0 + f_chunk < nf { f0 + f_chunk } else { nf }
+        let file_cols: Vec<str> = ["shard_id", "repo_id", "path", "content_hash", "language", "size", "node_count", "modified_at", "indexed_at"]
+        let fspan_cols: Vec<str> = ["shard_id", "repo_id", "file_path", "span_count", "span_blob", "updated_at"]
+        let fi = f0
+        while fi < f1 {
+            let f_end = if fi + grp_cap < f1 { fi + grp_cap } else { f1 }
+            grp.clear()
+            write_hdr_columns(mut w, "files", file_cols)
+            for k in fi..f_end {
+                let f = g.files[k]
+                lv.clear()
+                pb_lv_push_i64(mut lv, sh_i)
+                pb_lv_push_str(mut lv, repo_id)
+                pb_lv_push_str(mut lv, f.path)
+                pb_lv_push_str(mut lv, f.content_hash)
+                pb_lv_push_str(mut lv, f.language)
+                pb_lv_push_i64(mut lv, f.size.to_i64())
+                pb_lv_push_i64(mut lv, f.node_count.to_i64())
+                pb_lv_push_i64(mut lv, (f.mtime_ns / 1_000_000u64).to_i64())
+                pb_lv_push_i64(mut lv, now_ms)
+                pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+                rows_emitted += 1u64
+            }
+            pb_grp_push_write(mut grp, 3u32, w.view_of())
+
+            write_hdr_columns(mut w, "file_spans", fspan_cols)
+            for k in fi..f_end {
+                let f = g.files[k]
+                let ns = file_csr[k].to_u64()
+                let ne_f = file_csr[k + 1u64].to_u64()
+                let fnodes: Vec<GraphNode> = Vec.with_capacity<GraphNode>(ne_f - ns)
+                for p in ns..ne_f { fnodes.push(g.nodes[file_nodes_flat[p].to_u64()].clone()) }
+                let blob = encode_file_spans(fnodes)
+                let sc = (ne_f - ns).to_i64()
+                lv.clear()
+                pb_lv_push_i64(mut lv, sh_i)
+                pb_lv_push_str(mut lv, repo_id)
+                pb_lv_push_str(mut lv, f.path)
+                pb_lv_push_i64(mut lv, sc)
+                pb_lv_push_bytes_b64(mut lv, blob.view_of())
+                pb_lv_push_i64(mut lv, now_ms)
+                pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+                rows_emitted += 1u64
+                fspans_emitted += 1u64
+            }
+            pb_grp_push_write(mut grp, 3u32, w.view_of())
+            pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+            grps_emitted += 1u32
+            cur_grps_in_req += 1u32
+            if cur_grps_in_req >= 32u32 || req.len() >= 1_500_000u64 {
+                p1_reqs.push(wrap_grpc_frame(req.view_of()))
+                req.clear()
+                pb_push_str_field(mut req, 1u32, session)
+                cur_grps_in_req = 0u32
+            }
+            fi = f_end
+        }
+
+        // --- PHASE 1B: canonical `nodes` partitioned across all `nw` workers (ZERO duplicate PKs!) ---
+        let n_chunk = (nn + nw - 1u64) / nw
+        let n0 = wi * n_chunk
+        let n1 = if n0 + n_chunk < nn { n0 + n_chunk } else { nn }
+        let node_cols: Vec<str> = [
+            "shard_id", "repo_id", "id", "kind", "name", "qualified_name",
+            "file_path", "language", "docstring", "signature", "visibility",
+            "is_exported", "is_async", "updated_at",
+        ]
+        let ni = n0
+        while ni < n1 {
+            let n_end = if ni + grp_cap < n1 { ni + grp_cap } else { n1 }
+            grp.clear()
+            write_hdr_columns(mut w, "nodes", node_cols)
+            let nodes_in_grp: u64 = 0u64
+            for k in ni..n_end {
+                if !is_canon[k] { continue }
+                push_node_lv(mut lv, sh_i, repo_id, g.nodes[k], now_ms)
+                pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+                rows_emitted += 1u64
+                nodes_in_grp += 1u64
+            }
+            if nodes_in_grp > 0u64 {
+                pb_grp_push_write(mut grp, 3u32, w.view_of())
+                pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+                grps_emitted += 1u32
+                cur_grps_in_req += 1u32
+                if cur_grps_in_req >= 32u32 || req.len() >= 1_500_000u64 {
+                    p1_reqs.push(wrap_grpc_frame(req.view_of()))
+                    req.clear()
+                    pb_push_str_field(mut req, 1u32, session)
+                    cur_grps_in_req = 0u32
+                }
+            }
+            ni = n_end
+        }
+        if cur_grps_in_req > 0u32 {
+            p1_reqs.push(wrap_grpc_frame(req.view_of()))
+            req.clear()
+            pb_push_str_field(mut req, 1u32, session)
+            cur_grps_in_req = 0u32
+        }
+
+        // --- PHASE 2: `edges` partitioned by `src_idx` (`[n0, n1)`) with exact 0-based `occ_ordinal`! ---
+        let edge_cols: Vec<str> = [
+            "shard_id", "repo_id", "id", "target", "kind", "occ_ordinal",
+            "rel_line", "col", "provenance", "source_file_path",
+        ]
+        write_hdr_columns(mut w, "edges", edge_cols)
+        let emitted_in_grp: u64 = 0u64
+        let local_idxs: Vec<u32> = []
+        for si in n0..n1 {
+            let es = edge_csr[si].to_u64()
+            let ee = edge_csr[si + 1u64].to_u64()
+            if es == ee { continue }
+            local_idxs.clear()
+            for p in es..ee { local_idxs.push(edges_by_src[p]) }
+            if local_idxs.len() > 1u64 {
+                local_idxs.sort_by { a, b =>
+                    let ea = g.edges[a.to_u64()]
+                    let eb = g.edges[b.to_u64()]
+                    match g.nodes[ea.dst_idx.to_u64()].id.cmp(g.nodes[eb.dst_idx.to_u64()].id) {
+                        .Equal => match ea.kind_code.cmp(eb.kind_code) {
+                            .Equal => match ea.line.cmp(eb.line) {
+                                .Equal => ea.col.cmp(eb.col)
+                                other => other
+                            }
+                            other => other
+                        }
+                        other => other
+                    }
+                }
+            }
+            let src = g.nodes[si]
+            let prev_dst_id = ""
+            let prev_kc: u8 = 255u8
+            let cur_ord: i64 = 0i64
+            for li in 0..local_idxs.len() {
+                let e = g.edges[local_idxs[li].to_u64()]
+                let dst = g.nodes[e.dst_idx.to_u64()]
+                if li > 0u64 && dst.id == prev_dst_id && e.kind_code == prev_kc {
+                    cur_ord += 1i64
+                } else {
+                    prev_dst_id = dst.id.clone()
+                    prev_kc = e.kind_code
+                    cur_ord = 0i64
+                }
+                let kc = if e.kind_code < 12u8 { e.kind_code.to_u64() } else { 6u64 }
+                let pc = if e.prov_code < 4u8 { e.prov_code.to_u64() } else { 2u64 }
+                let rel_l: i64 = if e.kind_code == 0u8 { 0i64 } else { e.line.to_i64() - src.start_line.to_i64() }
+                lv.clear()
+                pb_lv_push_i64(mut lv, sh_i)
+                pb_lv_push_str(mut lv, repo_id)
+                pb_lv_push_str(mut lv, src.id)
+                pb_lv_push_str(mut lv, dst.id)
+                pb_lv_push_str(mut lv, kind_strs[kc])
+                pb_lv_push_i64(mut lv, cur_ord)
+                pb_lv_push_i64(mut lv, rel_l)
+                pb_lv_push_i64(mut lv, e.col.to_i64())
+                pb_lv_push_str(mut lv, prov_strs[pc])
+                pb_lv_push_str(mut lv, src.file_path)
+                pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+                rows_emitted += 1u64
+                emitted_in_grp += 1u64
+                if emitted_in_grp >= grp_cap {
+                    grp.clear()
+                    pb_grp_push_write(mut grp, 3u32, w.view_of())
+                    pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+                    grps_emitted += 1u32
+                    cur_grps_in_req += 1u32
+                    if cur_grps_in_req >= 32u32 || req.len() >= 1_500_000u64 {
+                        p2_reqs.push(wrap_grpc_frame(req.view_of()))
+                        req.clear()
+                        pb_push_str_field(mut req, 1u32, session)
+                        cur_grps_in_req = 0u32
+                    }
+                    write_hdr_columns(mut w, "edges", edge_cols)
+                    emitted_in_grp = 0u64
+                }
+            }
+        }
+        if emitted_in_grp > 0u64 {
+            grp.clear()
+            pb_grp_push_write(mut grp, 3u32, w.view_of())
+            pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+            grps_emitted += 1u32
+            cur_grps_in_req += 1u32
+        }
+        if cur_grps_in_req > 0u32 {
+            p2_reqs.push(wrap_grpc_frame(req.view_of()))
+        }
+        (p1_reqs, p2_reqs, grps_emitted, rows_emitted, fspans_emitted)
+    }
+
+    let p1_all: Vec<Vec<u8>> = []
+    let p2_all: Vec<Vec<u8>> = []
+    let tot_grps: u32 = 0u32
+    let tot_rows: u64 = 0u64
+    let tot_fspans: u64 = 0u64
+    let tot_bytes: u64 = 0u64
+    for wo in move worker_outs {
+        tot_grps += wo.2
+        tot_rows += wo.3
+        tot_fspans += wo.4
+        for fr in move wo.0 {
+            tot_bytes += fr.len()
+            p1_all.push(move fr)
+        }
+        for fr in move wo.1 {
+            tot_bytes += fr.len()
+            p2_all.push(move fr)
+        }
+    }
+    let dt_ns = std.perf.now_ns() - t0
+    let ms = dt_ns / 1_000_000u64
+    let mb_s: u64 = if dt_ns > 0u64 { (tot_bytes * 1000u64) / dt_ns } else { 0u64 }
+    let p1_cnt = p1_all.len().to_u32()
+    let p2_cnt = p2_all.len().to_u32()
+    let stats = BatchWriteEncodeStats {
+        total_rows: tot_rows,
+        file_spans_rows: tot_fspans,
+        mutation_groups: tot_grps,
+        phase1_rpc_requests: p1_cnt,
+        phase2_rpc_requests: p2_cnt,
+        rpc_requests: p1_cnt + p2_cnt,
+        total_wire_bytes: tot_bytes,
+        encode_ms: ms,
+        throughput_mb_s: mb_s,
+    }
+    PhasedBatchWriteFrames {
+        phase1_base_frames: p1_all,
+        phase2_edge_frames: p2_all,
+        stats,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. 50,000-Separate-Repo Multi-Tenant Fleet `BatchWriteRequest` Encoder
+//    (Strictly Shard-Local MutationGroups -> ZERO Cross-Shard 2PC!)
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap) priv fn pb_lv_push_symhash256_b64(mut lv: std.bytes.Bytes, h: SymHash256) {
+    let raw: [u8; 32] = [0u8; 32]
+    let words: [u64; 4] = [h.w0, h.w1, h.w2, h.w3]
+    for wi in 0..4u64 {
+        let w = words[wi]
+        let base = wi * 8u64
+        raw[base] = ((w >> 56u64) & 0xffu64).to_u8()
+        raw[base + 1u64] = ((w >> 48u64) & 0xffu64).to_u8()
+        raw[base + 2u64] = ((w >> 40u64) & 0xffu64).to_u8()
+        raw[base + 3u64] = ((w >> 32u64) & 0xffu64).to_u8()
+        raw[base + 4u64] = ((w >> 24u64) & 0xffu64).to_u8()
+        raw[base + 5u64] = ((w >> 16u64) & 0xffu64).to_u8()
+        raw[base + 6u64] = ((w >> 8u64) & 0xffu64).to_u8()
+        raw[base + 7u64] = (w & 0xffu64).to_u8()
+    }
+    pb_lv_push_bytes_b64(mut lv, raw[0..32])
+}
+
+@derive(std.Json)
+pub struct FleetWireEncodeStats {
+    pub num_repos: u32
+    pub num_shards: u32
+    pub repos_rows: u64
+    pub symbol_defs_rows: u64
+    pub symbol_refs_rows: u64
+    pub total_rows: u64
+    pub mutation_groups: u32
+    pub phase1_rpc_requests: u32
+    pub phase2_rpc_requests: u32
+    pub rpc_requests: u32
+    pub cross_shard_groups: u32
+    pub total_wire_bytes: u64
+    pub encode_ms: u64
+    pub throughput_mb_s: u64
+}
+
+pub struct PhasedFleetBatchWriteFrames {
+    pub phase1_repo_frames: Vec<Vec<u8>>
+    pub phase2_symbol_frames: Vec<Vec<u8>>
+    pub stats: FleetWireEncodeStats
+}
+
+pub struct FleetShardCsr {
+    pub ns: u64
+    pub r_csr: Vec<u32>
+    pub r_by_sh: Vec<u32>
+    pub d_csr: Vec<u32>
+    pub d_by_sh: Vec<u32>
+    pub f_csr: Vec<u32>
+    pub f_by_sh: Vec<u32>
+    pub repos_hdr: Vec<u8>
+    pub defs_hdr: Vec<u8>
+    pub refs_hdr: Vec<u8>
+}
+
+/// Buckets `repos`, `symbol_defs`, and `symbol_refs` strictly by exact `shard_id in 0..ns` in O(R+D+F)
+/// and pre-encodes the 3 static table+column protobuf headers once!
+pub fn build_fleet_shard_csr(fleet: FleetData) -> FleetShardCsr {
+    let ns: u64 = if fleet.num_shards > 0u32 { fleet.num_shards.to_u64() } else { FLEET_DEFAULT_SHARDS.to_u64() }
+    let nr = fleet.repos.len()
+    let nd = fleet.defs.len()
+    let nf = fleet.refs.len()
+    for i in 0..nr {
+        let s = fleet.repos[i].shard_id.to_u64()
+        if s >= ns { ns = s + 1u64 }
+    }
+
+    let r_cnt: Vec<u32> = Vec.filled(ns, 0u32)
+    for i in 0..nr { r_cnt[fleet.repos[i].shard_id.to_u64()] += 1u32 }
+    let r_csr: Vec<u32> = Vec.with_capacity<u32>(ns + 1u64)
+    let acc: u32 = 0u32
+    for s in 0..ns { r_csr.push(acc); acc += r_cnt[s] }
+    r_csr.push(acc)
+    let r_by_sh: Vec<u32> = Vec.filled(acc.to_u64(), 0u32)
+    let r_cur = r_csr.clone()
+    for i in 0..nr {
+        let s = fleet.repos[i].shard_id.to_u64()
+        let p = r_cur[s]
+        r_by_sh[p.to_u64()] = i.to_u32()
+        r_cur[s] = p + 1u32
+    }
+
+    let d_cnt: Vec<u32> = Vec.filled(ns, 0u32)
+    for i in 0..nd {
+        let ri = fleet.defs[i].repo_idx.to_u64()
+        if ri < nr { d_cnt[fleet.repos[ri].shard_id.to_u64()] += 1u32 }
+    }
+    let d_csr: Vec<u32> = Vec.with_capacity<u32>(ns + 1u64)
+    let d_acc: u32 = 0u32
+    for s in 0..ns { d_csr.push(d_acc); d_acc += d_cnt[s] }
+    d_csr.push(d_acc)
+    let d_by_sh: Vec<u32> = Vec.filled(d_acc.to_u64(), 0u32)
+    let d_cur = d_csr.clone()
+    for i in 0..nd {
+        let ri = fleet.defs[i].repo_idx.to_u64()
+        if ri < nr {
+            let s = fleet.repos[ri].shard_id.to_u64()
+            let p = d_cur[s]
+            d_by_sh[p.to_u64()] = i.to_u32()
+            d_cur[s] = p + 1u32
+        }
+    }
+
+    let f_cnt: Vec<u32> = Vec.filled(ns, 0u32)
+    for i in 0..nf {
+        let ri = fleet.refs[i].repo_idx.to_u64()
+        if ri < nr { f_cnt[fleet.repos[ri].shard_id.to_u64()] += 1u32 }
+    }
+    let f_csr: Vec<u32> = Vec.with_capacity<u32>(ns + 1u64)
+    let f_acc: u32 = 0u32
+    for s in 0..ns { f_csr.push(f_acc); f_acc += f_cnt[s] }
+    f_csr.push(f_acc)
+    let f_by_sh: Vec<u32> = Vec.filled(f_acc.to_u64(), 0u32)
+    let f_cur = f_csr.clone()
+    for i in 0..nf {
+        let ri = fleet.refs[i].repo_idx.to_u64()
+        if ri < nr {
+            let s = fleet.repos[ri].shard_id.to_u64()
+            let p = f_cur[s]
+            f_by_sh[p.to_u64()] = i.to_u32()
+            f_cur[s] = p + 1u32
+        }
+    }
+
+    let repo_cols: Vec<str> = [
+        "shard_id", "repo_id", "head_sha", "artifact_policy", "writer_epoch",
+        "files_count", "nodes_count", "edges_count", "scip_covered", "updated_at",
+    ]
+    let def_cols: Vec<str> = [
+        "shard_id", "repo_id", "file_path", "symbol_hash",
+        "symbol_norm", "symbol_full", "node_id", "kind",
+    ]
+    let ref_cols: Vec<str> = [
+        "shard_id", "repo_id", "file_path", "symbol_hash",
+        "edge_kind", "symbol_norm", "node_id", "occ_count", "first_line",
+    ]
+    let repos_hdr_b = std.bytes.Bytes.with_capacity(256u64)
+    write_hdr_columns(mut repos_hdr_b, "repos", repo_cols)
+    let defs_hdr_b = std.bytes.Bytes.with_capacity(256u64)
+    write_hdr_columns(mut defs_hdr_b, "symbol_defs", def_cols)
+    let refs_hdr_b = std.bytes.Bytes.with_capacity(256u64)
+    write_hdr_columns(mut refs_hdr_b, "symbol_refs", ref_cols)
+
+    FleetShardCsr {
+        ns, r_csr, r_by_sh, d_csr, d_by_sh, f_csr, f_by_sh,
+        repos_hdr: std.bytes.Bytes.into_vec(move repos_hdr_b),
+        defs_hdr: std.bytes.Bytes.into_vec(move defs_hdr_b),
+        refs_hdr: std.bytes.Bytes.into_vec(move refs_hdr_b),
+    }
+}
+
+/// Encodes one shard's Phase 1 (`repos`) strictly single-shard `MutationGroup`s directly into `req`,
+/// returning `(groups_added, rows_added)` with ZERO intermediate heap allocations!
+pub fn encode_fleet_shard_p1_into(
+    fleet: FleetData,
+    csr: FleetShardCsr,
+    sh: u64,
+    grp_cap: u64,
+    updated_at_rfc3339: str,
+    mut req: std.bytes.Bytes,
+    mut grp: std.bytes.Bytes,
+    mut w: std.bytes.Bytes,
+    mut lv: std.bytes.Bytes,
+    mut seen_r: Set<(u64, u64)>,
+) -> (u32, u64) {
+    let rs = csr.r_csr[sh].to_u64()
+    let re = csr.r_csr[sh + 1u64].to_u64()
+    if rs == re { return (0u32, 0u64) }
+    seen_r.clear()
+    w.clear(); w.push_bytes(csr.repos_hdr.view_of())
+    let in_grp: u64 = 0u64
+    let grps: u32 = 0u32
+    let rows: u64 = 0u64
+    for p in rs..re {
+        let r = fleet.repos[csr.r_by_sh[p].to_u64()]
+        let rh = fnv1a_str(r.repo_id)
+        let rk = (rh, mix_u64(r.repo_id.len(), rh))
+        if seen_r.contains(rk) { continue }
+        seen_r.insert(rk)
+        lv.clear()
+        pb_lv_push_i64(mut lv, r.shard_id.to_i64())
+        pb_lv_push_str(mut lv, r.repo_id)
+        pb_lv_push_str(mut lv, r.head_sha)
+        pb_lv_push_str(mut lv, "optional")
+        pb_lv_push_i64(mut lv, r.writer_epoch.to_i64())
+        pb_lv_push_i64(mut lv, r.files_count.to_i64())
+        pb_lv_push_i64(mut lv, r.nodes_count.to_i64())
+        pb_lv_push_i64(mut lv, r.edges_count.to_i64())
+        pb_lv_push_i64(mut lv, r.scip_covered.to_i64())
+        pb_lv_push_str(mut lv, updated_at_rfc3339)
+        pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+        rows += 1u64
+        in_grp += 1u64
+        if in_grp >= grp_cap {
+            grp.clear()
+            pb_grp_push_write(mut grp, 3u32, w.view_of())
+            pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+            grps += 1u32
+            w.clear(); w.push_bytes(csr.repos_hdr.view_of())
+            in_grp = 0u64
+        }
+    }
+    if in_grp > 0u64 {
+        grp.clear()
+        pb_grp_push_write(mut grp, 3u32, w.view_of())
+        pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+        grps += 1u32
+    }
+    (grps, rows)
+}
+
+/// Encodes one shard's Phase 2 (`symbol_defs` + `symbol_refs`) strictly single-shard `MutationGroup`s
+/// directly into `req`, returning `(groups_added, defs_rows, refs_rows)` with ZERO per-row heap allocs!
+pub fn encode_fleet_shard_p2_into(
+    fleet: FleetData,
+    csr: FleetShardCsr,
+    sh: u64,
+    grp_cap: u64,
+    mut req: std.bytes.Bytes,
+    mut grp: std.bytes.Bytes,
+    mut w: std.bytes.Bytes,
+    mut lv: std.bytes.Bytes,
+    mut seen_pk: Set<(u64, u64)>,
+) -> (u32, u64, u64) {
+    let grps: u32 = 0u32
+    let d_rows: u64 = 0u64
+    let f_rows: u64 = 0u64
+
+    let ds = csr.d_csr[sh].to_u64()
+    let de = csr.d_csr[sh + 1u64].to_u64()
+    if ds < de {
+        seen_pk.clear()
+        w.clear(); w.push_bytes(csr.defs_hdr.view_of())
+        let in_grp: u64 = 0u64
+        for p in ds..de {
+            let df = fleet.defs[csr.d_by_sh[p].to_u64()]
+            let rp = fleet.repos[df.repo_idx.to_u64()]
+            let pk = (
+                mix_u64(df.repo_idx.to_u64(), fnv1a_str(df.file_path)),
+                mix_u64(df.symbol_hash.w0 ^ df.symbol_hash.w1, df.symbol_hash.w2 ^ df.symbol_hash.w3),
+            )
+            if seen_pk.contains(pk) { continue }
+            seen_pk.insert(pk)
+            lv.clear()
+            pb_lv_push_i64(mut lv, rp.shard_id.to_i64())
+            pb_lv_push_str(mut lv, rp.repo_id)
+            pb_lv_push_str(mut lv, df.file_path)
+            pb_lv_push_symhash256_b64(mut lv, df.symbol_hash)
+            pb_lv_push_str(mut lv, df.symbol_norm)
+            pb_lv_push_str(mut lv, if !df.symbol_full.is_empty() { df.symbol_full } else { df.symbol_norm })
+            pb_lv_push_str(mut lv, df.node_id)
+            pb_lv_push_str(mut lv, df.kind)
+            pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+            d_rows += 1u64
+            in_grp += 1u64
+            if in_grp >= grp_cap {
+                grp.clear()
+                pb_grp_push_write(mut grp, 3u32, w.view_of())
+                pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+                grps += 1u32
+                w.clear(); w.push_bytes(csr.defs_hdr.view_of())
+                in_grp = 0u64
+            }
+        }
+        if in_grp > 0u64 {
+            grp.clear()
+            pb_grp_push_write(mut grp, 3u32, w.view_of())
+            pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+            grps += 1u32
+        }
+    }
+
+    let fs = csr.f_csr[sh].to_u64()
+    let fe = csr.f_csr[sh + 1u64].to_u64()
+    if fs < fe {
+        seen_pk.clear()
+        w.clear(); w.push_bytes(csr.refs_hdr.view_of())
+        let in_grp: u64 = 0u64
+        for p in fs..fe {
+            let rf = fleet.refs[csr.f_by_sh[p].to_u64()]
+            let rp = fleet.repos[rf.repo_idx.to_u64()]
+            let pk = (
+                mix_u64(rf.repo_idx.to_u64(), mix_u64(fnv1a_str(rf.file_path), fnv1a_str(rf.edge_kind))),
+                mix_u64(rf.symbol_hash.w0 ^ rf.symbol_hash.w1, rf.symbol_hash.w2 ^ rf.symbol_hash.w3),
+            )
+            if seen_pk.contains(pk) { continue }
+            seen_pk.insert(pk)
+            lv.clear()
+            pb_lv_push_i64(mut lv, rp.shard_id.to_i64())
+            pb_lv_push_str(mut lv, rp.repo_id)
+            pb_lv_push_str(mut lv, rf.file_path)
+            pb_lv_push_symhash256_b64(mut lv, rf.symbol_hash)
+            pb_lv_push_str(mut lv, rf.edge_kind)
+            pb_lv_push_str(mut lv, rf.symbol_norm)
+            pb_lv_push_str(mut lv, rf.node_id)
+            pb_lv_push_i64(mut lv, rf.occ_count.to_i64())
+            pb_lv_push_i64(mut lv, rf.first_line.to_i64())
+            pb_push_bytes_msg(mut w, 3u32, lv.view_of())
+            f_rows += 1u64
+            in_grp += 1u64
+            if in_grp >= grp_cap {
+                grp.clear()
+                pb_grp_push_write(mut grp, 3u32, w.view_of())
+                pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+                grps += 1u32
+                w.clear(); w.push_bytes(csr.refs_hdr.view_of())
+                in_grp = 0u64
+            }
+        }
+        if in_grp > 0u64 {
+            grp.clear()
+            pb_grp_push_write(mut grp, 3u32, w.view_of())
+            pb_push_bytes_msg(mut req, 4u32, grp.view_of())
+            grps += 1u32
+        }
+    }
+    (grps, d_rows, f_rows)
+}
+
+/// Multi-core direct-to-wire `google.spanner.v1.BatchWriteRequest` encoder for a **50,000+ separate-repo**
+/// multi-tenant fleet (`repos` in Phase 1; interleaved `symbol_defs` + `symbol_refs` in Phase 2).
+/// Partitioned strictly by BLAKE3 `shard_id` so every `MutationGroup` touches ONLY ONE shard
+/// (zero cross-shard 2PC inside any group!) and deduplicates PKs cleanly per shard.
+pub fn encode_fleet_batch_write_parallel(
+    session: str,
+    fleet: FleetData,
+    max_rows_per_group: u32,
+    updated_at_rfc3339: str,
+) -> PhasedFleetBatchWriteFrames needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let nr = fleet.repos.len()
+    let nd = fleet.defs.len()
+    let nf = fleet.refs.len()
+    let grp_cap = if max_rows_per_group > 0u32 { max_rows_per_group.to_u64() } else { 500u64 }
+    let csr = build_fleet_shard_csr(fleet)
+    let ns = csr.ns
+
+    let nw: u64 = if ns >= 12u64 && (nr + nd + nf) >= 2000u64 { 12u64 } else { 1u64 }
+    let wids: Vec<u64> = Vec.with_capacity<u64>(nw)
+    for i in 0..nw { wids.push(i) }
+
+    let worker_outs: Vec<(Vec<Vec<u8>>, Vec<Vec<u8>>, u32, u64, u64, u64)> = std.tasks.par_map(wids) { wi =>
+        let p1_reqs: Vec<Vec<u8>> = []
+        let p2_reqs: Vec<Vec<u8>> = []
+        let grps_emitted: u32 = 0u32
+        let r_emitted: u64 = 0u64
+        let d_emitted: u64 = 0u64
+        let f_emitted: u64 = 0u64
+
+        // Reused scratch buffers stay inside glibc heap arena (zero 1.6 MB mmap page-fault storms!)
+        let req = std.bytes.Bytes.with_capacity(65536u64)
+        let grp = std.bytes.Bytes.with_capacity(32768u64)
+        let w = std.bytes.Bytes.with_capacity(32768u64)
+        let lv = std.bytes.Bytes.with_capacity(512u64)
+        let seen_pk: Set<(u64, u64)> = Set.with_capacity<(u64, u64)>(2048u64)
+
+        let s_chunk = (ns + nw - 1u64) / nw
+        let s0 = wi * s_chunk
+        let s1 = if s0 + s_chunk < ns { s0 + s_chunk } else { ns }
+
+        let cur_grps: u32 = 0u32
+        pb_push_str_field(mut req, 1u32, session)
+        for sh in s0..s1 {
+            let (g_add, r_add) = encode_fleet_shard_p1_into(
+                fleet, csr, sh, grp_cap, updated_at_rfc3339,
+                mut req, mut grp, mut w, mut lv, mut seen_pk,
+            )
+            grps_emitted += g_add
+            r_emitted += r_add
+            cur_grps += g_add
+            if cur_grps >= 32u32 || req.len() >= 1_500_000u64 {
+                p1_reqs.push(wrap_grpc_frame(req.view_of()))
+                req.clear()
+                pb_push_str_field(mut req, 1u32, session)
+                cur_grps = 0u32
+            }
+        }
+        if cur_grps > 0u32 {
+            p1_reqs.push(wrap_grpc_frame(req.view_of()))
+            req.clear()
+            pb_push_str_field(mut req, 1u32, session)
+            cur_grps = 0u32
+        }
+
+        for sh in s0..s1 {
+            let (g_add, d_add, f_add) = encode_fleet_shard_p2_into(
+                fleet, csr, sh, grp_cap,
+                mut req, mut grp, mut w, mut lv, mut seen_pk,
+            )
+            grps_emitted += g_add
+            d_emitted += d_add
+            f_emitted += f_add
+            cur_grps += g_add
+            if cur_grps >= 32u32 || req.len() >= 1_500_000u64 {
+                p2_reqs.push(wrap_grpc_frame(req.view_of()))
+                req.clear()
+                pb_push_str_field(mut req, 1u32, session)
+                cur_grps = 0u32
+            }
+        }
+        if cur_grps > 0u32 {
+            p2_reqs.push(wrap_grpc_frame(req.view_of()))
+        }
+        (p1_reqs, p2_reqs, grps_emitted, r_emitted, d_emitted, f_emitted)
+    }
+
+    let p1_all: Vec<Vec<u8>> = []
+    let p2_all: Vec<Vec<u8>> = []
+    let tot_grps: u32 = 0u32
+    let tot_r: u64 = 0u64
+    let tot_d: u64 = 0u64
+    let tot_f: u64 = 0u64
+    let tot_bytes: u64 = 0u64
+    for wo in move worker_outs {
+        tot_grps += wo.2
+        tot_r += wo.3
+        tot_d += wo.4
+        tot_f += wo.5
+        for fr in move wo.0 { tot_bytes += fr.len(); p1_all.push(move fr) }
+        for fr in move wo.1 { tot_bytes += fr.len(); p2_all.push(move fr) }
+    }
+    let dt_ns = std.perf.now_ns() - t0
+    let ms = dt_ns / 1_000_000u64
+    let mb_s: u64 = if dt_ns > 0u64 { (tot_bytes * 1000u64) / dt_ns } else { 0u64 }
+    let p1_c = p1_all.len().to_u32()
+    let p2_c = p2_all.len().to_u32()
+    PhasedFleetBatchWriteFrames {
+        phase1_repo_frames: p1_all,
+        phase2_symbol_frames: p2_all,
+        stats: FleetWireEncodeStats {
+            num_repos: nr.to_u32(),
+            num_shards: ns.to_u32(),
+            repos_rows: tot_r,
+            symbol_defs_rows: tot_d,
+            symbol_refs_rows: tot_f,
+            total_rows: tot_r + tot_d + tot_f,
+            mutation_groups: tot_grps,
+            phase1_rpc_requests: p1_c,
+            phase2_rpc_requests: p2_c,
+            rpc_requests: p1_c + p2_c,
+            cross_shard_groups: 0u32,
+            total_wire_bytes: tot_bytes,
+            encode_ms: ms,
+            throughput_mb_s: mb_s,
+        },
+    }
+}

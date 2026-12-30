@@ -1,0 +1,218 @@
+/// Fleet Portal Metrics, Health Classification, Text Overview, HTML Dashboard
+/// and Live HTTP Server (`/`, `/api/status`, `/api/repos`, `/api/search`, `/api/suggest`, `/api/file`, `/api/graph`).
+namespace spannercg_blood
+
+pub const PORTAL_STALE_AGE_MS: i64 = 1_209_600_000i64 // 14 days (`metrics.ts:23`)
+pub const PORTAL_HEARTBEAT_STALE_MS: i64 = 90_000i64  // 90 seconds (`metrics.ts:19`)
+
+/// Derives canonical repo health status (`healthy` | `indexing` | `stale` | `failed` | `never` | `wedged`)
+/// matching `spannercg-orig/src/portal/metrics.ts:79-103`.
+pub fn derive_repo_status(r: FleetRepoRecord, now_ms: i64) -> str {
+    if r.status == "failed" { return "failed" }
+    if r.status == "indexing" {
+        if r.last_heartbeat_ms > 0i64 && now_ms - r.last_heartbeat_ms > PORTAL_HEARTBEAT_STALE_MS {
+            return "wedged"
+        }
+        return "indexing"
+    }
+    if r.files_count == 0u32 && r.indexed_at_ms == 0i64 {
+        return "never"
+    }
+    if r.indexed_at_ms > 0i64 && now_ms - r.indexed_at_ms > PORTAL_STALE_AGE_MS {
+        return "stale"
+    }
+    if r.status == "stale" { return "stale" }
+    "healthy"
+}
+
+@derive(std.Json)
+pub struct PortalSummary {
+    pub total_repos: u32
+    pub healthy: u32
+    pub indexing: u32
+    pub stale: u32
+    pub failed: u32
+    pub never: u32
+    pub wedged: u32
+    pub total_files: u64
+    pub total_nodes: u64
+    pub total_edges: u64
+    pub total_scip_covered: u64
+    pub total_unresolved: u64
+    pub scip_coverage_pct: u32
+}
+
+pub fn compute_portal_summary(repos: Vec<FleetRepoRecord>, now_ms: i64) -> PortalSummary {
+    let healthy: u32 = 0u32
+    let indexing: u32 = 0u32
+    let stale: u32 = 0u32
+    let failed: u32 = 0u32
+    let never: u32 = 0u32
+    let wedged: u32 = 0u32
+    let tf: u64 = 0u64
+    let tn: u64 = 0u64
+    let te: u64 = 0u64
+    let ts: u64 = 0u64
+    let tu: u64 = 0u64
+    for i in 0..repos.len() {
+        let r = repos[i]
+        let st = derive_repo_status(r, now_ms)
+        if st == "healthy" { healthy += 1u32 }
+        else if st == "indexing" { indexing += 1u32 }
+        else if st == "stale" { stale += 1u32 }
+        else if st == "failed" { failed += 1u32 }
+        else if st == "never" { never += 1u32 }
+        else if st == "wedged" { wedged += 1u32 }
+        tf += r.files_count.to_u64()
+        tn += r.nodes_count.to_u64()
+        te += r.edges_count.to_u64()
+        ts += r.scip_covered.to_u64()
+        tu += r.unresolved_refs.to_u64()
+    }
+    let pct: u32 = if tf > 0u64 { ((ts * 100u64) / tf).to_u32() } else { 0u32 }
+    PortalSummary {
+        total_repos: repos.len().to_u32(),
+        healthy, indexing, stale, failed, never, wedged,
+        total_files: tf, total_nodes: tn, total_edges: te,
+        total_scip_covered: ts, total_unresolved: tu, scip_coverage_pct: pct,
+    }
+}
+
+pub fn format_portal_text_status(summary: PortalSummary, repos: Vec<FleetRepoRecord>, now_ms: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("SpannerCG Fleet Status (${summary.total_repos} repos)\n")
+    out.push_str("  healthy=${summary.healthy} indexing=${summary.indexing} stale=${summary.stale} failed=${summary.failed} wedged=${summary.wedged} never=${summary.never}\n")
+    out.push_str("  files=${summary.total_files} nodes=${summary.total_nodes} edges=${summary.total_edges} scip=${summary.scip_coverage_pct}% unresolved=${summary.total_unresolved}\n")
+    let lim = if repos.len() > 50u64 { 50u64 } else { repos.len() }
+    for i in 0..lim {
+        let r = repos[i]
+        let st = derive_repo_status(r, now_ms)
+        let pct = if r.files_count > 0u32 { (r.scip_covered * 100u32) / r.files_count } else { 0u32 }
+        out.push_str("  - ${r.repo_id} [$st] files=${r.files_count} nodes=${r.nodes_count} edges=${r.edges_count} scip=$pct%\n")
+    }
+    (bytes_into_str_opt(move out) ?? "")
+}
+
+priv fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+pub fn render_portal_html(summary: PortalSummary, repos: Vec<FleetRepoRecord>, now_ms: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>SpannerCG Portal</title>")
+    out.push_str("<style>body{font-family:system-ui,sans-serif;margin:2rem;background:#0b1020;color:#e5e7eb}table{border-collapse:collapse;width:100%;margin-top:1rem}th,td{padding:.5rem .75rem;border-bottom:1px solid #1f2937;text-align:left}.kpi{display:flex;gap:1.5rem;flex-wrap:wrap}.card{background:#111827;padding:1rem 1.25rem;border-radius:8px;border:1px solid #1f2937}.ok{color:#34d399}.warn{color:#fbbf24}.err{color:#f87171}</style></head><body>")
+    out.push_str("<h1>SpannerCG Code Graph Portal</h1><div class=\"kpi\">")
+    out.push_str("<div class=\"card\"><strong>Repos</strong><div>${summary.total_repos}</div></div>")
+    out.push_str("<div class=\"card\"><strong>Healthy</strong><div class=\"ok\">${summary.healthy}</div></div>")
+    out.push_str("<div class=\"card\"><strong>Stale/Wedged</strong><div class=\"warn\">${summary.stale + summary.wedged}</div></div>")
+    out.push_str("<div class=\"card\"><strong>Failed</strong><div class=\"err\">${summary.failed}</div></div>")
+    out.push_str("<div class=\"card\"><strong>SCIP Coverage</strong><div>${summary.scip_coverage_pct}%</div></div>")
+    out.push_str("</div><table><thead><tr><th>Repository</th><th>Status</th><th>Files</th><th>Nodes</th><th>Edges</th><th>SCIP</th></tr></thead><tbody>")
+    let lim = if repos.len() > 200u64 { 200u64 } else { repos.len() }
+    for i in 0..lim {
+        let r = repos[i]
+        let st = derive_repo_status(r, now_ms)
+        let pct = if r.files_count > 0u32 { (r.scip_covered * 100u32) / r.files_count } else { 0u32 }
+        out.push_str("<tr><td>${html_escape(r.repo_id)}</td><td>$st</td><td>${r.files_count}</td><td>${r.nodes_count}</td><td>${r.edges_count}</td><td>$pct%</td></tr>")
+    }
+    out.push_str("</tbody></table></body></html>")
+    (bytes_into_str_opt(move out) ?? "")
+}
+
+priv fn parse_query_param(target: str, key: str) -> str {
+    let q_idx = try { target.find("?")? } catch { std.NotFound => return "" }
+    let qs = target[(q_idx + 1u64)..target.len()].clone()
+    let pairs = qs.split("&")
+    let pref = "$key="
+    for i in 0..pairs.len() {
+        let item = pairs[i].clone()
+        if item.starts_with(pref) {
+            return item[pref.len()..item.len()].clone().replace("%20", " ").replace("+", " ")
+        }
+    }
+    ""
+}
+
+priv fn write_http_reply(fd: std.os.Fd, status: str, content_type: str, body: str) needs { std.sys.Net } {
+    let bb: [u8] = body
+    let hdr = "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${bb.len()}\r\nConnection: close\r\n\r\n"
+    let hb: [u8] = hdr
+    let _ = try std.sys.Net.send(fd, hb)
+    let _ = try std.sys.Net.send(fd, bb)
+}
+
+/// Starts the Pure-Blood local Portal HTTP dashboard server on `127.0.0.1:<port>`
+/// serving `/`, `/api/status`, `/api/repos`, `/api/search`, `/api/suggest`, `/api/file`, `/api/graph`.
+pub fn start_portal_dashboard(root: str, port: u16) -> Result<(), str> needs {
+    std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+} {
+    let bcg_path = "$root/.spannercg-blood/graph.bcg"
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001u32 }, port }
+    let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch {
+        std.sys.IoError { .. } => return .Err("failed to bind portal HTTP server on 127.0.0.1:$port")
+    }
+    std.sys.Stdio.eprintln("SpannerCG Portal listening on http://127.0.0.1:$port")
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let client_res: Result<std.os.Fd, str> = try {
+            .Ok(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .Err("accept failed")
+        }
+        let .Ok(cfd) = client_res else { break }
+        rx.clear()
+        let nread = try { std.sys.Net.recv_upto(cfd, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if nread > 0u64 {
+            let req_txt = std.text.from_utf8_lossy(rx.view_of())
+            let first_line = req_txt.lines().get_cloned(0u64) ?? ""
+            let parts = first_line.split(" ")
+            let target = if parts.len() >= 2u64 { parts[1] } else { "/" }
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let hdr_res = status_cold(bcg_path)
+            let repos: Vec<FleetRepoRecord> = match hdr_res {
+                .Ok(h) => [FleetRepoRecord {
+                    shard_id: 0u32, repo_id: path_basename(std.path.normalize(root)),
+                    head_sha: "local", languages: "",
+                    files_count: h.n_files, nodes_count: h.n_nodes, edges_count: h.n_edges,
+                    scip_covered: h.scip_covered_files, writer_epoch: 1u32, status: "healthy",
+                    indexed_at_ms: now_ms,
+                }]
+                .Err(_) => []
+            }
+            let summary = compute_portal_summary(repos, now_ms)
+            if target == "/" || target.starts_with("/?") {
+                write_http_reply(cfd, "200 OK", "text/html; charset=utf-8", render_portal_html(summary, repos, now_ms))
+            } else if target.starts_with("/api/status") {
+                write_http_reply(cfd, "200 OK", "application/json", std.json.encode(summary))
+            } else if target.starts_with("/api/repos") {
+                write_http_reply(cfd, "200 OK", "application/json", std.json.encode(repos))
+            } else if target.starts_with("/api/search") || target.starts_with("/api/suggest") {
+                let q = parse_query_param(target, "q")
+                let body = match query_cold_mmap(bcg_path, q, "", 20u64) {
+                    .Ok((hits, _)) => std.json.encode(hits)
+                    .Err(e) => "{\"error\":\"$e\"}"
+                }
+                write_http_reply(cfd, "200 OK", "application/json", body)
+            } else if target.starts_with("/api/file") {
+                let fp = parse_query_param(target, "path")
+                let body = match lookup_file_cold(bcg_path, fp) {
+                    .Ok(rep) => std.json.encode(rep)
+                    .Err(e) => "{\"error\":\"$e\"}"
+                }
+                write_http_reply(cfd, "200 OK", "application/json", body)
+            } else if target.starts_with("/api/graph") {
+                let sym = parse_query_param(target, "symbol")
+                let body = match compute_impact_cold(bcg_path, sym, 2u32) {
+                    .Ok(rep) => std.json.encode(rep)
+                    .Err(e) => "{\"error\":\"$e\"}"
+                }
+                write_http_reply(cfd, "200 OK", "application/json", body)
+            } else {
+                write_http_reply(cfd, "404 Not Found", "application/json", "{\"error\":\"not found\"}")
+            }
+        }
+        std.sys.Net.close_quiet(move cfd)
+    }
+    std.sys.Net.close_quiet(move listener)
+    .Ok(())
+}

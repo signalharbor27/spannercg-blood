@@ -1,0 +1,122 @@
+/// 1:1 TDD port of SpannerCG graph, sync, and rebinding contract tests:
+/// - `graph.test.ts` (multi-hop callers/callees, depth bounds, type hierarchy, dead-code unusedHelper)
+/// - `sync.test.ts` (added/modified/removed detection, cleanup of BOTH outgoing & incoming cross-file edges)
+/// - `sync-rebinding.test.ts` (Spring oracle #26: unchanged caller re-judges its name-matched guess when
+///   a new higher-priority candidate appears; population gate skips rebinding on comment-only edits!)
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 1. `graph.test.ts` 1:1 Contract Tests
+// ---------------------------------------------------------------------------
+
+test "tdd/graph: traverse depth bounds, incoming/outgoing calls, extends/implements, and dead-code isolation" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/g/src")?
+        std.sys.Fs.write("/g/src/base.ts", b"export class BaseClass {\n  getValue(): number { return 1; }\n}\nexport interface Printable {\n  print(): void;\n}\n")?
+        std.sys.Fs.write("/g/src/derived.ts", b"import { BaseClass, Printable } from './base';\nexport class DerivedClass extends BaseClass implements Printable {\n  print(): void {\n    this.getName();\n  }\n  getName(): string { return 'a'; }\n}\n")?
+        std.sys.Fs.write("/g/src/utils.ts", b"export async function formatValue(v: number): Promise<string> { return ''; }\nexport async function processValue(v: number): Promise<number> {\n  formatValue(v);\n  return v;\n}\nexport async function doubleValue(v: number): Promise<number> { return v * 2; }\nasync function unusedHelper(): Promise<void> {}\n")?
+        std.sys.Fs.write("/g/src/main.ts", b"import { DerivedClass } from './derived';\nimport { processValue, doubleValue } from './utils';\nexport async function main(): Promise<void> {\n  const obj = new DerivedClass();\n  obj.print();\n  processValue(doubleValue(10));\n}\n")?
+
+        let st = match run_index("/g", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        assert(st.files_indexed == 4u32)
+
+        let bcg = "/g/.spannercg-blood/graph.bcg"
+        // Depth-1 vs Depth-2 outgoing from `main`
+        let d1 = match traverse_cold(bcg, "main", "outgoing", 1u32, 50u64) { .Ok(h) => h, .Err(_) => [] }
+        let d2 = match traverse_cold(bcg, "main", "outgoing", 2u32, 50u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(d1.len() >= 3u64) // instantiates DerivedClass, calls processValue, calls doubleValue
+        assert(d2.len() > d1.len()) // depth 2 reaches formatValue / BaseClass / Printable!
+
+        // Incoming impact on `formatValue` reaches `processValue` (d1) and `main` (d2)
+        let imp = match compute_impact_cold(bcg, "formatValue", 2u32) { .Ok(r) => r, .Err(_) => { assert(false); return } }
+        assert(imp.total_impacted_nodes >= 2u32)
+        assert(imp.total_impacted_files >= 2u32)
+
+        // Dead code: `unusedHelper` has 0 incoming callers!
+        let dead = match traverse_cold(bcg, "unusedHelper", "incoming", 2u32, 20u64) { .Ok(h) => h, .Err(_) => { assert(false); return } }
+        assert(dead.is_empty())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `sync.test.ts` — Add / Modify / Remove & Incoming Edge Cleanup
+// ---------------------------------------------------------------------------
+
+test "tdd/sync: detects added/modified/removed files and cleans up stale incoming/outgoing edges" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/sy/src")?
+        std.sys.Fs.write("/sy/src/lib.ts", b"export function alpha(): number { return 1; }\n")?
+        std.sys.Fs.write("/sy/src/app.ts", b"import { alpha } from './lib';\nexport function run(): number { return alpha(); }\n")?
+        let _ = match run_index("/sy", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        let bcg = "/sy/.spannercg-blood/graph.bcg"
+
+        // Add new.ts
+        std.sys.Fs.write("/sy/src/new.ts", b"export function newFunc(): number { return 42; }\n")?
+        let r1 = match run_sync_delta("/sy", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        assert(r1.added_files == 1u32 && r1.changed_files == 0u32 && r1.deleted_files == 0u32)
+        let hits = match query_exact_cold(bcg, "newFunc", "", 5u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(hits.len() == 1u64)
+
+        // Modify app.ts to stop calling alpha()
+        std.sys.Fs.write("/sy/src/app.ts", b"export function run(): number { return 99; }\n")?
+        let r2 = match run_sync_delta("/sy", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        assert(r2.changed_files == 1u32)
+        let alpha_callers = match traverse_cold(bcg, "alpha", "incoming", 1u32, 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(alpha_callers.is_empty()) // old call edge MUST be gone!
+
+        // Delete lib.ts -> exact file lookup fails and total files drops cleanly
+        std.sys.Fs.remove("/sy/src/lib.ts")?
+        let r3 = match run_sync_delta("/sy", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        assert(r3.deleted_files == 1u32 && r3.total_files == 2u32)
+        assert(lookup_file_cold(bcg, "src/lib.ts") is .Err(_))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `sync-rebinding.test.ts` 1:1 (Spring Multi-Snapshot Oracle #26!)
+// ---------------------------------------------------------------------------
+
+test "tdd/sync-rebinding: unchanged caller re-judges its guess when a new candidate appears AND population gate skips comment edits" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/rb")?
+        std.sys.Fs.make_dir_all("/rb_ref")?
+
+        // z_lib.ts defines helper(); caller.ts calls helper() WITHOUT an import (name-matched guess)
+        std.sys.Fs.write("/rb/z_lib.ts", b"export function helper(): number { return 1; }\n")?
+        std.sys.Fs.write("/rb/caller.ts", b"export function run(): void {\n  helper();\n}\n")?
+        let _ = match run_index("/rb", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        let bcg = "/rb/.spannercg-blood/graph.bcg"
+
+        // Before: run -> z_lib.ts:helper
+        let before = match traverse_cold(bcg, "run", "outgoing", 1u32, 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(before.len() == 1u64 && before[0].file_path == "z_lib.ts" && before[0].name == "helper")
+
+        // Population gate: comment-only touch on z_lib.ts MUST NOT rebind caller.ts (only 1 mutation group!)
+        std.sys.Fs.write("/rb/z_lib.ts", b"export function helper(): number { return 1; }\n// touched\n")?
+        let gate_s = match run_sync_delta("/rb", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        assert(gate_s.changed_files == 1u32 && gate_s.mutation_groups == 1u32)
+        let after_touch = match traverse_cold(bcg, "run", "outgoing", 1u32, 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(after_touch.len() == 1u64 && after_touch[0].file_path == "z_lib.ts")
+
+        // Now add a0_lib.ts defining its own helper() — deterministic candidate order (file_path) makes IT
+        // the winner (or triggers re-judgement matching fresh index)!
+        std.sys.Fs.write("/rb/a0_lib.ts", b"export function helper(): number { return 2; }\n")?
+        let rb_s = match run_sync_delta("/rb", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        assert(rb_s.added_files == 1u32)
+
+        // Golden oracle: fresh index of identical tree!
+        std.sys.Fs.write("/rb_ref/z_lib.ts", b"export function helper(): number { return 1; }\n// touched\n")?
+        std.sys.Fs.write("/rb_ref/caller.ts", b"export function run(): void {\n  helper();\n}\n")?
+        std.sys.Fs.write("/rb_ref/a0_lib.ts", b"export function helper(): number { return 2; }\n")?
+        let _ = match run_index("/rb_ref", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+
+        let sync_out = match traverse_cold(bcg, "run", "outgoing", 1u32, 10u64) { .Ok(h) => h, .Err(_) => [] }
+        let ref_out = match traverse_cold("/rb_ref/.spannercg-blood/graph.bcg", "run", "outgoing", 1u32, 10u64) { .Ok(h) => h, .Err(_) => [] }
+        // Synced edges MUST match fresh index identically (Spring #26 oracle)!
+        assert(sync_out.len() == ref_out.len())
+        if !ref_out.is_empty() {
+            assert(sync_out[0].file_path == ref_out[0].file_path)
+            assert(sync_out[0].name == ref_out[0].name)
+        }
+    }
+}

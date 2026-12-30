@@ -1,0 +1,1698 @@
+/// Regression Test Suite (Extraction, SCIP, Sync, SQLite Pack, Zero-Collision, Fleet, Wire & Hashing).
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 3. Regression: Receiver-Qualified Builtin-Named Methods + #173 Dotted Lookup
+// ---------------------------------------------------------------------------
+
+test "reg/extract-resolve: receiver-qualified obj.print()/db.close() resolve while bare print()/fmt.Println() stay filtered" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let dir = p_mk_tmp("reg_recv")
+    let _ = fs_mkdir_quiet("$dir/billing")
+    let _ = fs_mkdir_quiet("$dir/app")
+
+    let _ = fs_write_text_quiet("$dir/billing/store.go", "package billing\ntype Store struct {}\nfunc (s *Store) print() {}\nfunc (s *Store) close() {}\nfunc (s *Store) delete() {}\nfunc ApproveInvoice() {}\n")
+    let _ = fs_write_text_quiet("$dir/billing/runner.go", "package billing\nimport \"fmt\"\nfunc Run(s *Store) {\n    fmt.Println(\"hi\")\n    close(ch)\n    s.print()\n    s.close()\n    s.delete()\n    ApproveInvoice()\n}\n")
+
+    let st = match run_index(dir, [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+    assert(st.files_indexed == 2u32)
+
+    let bcg = "$dir/.spannercg-blood/graph.bcg"
+    // 1. Receiver-qualified `s.print()`, `s.close()`, `s.delete()` resolved to Store methods!
+    let callees = match traverse_cold(bcg, "Run", "outgoing", 1u32, 20u64) { .Ok(v) => v, .Err(_) => [] }
+    let saw_print = false
+    let saw_close = false
+    let saw_delete = false
+    let saw_approve = false
+    let saw_store_ref = false
+    let call_cnt: u64 = 0u64
+    for i in 0..callees.len() {
+        if callees[i].edge_kind == "calls" { call_cnt += 1u64 }
+        if callees[i].name == "print" { saw_print = true }
+        if callees[i].name == "close" { saw_close = true }
+        if callees[i].name == "delete" { saw_delete = true }
+        if callees[i].name == "ApproveInvoice" { saw_approve = true }
+        if callees[i].name == "Store" && callees[i].edge_kind == "references" { saw_store_ref = true }
+    }
+    assert(call_cnt == 4u64) // negative check: fmt.Println() & bare close(ch) were filtered!
+    assert(saw_print)
+    assert(saw_close)
+    assert(saw_delete)
+    assert(saw_approve)
+    assert(saw_store_ref)
+
+    // 2. #173 lowercase package-qualified lookup `billing.ApproveInvoice` works in BOTH cold mmap & IndexedGraph!
+    let q_mmap = match query_exact_cold(bcg, "billing.ApproveInvoice", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+    assert(q_mmap.len() == 1u64)
+    assert(q_mmap[0].file_path == "billing/store.go")
+
+    let gd = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { assert(false); return } }
+    let ig = build_indexed_graph(gd)
+    let q_mem = search_symbols(ig, "billing.ApproveInvoice", "", 10u64)
+    assert(q_mem.len() == 1u64)
+    assert(q_mem[0].file_path == "billing/store.go")
+    // Unknown qualified lookup returns empty (does NOT leak fuzzy matches!)
+    let q_miss = search_symbols(ig, "nonexistent.ApproveInvoice", "", 10u64)
+    assert(q_miss.is_empty())
+
+    let _ = fs_remove_tree_quiet(dir)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Regression: --scip Input Order + UTF-8/Prefix Phonebook + Delta `sync --scip`
+// ---------------------------------------------------------------------------
+
+test "reg/scip: --scip preserves later-input-wins order, UTF-8/prefix phonebook, and delta sync --scip" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let dir = p_mk_tmp("reg_scip")
+    let _ = fs_mkdir_quiet("$dir/src")
+
+    // 6 files so modifying 1 file is 1/6 (< 25%) -> exercises true `mode == "delta"` with `--scip`!
+    let _ = fs_write_text_quiet("$dir/src/a.go", "package src\nfunc Alpha() {}\n")
+    let _ = fs_write_text_quiet("$dir/src/b.go", "package src\nfunc Beta() {}\n")
+    let _ = fs_write_text_quiet("$dir/src/c.go", "package src\nfunc Gamma() {\n    Alpha()\n}\n")
+    let _ = fs_write_text_quiet("$dir/src/d.go", "package src\nfunc Delta() {}\n")
+    let _ = fs_write_text_quiet("$dir/src/e.go", "package src\nfunc Epsilon() {}\n")
+    let _ = fs_write_text_quiet("$dir/src/f.go", "package src\nfunc Zeta() {}\n")
+
+    // Prefix-colliding + UTF-8 SCIP symbols (`café/pkg#a().` vs `café/pkg#ab().`)
+    let sym_alpha = "scip-go gomod café/pkg 1.0 src/`a`."
+    let sym_beta = "scip-go gomod café/pkg 1.0 src/`ab`."
+    let sym_gamma = "scip-go gomod café/pkg 1.0 src/`Gamma`()."
+
+    // `z_stale.scip` maps Gamma -> Alpha; `a_fresh.scip` (alphabetically smaller, passed SECOND!) maps Gamma -> Beta!
+    let doc_a = ScipDocument { relative_path: "src/a.go", occurrences: [ScipOccurrence { line: 1i32, symbol: sym_alpha.clone(), roles: 1u32 }], symbols: [], doc_hash: "" }
+    let doc_b = ScipDocument { relative_path: "src/b.go", occurrences: [ScipOccurrence { line: 1i32, symbol: sym_beta.clone(), roles: 1u32 }], symbols: [], doc_hash: "" }
+    let doc_c_stale = ScipDocument {
+        relative_path: "src/c.go",
+        occurrences: [
+            ScipOccurrence { line: 1i32, symbol: sym_gamma.clone(), roles: 1u32 },
+            ScipOccurrence { line: 2i32, symbol: sym_alpha.clone(), roles: 0u32 },
+        ],
+        symbols: [], doc_hash: "",
+    }
+    let doc_c_fresh = ScipDocument {
+        relative_path: "src/c.go",
+        occurrences: [
+            ScipOccurrence { line: 1i32, symbol: sym_gamma.clone(), roles: 1u32 },
+            ScipOccurrence { line: 2i32, symbol: sym_beta.clone(), roles: 0u32 },
+        ],
+        symbols: [], doc_hash: "",
+    }
+
+    // Use node names matching SCIP symbol names: test `apply_scip_overlay_fast` UTF-8 + prefix directly too!
+    let _ = fs_write_text_quiet("$dir/src/a.go", "package src\nfunc a() {}\n")
+    let _ = fs_write_text_quiet("$dir/src/b.go", "package src\nfunc ab() {}\n")
+
+    let z_path = "$dir/z_stale.scip"
+    let a_path = "$dir/a_fresh.scip"
+    let _ = try std.sys.Fs.write_atomic(z_path, encode_scip_index([doc_a.clone(), doc_b.clone(), doc_c_stale]).view_of())
+    let _ = try std.sys.Fs.write_atomic(a_path, encode_scip_index([doc_a, doc_b, doc_c_fresh]).view_of())
+
+    // Pass `z_stale.scip` FIRST, `a_fresh.scip` SECOND -> later input (`a_fresh.scip`) MUST win!
+    let idx_st = match run_index(dir, [z_path.clone(), a_path.clone()], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+    assert(idx_st.scip_edges == 1u32)
+    let bcg = "$dir/.spannercg-blood/graph.bcg"
+    let cals = match traverse_cold(bcg, "Gamma", "outgoing", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+    assert(cals.len() == 1u64)
+    assert(cals[0].name == "ab") // a_fresh.scip won over z_stale.scip AND prefix `a` did not collide with `ab`!
+
+    // Now modify 1 unrelated file (`src/f.go`) and run `sync --scip` -> must execute TRUE delta mode AND stamp `scip_doc_hash`!
+    let _ = fs_write_text_quiet("$dir/src/f.go", "package src\nfunc Zeta() {}\nfunc Zeta2() {}\n")
+    let sync_st = match run_sync_delta(dir, [z_path, a_path], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+    assert(sync_st.mode == "delta")
+    let g_after = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { assert(false); return } }
+    let saw_doc_hash = false
+    for fi in 0..g_after.files.len() {
+        if g_after.files[fi].path == "src/c.go" && !g_after.files[fi].scip_doc_hash.is_empty() {
+            saw_doc_hash = true
+        }
+    }
+    assert(saw_doc_hash)
+
+    let _ = fs_remove_tree_quiet(dir)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Regression: Spring #26 Delete-Winner Rebinding + Untracked Working-Tree Sync
+// ---------------------------------------------------------------------------
+
+test "reg/sync: deleting a winner file rebinds unchanged callers to runner-up & picks up untracked files" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let dir = p_mk_tmp("reg_delrebind")
+    let _ = fs_mkdir_quiet("$dir/pkg")
+
+    // Same-dir ambiguity: `a_win.go` beats `z_run.go` alphabetically on initial index
+    let _ = fs_write_text_quiet("$dir/pkg/a_win.go", "package pkg\nfunc SharedHelper() {}\n")
+    let _ = fs_write_text_quiet("$dir/pkg/z_run.go", "package pkg\nfunc SharedHelper() {}\n")
+    let _ = fs_write_text_quiet("$dir/pkg/caller.go", "package pkg\nfunc Entry() {\n    SharedHelper()\n}\n")
+    let _ = fs_write_text_quiet("$dir/pkg/other1.go", "package pkg\nfunc O1() {}\n")
+    let _ = fs_write_text_quiet("$dir/pkg/other2.go", "package pkg\nfunc O2() {}\n")
+
+    assert(run_index(dir, [], false) is .Ok(_))
+    let bcg = "$dir/.spannercg-blood/graph.bcg"
+    let c0 = match traverse_cold(bcg, "Entry", "outgoing", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+    assert(c0.len() == 1u64 && c0[0].file_path == "pkg/a_win.go")
+
+    // Delete `pkg/a_win.go` AND add a brand-new file `pkg/new_untracked.go`!
+    let _ = fs_remove_quiet("$dir/pkg/a_win.go")
+    let _ = fs_write_text_quiet("$dir/pkg/new_untracked.go", "package pkg\nfunc FreshSym() {}\n")
+
+    let st = match run_sync_delta(dir, [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+    assert(st.mode == "delta")
+    assert(st.deleted_files == 1u32)
+    assert(st.added_files == 1u32)
+
+    // Unchanged `pkg/caller.go` MUST have rebound to `pkg/z_run.go`!
+    let c1 = match traverse_cold(bcg, "Entry", "outgoing", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+    assert(c1.len() == 1u64 && c1[0].file_path == "pkg/z_run.go")
+    // Newly added file is indexed!
+    let qn = match query_exact_cold(bcg, "FreshSym", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+    assert(qn.len() == 1u64)
+
+    let _ = fs_remove_tree_quiet(dir)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Regression: `bsqlite` Row Queries + `name_segment_vocab` + Delta Dangling-Edge Cleanup + Missing-DB Fallback
+// ---------------------------------------------------------------------------
+
+test "reg/bsqlite: FastInsert populates name_segment_vocab and delta removes dangling incoming edges & handles missing DB" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let dir = p_mk_tmp("reg_bsqlite")
+    let _ = fs_mkdir_quiet("$dir/src")
+
+    let _ = fs_write_text_quiet("$dir/src/lib.go", "package src\nfunc ApproveInvoice() {}\nfunc DropMe() {}\n")
+    let _ = fs_write_text_quiet("$dir/src/use.go", "package src\nfunc Caller() {\n    ApproveInvoice()\n    DropMe()\n}\n")
+    let _ = fs_write_text_quiet("$dir/src/dead.go", "package src\nfunc DeadFn() {}\n")
+
+    assert(run_index(dir, [], true) is .Ok(_))
+    let db_path = "$dir/.spannercg-blood/graph.db"
+
+    // Query actual bsqlite rows!
+    let db0 = try { bsqlite.Database.open_rw_trusted(db_path)? } catch { _ => { assert(false); return } }
+    let seg_rows = try { db0.query_params("SELECT segment, name FROM name_segment_vocab WHERE segment = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str("approve"))])? } catch { _ => { bsqlite.Database.close(move db0); assert(false); return } }
+    let edge_before = try { db0.query_params("SELECT COUNT(*) FROM edges", [])? } catch { _ => { bsqlite.Database.close(move db0); assert(false); return } }
+    bsqlite.Database.close(move db0)
+    assert(seg_rows.rows.len() >= 1u64)
+    assert(!edge_before.rows.is_empty())
+
+    // Remove `DropMe` from `src/lib.go` and delete `src/dead.go`, then run delta sync with `--sqlite`!
+    let _ = fs_write_text_quiet("$dir/src/lib.go", "package src\nfunc ApproveInvoice() {}\n")
+    let _ = fs_remove_quiet("$dir/src/dead.go")
+    assert(run_sync_delta(dir, [], true) is .Ok(_))
+
+    // Verify 0 dangling edges pointing to non-existent nodes in `graph.db`!
+    let db1 = try { bsqlite.Database.open_rw_trusted(db_path)? } catch { _ => { assert(false); return } }
+    let dangling = try { db1.query_params("SELECT COUNT(*) FROM edges WHERE target NOT IN (SELECT id FROM nodes)", [])? } catch { _ => { bsqlite.Database.close(move db1); assert(false); return } }
+    let dead_files = try { db1.query_params("SELECT COUNT(*) FROM files WHERE path = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str("src/dead.go"))])? } catch { _ => { bsqlite.Database.close(move db1); assert(false); return } }
+    bsqlite.Database.close(move db1)
+    assert(!dangling.rows.is_empty() && dangling.rows[0].vals[0] is bsqlite.OwnedVal.Int(0i64))
+    assert(!dead_files.rows.is_empty() && dead_files.rows[0].vals[0] is bsqlite.OwnedVal.Int(0i64))
+
+    // Missing-DB fallback: delete `graph.db`, call `apply_bsqlite_delta` -> must recreate cleanly!
+    let _ = fs_remove_quiet(db_path)
+    let g_cur = match load_binary_graph("$dir/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { assert(false); return } }
+    assert(apply_bsqlite_delta(db_path, g_cur, [], Set.new(), []) is .Ok(true))
+    let db2 = try { bsqlite.Database.open_rw_trusted(db_path)? } catch { _ => { assert(false); return } }
+    let f_cnt = try { db2.query_params("SELECT COUNT(*) FROM files", [])? } catch { _ => { bsqlite.Database.close(move db2); assert(false); return } }
+    bsqlite.Database.close(move db2)
+    assert(!f_cnt.rows.is_empty() && f_cnt.rows[0].vals[0] is bsqlite.OwnedVal.Int(2i64))
+
+    let _ = fs_remove_tree_quiet(dir)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Regression: BatchRetryTracker Multi-Error + plan_delta_mutations Byte Sharding
+// ---------------------------------------------------------------------------
+
+test "reg/spanner: BatchRetryTracker preserves distinct per-group errors & plan_delta_mutations obeys byte caps" {
+    let tr = BatchRetryTracker.new(["f1.go", "f2.go", "f3.go"])
+    tr.record_response([0u32], 3u32, "invalid key format")
+    tr.record_response([2u32], 7u32, "permission denied")
+    let diag = tr.permanent_diagnostic()
+    assert(diag.contains("f1.go"))
+    assert(diag.contains("invalid key format"))
+    assert(diag.contains("f3.go"))
+    assert(diag.contains("permission denied"))
+
+    // Empty rel_indexes permanent error still preserves `perm_msg`!
+    let tr2 = BatchRetryTracker.new(["only.go"])
+    tr2.record_response([], 8u32, "Received message larger than max (104857600)")
+    assert(tr2.has_permanent_error())
+    assert(tr2.permanent_diagnostic().contains("Received message larger than max"))
+
+    // Tight byte cap (4096 bytes) on BOTH mega-upsert (including segments!) and mega-delete!
+    let plan = plan_delta_mutations(
+        ["mega.go"], [100u32], [200u32], [30u32],
+        ["mega_del.go"], [120u32], [300u32],
+        10u32, 500u32, 1000u32,
+        1000u32, 100u32, 4096u64,
+    )
+    assert(plan.mutation_groups > 2u32)
+    let sum_b: u64 = 0u64
+    let sum_segs: u32 = 0u32
+    for i in 0..plan.groups.len() {
+        let g = plan.groups[i]
+        assert(g.est_bytes <= 4096u64)
+        assert(g.file_mutations + g.node_mutations + g.edge_mutations + g.segment_mutations == g.total_mutations)
+        sum_b += g.est_bytes
+        sum_segs += g.segment_mutations
+    }
+    assert(sum_b == plan.est_bytes)
+    assert(sum_segs == 30u32)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Regression: Parallel SQLite3 v3 Packer (Overflow Chains, Multi-Level B-Trees,
+//    Duplicate Node/File Dedup, SCIP Tables, PRAGMA integrity_check & Delta Round-Trip)
+// ---------------------------------------------------------------------------
+
+test "reg/sqlite-pack: multi-level B-trees, overflow chains (>4100B), dup init dedup & delta integrity" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let dir = p_mk_tmp("reg_sqlpack")
+    let _ = fs_mkdir_quiet(dir)
+    let db_path = "$dir/graph.db"
+
+    // Build strings guaranteed to exceed BOTH table overflow (4061B) and index overflow (1002B)!
+    let long_doc_b = std.bytes.Bytes.with_capacity(4600u64)
+    for _ in 0..460u64 { long_doc_b.push_str("0123456789") }
+    let long_doc = (bytes_into_str_opt(move long_doc_b) ?? "")
+    assert(long_doc.len() == 4600u64)
+
+    let long_name_b = std.bytes.Bytes.with_capacity(1300u64)
+    long_name_b.push_str("OverFlowSym_")
+    for _ in 0..128u64 { long_name_b.push_str("abcdefghij") }
+    let long_name = (bytes_into_str_opt(move long_name_b) ?? "")
+    assert(long_name.len() == 1292u64)
+
+    let files: Vec<FileRecord> = [
+        FileRecord { path: "pkg/a.go", content_hash: "h1", language: "go", size: 100u64, node_count: 102u32, scip_doc_hash: "dh1", mtime_ns: 1u64 },
+        FileRecord { path: "pkg/a.go", content_hash: "h1_dup", language: "go", size: 100u64, node_count: 1u32, scip_doc_hash: "", mtime_ns: 1u64 }, // duplicate path!
+        FileRecord { path: "pkg/b.go", content_hash: "h2", language: "go", size: 200u64, node_count: 2u32, scip_doc_hash: "dh2", mtime_ns: 2u64 },
+    ]
+
+    let nodes: Vec<GraphNode> = []
+    let id_file_a = make_node_id("pkg/a.go", "pkg/a.go")
+    let id_long = make_node_id("pkg/a.go", "pkg/a.go::$long_name")
+    let id_init = make_node_id("pkg/a.go", "pkg/a.go::init")
+    nodes.push(GraphNode {
+        id: id_file_a.clone(), kind: "file", name: "a.go", qualified_name: "pkg/a.go",
+        file_path: "pkg/a.go", language: "go", start_line: 1u32, end_line: 500u32, start_col: 0u32, end_col: 0u32,
+        docstring: "", signature: "", return_type: "", visibility: "public", is_exported: true, is_async: false,
+    })
+    // Overflow node (4600B docstring + 1292B name -> hits BOTH table & index overflow chains!)
+    nodes.push(GraphNode {
+        id: id_long.clone(), kind: "function", name: long_name.clone(), qualified_name: "pkg/a.go::$long_name",
+        file_path: "pkg/a.go", language: "go", start_line: 10u32, end_line: 20u32, start_col: 0u32, end_col: 0u32,
+        docstring: long_doc.clone(), signature: "func $long_name()", return_type: "", visibility: "public", is_exported: true, is_async: false,
+    })
+    // Duplicate Go `func init()` IDs (same `id`, must dedup cleanly in `nodes` & `idx_nodes_id`!)
+    nodes.push(GraphNode {
+        id: id_init.clone(), kind: "function", name: "init", qualified_name: "pkg/a.go::init",
+        file_path: "pkg/a.go", language: "go", start_line: 25u32, end_line: 30u32, start_col: 0u32, end_col: 0u32,
+        docstring: "", signature: "func init()", return_type: "", visibility: "private", is_exported: false, is_async: false,
+    })
+    nodes.push(GraphNode {
+        id: id_init.clone(), kind: "function", name: "init", qualified_name: "pkg/a.go::init",
+        file_path: "pkg/a.go", language: "go", start_line: 35u32, end_line: 40u32, start_col: 0u32, end_col: 0u32,
+        docstring: "", signature: "func init()", return_type: "", visibility: "private", is_exported: false, is_async: false,
+    })
+    // 100 more symbols to force multi-level interior B-trees (`0x05` & `0x02`)!
+    for i in 0..100u32 {
+        let nm = "WorkerHandler_$i"
+        nodes.push(GraphNode {
+            id: make_node_id("pkg/a.go", "pkg/a.go::$nm"), kind: "function", name: nm.clone(),
+            qualified_name: "pkg/a.go::$nm", file_path: "pkg/a.go", language: "go",
+            start_line: 50u32 + i, end_line: 51u32 + i, start_col: 0u32, end_col: 0u32,
+            docstring: "handles batch item $i", signature: "func $nm()", return_type: "", visibility: "public", is_exported: true, is_async: false,
+        })
+    }
+    let b_file_idx = nodes.len().to_u32()
+    nodes.push(GraphNode {
+        id: make_node_id("pkg/b.go", "pkg/b.go"), kind: "file", name: "b.go", qualified_name: "pkg/b.go",
+        file_path: "pkg/b.go", language: "go", start_line: 1u32, end_line: 20u32, start_col: 0u32, end_col: 0u32,
+        docstring: "", signature: "", return_type: "", visibility: "public", is_exported: true, is_async: false,
+    })
+    let b_fn_idx = nodes.len().to_u32()
+    let id_b_fn = make_node_id("pkg/b.go", "pkg/b.go::TargetEntry")
+    nodes.push(GraphNode {
+        id: id_b_fn.clone(), kind: "function", name: "TargetEntry", qualified_name: "pkg/b.go::TargetEntry",
+        file_path: "pkg/b.go", language: "go", start_line: 3u32, end_line: 9u32, start_col: 0u32, end_col: 0u32,
+        docstring: "", signature: "func TargetEntry()", return_type: "", visibility: "public", is_exported: true, is_async: false,
+    })
+
+    // 300 edges (multi-page `edges`, `idx_edges_source`, `idx_edges_target_kind`!)
+    let edges: Vec<CompactEdge> = []
+    for i in 0..100u32 {
+        let ni = 4u32 + i
+        edges.push(CompactEdge { src_idx: 0u32, dst_idx: ni, line: (50u32 + i).to_i32(), col: 0u16, kind_code: 0u8, prov_code: 0u8 })
+        edges.push(CompactEdge { src_idx: ni, dst_idx: b_fn_idx, line: (50u32 + i).to_i32(), col: 4u16, kind_code: 1u8, prov_code: 1u8 })
+        edges.push(CompactEdge { src_idx: ni, dst_idx: 1u32, line: (50u32 + i).to_i32(), col: 8u16, kind_code: 6u8, prov_code: 2u8 })
+    }
+    edges.push(CompactEdge { src_idx: b_file_idx, dst_idx: b_fn_idx, line: 3i32, col: 0u16, kind_code: 0u8, prov_code: 0u8 })
+    // Edge from deduplicated second `init` (src_idx = 3) -> exercises duplicate-ID `node_id_rank` backfill!
+    edges.push(CompactEdge { src_idx: 3u32, dst_idx: b_fn_idx, line: 36i32, col: 2u16, kind_code: 1u8, prov_code: 2u8 })
+
+    let scip_defs: Vec<ScipDefRecord> = [
+        ScipDefRecord { file_path: "pkg/b.go", symbol_full: "scip-go gomod example 0.0 pkg/TargetEntry().", node_id: id_b_fn.clone(), kind: "function" },
+    ]
+    let scip_ext_refs: Vec<ScipExtRefRecord> = [
+        ScipExtRefRecord { file_path: "pkg/a.go", symbol_full: "scip-go gomod stdlib 0.0 fmt/Println().", node_id: id_long.clone(), edge_kind: "calls", first_line: 12i32, occ_count: 3u32 },
+    ]
+
+    let g = CodeGraphData {
+        root: dir.clone(), files, nodes, edges, unresolved_count: 0u32, segments: [],
+        scip_defs, scip_ext_refs, scip_covered_files: 2u32, scip_edges: 100u32, heuristic_edges: 100u32,
+        scip_corpus_hash: "corpus_abc123",
+    }
+
+    assert(save_bsqlite_graph(db_path, g) is .Ok(true))
+
+    let db = try { bsqlite.Database.open_rw_trusted(db_path)? } catch { _ => { assert(false); return } }
+    let ic = try { db.query_params("PRAGMA integrity_check", [])? } catch { _ => { bsqlite.Database.close(move db); assert(false); return } }
+    assert(ic.rows.len() == 1u64)
+    if ic.rows[0].vals[0] is bsqlite.OwnedVal.Text(bs) {
+        assert(std.text.from_utf8_lossy(bs.view_of()) == "ok")
+    } else {
+        bsqlite.Database.close(move db); assert(false); return
+    }
+
+    // Verify dedup counts: 2 unique files (not 3), 105 unique nodes (not 106), 301 edges!
+    let fc = try { db.query_params("SELECT COUNT(*) FROM files", [])? } catch { _ => { bsqlite.Database.close(move db); assert(false); return } }
+    let nc = try { db.query_params("SELECT COUNT(*) FROM nodes", [])? } catch { _ => { bsqlite.Database.close(move db); assert(false); return } }
+    let ec = try { db.query_params("SELECT COUNT(*) FROM edges", [])? } catch { _ => { bsqlite.Database.close(move db); assert(false); return } }
+    let sdc = try { db.query_params("SELECT COUNT(*) FROM scip_defs WHERE file_path = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str("pkg/b.go"))])? } catch { _ => { bsqlite.Database.close(move db); assert(false); return } }
+    let sxc = try { db.query_params("SELECT occ_count FROM scip_ext_refs WHERE file_path = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str("pkg/a.go"))])? } catch { _ => { bsqlite.Database.close(move db); assert(false); return } }
+    let meta = try { db.query_params("SELECT value FROM project_metadata WHERE key = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str("scip_corpus_hash"))])? } catch { _ => { bsqlite.Database.close(move db); assert(false); return } }
+    // Verify BOTH table overflow (4600B docstring) AND index overflow (1292B name lookup via `idx_nodes_name`)!
+    let ovf_row = try { db.query_params("SELECT id, docstring FROM nodes WHERE name = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str(long_name))])? } catch { _ => { bsqlite.Database.close(move db); assert(false); return } }
+    // Verify `idx_edges_target_kind` exact count = 101 `calls` edges to `TargetEntry` (100 workers + dup `init` at src_idx=3)!
+    let et_cnt = try { db.query_params("SELECT COUNT(*) FROM edges WHERE target = ? AND kind = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str(id_b_fn)), bsqlite.OwnedVal.Text(std.bytes.of_str("calls"))])? } catch { _ => { bsqlite.Database.close(move db); assert(false); return } }
+    // Verify `idx_edges_source` finds the edge emitted from deduplicated `src_idx=3` (`id_init`)!
+    let init_src_cnt = try { db.query_params("SELECT COUNT(*) FROM edges WHERE source = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str(id_init))])? } catch { _ => { bsqlite.Database.close(move db); assert(false); return } }
+    bsqlite.Database.close(move db)
+
+    assert(fc.rows[0].vals[0] is bsqlite.OwnedVal.Int(2i64))
+    assert(nc.rows[0].vals[0] is bsqlite.OwnedVal.Int(105i64))
+    assert(ec.rows[0].vals[0] is bsqlite.OwnedVal.Int(302i64))
+    assert(sdc.rows[0].vals[0] is bsqlite.OwnedVal.Int(1i64))
+    assert(sxc.rows[0].vals[0] is bsqlite.OwnedVal.Int(3i64))
+    assert(et_cnt.rows[0].vals[0] is bsqlite.OwnedVal.Int(101i64))
+    assert(init_src_cnt.rows[0].vals[0] is bsqlite.OwnedVal.Int(1i64))
+    assert(meta.rows.len() == 1u64)
+    if meta.rows[0].vals[0] is bsqlite.OwnedVal.Text(mv) { assert(std.text.from_utf8_lossy(mv.view_of()) == "corpus_abc123") } else { assert(false) }
+    assert(ovf_row.rows.len() == 1u64)
+    if ovf_row.rows[0].vals[0] is bsqlite.OwnedVal.Text(idv) { assert(std.text.from_utf8_lossy(idv.view_of()) == id_long) } else { assert(false) }
+    if ovf_row.rows[0].vals[1] is bsqlite.OwnedVal.Text(dv) { assert(std.text.from_utf8_lossy(dv.view_of()) == long_doc) } else { assert(false) }
+
+    // Apply delta removing `pkg/b.go` on top of the packed SQLite3 DB & re-check `PRAGMA integrity_check`!
+    let g_after = CodeGraphData {
+        root: dir.clone(), files: [g.files[0].clone()], nodes: [], edges: [],
+        unresolved_count: 0u32, segments: [], scip_defs: [], scip_ext_refs: [],
+        scip_covered_files: 1u32, scip_edges: 0u32, heuristic_edges: 0u32,
+        scip_corpus_hash: "corpus_def456",
+    }
+    assert(apply_bsqlite_delta(db_path, g_after, [], Set.new(), ["pkg/b.go"]) is .Ok(true))
+
+    let db2 = try { bsqlite.Database.open_rw_trusted(db_path)? } catch { _ => { assert(false); return } }
+    let ic2 = try { db2.query_params("PRAGMA integrity_check", [])? } catch { _ => { bsqlite.Database.close(move db2); assert(false); return } }
+    let fc2 = try { db2.query_params("SELECT COUNT(*) FROM files", [])? } catch { _ => { bsqlite.Database.close(move db2); assert(false); return } }
+    let et2 = try { db2.query_params("SELECT COUNT(*) FROM edges WHERE target = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str(id_b_fn))])? } catch { _ => { bsqlite.Database.close(move db2); assert(false); return } }
+    bsqlite.Database.close(move db2)
+    assert(ic2.rows.len() == 1u64)
+    if ic2.rows[0].vals[0] is bsqlite.OwnedVal.Text(bs2) { assert(std.text.from_utf8_lossy(bs2.view_of()) == "ok") } else { assert(false) }
+    assert(fc2.rows[0].vals[0] is bsqlite.OwnedVal.Int(1i64))
+    assert(et2.rows[0].vals[0] is bsqlite.OwnedVal.Int(0i64))
+
+    // Empty 0-row graph DB: exercises empty `0x0d` / `0x0a` leaf emission + `PRAGMA integrity_check == "ok"`!
+    let empty_db = "$dir/empty.db"
+    let g_empty = CodeGraphData {
+        root: dir.clone(), files: [], nodes: [], edges: [], unresolved_count: 0u32,
+        segments: [], scip_defs: [], scip_ext_refs: [], scip_covered_files: 0u32,
+        scip_edges: 0u32, heuristic_edges: 0u32, scip_corpus_hash: "",
+    }
+    assert(save_bsqlite_graph(empty_db, g_empty) is .Ok(true))
+    let dbe = try { bsqlite.Database.open_rw_trusted(empty_db)? } catch { _ => { assert(false); return } }
+    let ice = try { dbe.query_params("PRAGMA integrity_check", [])? } catch { _ => { bsqlite.Database.close(move dbe); assert(false); return } }
+    bsqlite.Database.close(move dbe)
+    assert(ice.rows.len() == 1u64)
+    if ice.rows[0].vals[0] is bsqlite.OwnedVal.Text(bse) { assert(std.text.from_utf8_lossy(bse.view_of()) == "ok") } else { assert(false) }
+
+    // 3-level index split + interior index overflow + `is_last && !fits`:
+    // 70 nodes each with a 1,100-byte name -> each index key overflows (>1002B, ~496B local -> 8 keys/leaf,
+    // 8 keys/interior -> forces 3-level `0x02` interior split with overflowed interior separators!).
+    // 73 keys (8*8 + 9 -> exercises both interior overflow AND leaf split edge cases!).
+    let deep_db = "$dir/deep_ovf.db"
+    let pad_b = std.bytes.Bytes.with_capacity(1100u64)
+    for _ in 0..108u64 { pad_b.push_str("0123456789") }
+    let pad = (bytes_into_str_opt(move pad_b) ?? "")
+    let deep_nodes: Vec<GraphNode> = []
+    for i in 0..73u32 {
+        let nm = "Key_${i}_$pad"
+        deep_nodes.push(GraphNode {
+            id: make_node_id("deep.go", "deep.go::$nm"), kind: "function", name: nm.clone(),
+            qualified_name: "deep.go::$nm", file_path: "deep.go", language: "go",
+            start_line: i + 1u32, end_line: i + 2u32, start_col: 0u32, end_col: 0u32,
+            docstring: "", signature: "", return_type: "", visibility: "public", is_exported: true, is_async: false,
+        })
+    }
+    let g_deep = CodeGraphData {
+        root: dir.clone(),
+        files: [FileRecord { path: "deep.go", content_hash: "hd", language: "go", size: 1u64, node_count: 73u32, scip_doc_hash: "", mtime_ns: 1u64 }],
+        nodes: deep_nodes, edges: [], unresolved_count: 0u32,
+        segments: [], scip_defs: [], scip_ext_refs: [], scip_covered_files: 0u32,
+        scip_edges: 0u32, heuristic_edges: 0u32, scip_corpus_hash: "",
+    }
+    assert(save_bsqlite_graph(deep_db, g_deep) is .Ok(true))
+    let dbd = try { bsqlite.Database.open_rw_trusted(deep_db)? } catch { _ => { assert(false); return } }
+    let icd = try { dbd.query_params("PRAGMA integrity_check", [])? } catch { _ => { bsqlite.Database.close(move dbd); assert(false); return } }
+    let last_nm = "Key_72_$pad"
+    let found_last = try { dbd.query_params("SELECT start_line FROM nodes WHERE name = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str(last_nm))])? } catch { _ => { bsqlite.Database.close(move dbd); assert(false); return } }
+    bsqlite.Database.close(move dbd)
+    assert(icd.rows.len() == 1u64)
+    if icd.rows[0].vals[0] is bsqlite.OwnedVal.Text(bsd) { assert(std.text.from_utf8_lossy(bsd.view_of()) == "ok") } else { assert(false) }
+    assert(found_last.rows.len() == 1u64 && found_last.rows[0].vals[0] is bsqlite.OwnedVal.Int(73i64))
+
+    let _ = fs_remove_tree_quiet(dir)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Regression: Zero-Collision Guarantees (128-bit BLAKE3 Node IDs, Lossless
+//    128-bit Edge Keys, Adversarial SCIP Phonebook Hash-Chain & Exact Byte Match)
+// ---------------------------------------------------------------------------
+
+test "reg/zero-collision: 128-bit BLAKE3 SSO IDs, lossless edge keys & adversarial SCIP hash chain" {
+    // 1. 128-bit BLAKE3 node IDs: 22 URL-safe chars (<=23B Blood SSO), deterministic, 0 collisions across 10k!
+    let seen_ids: Set<str> = Set.with_capacity<str>(10000u64)
+    for i in 0..10000u32 {
+        let id = make_node_id("svc/mod_${i / 100u32}/file_${i % 100u32}.go", "Handler_$i.Process")
+        assert(id.len() == 22u64)
+        assert(!seen_ids.contains(id))
+        seen_ids.insert(id)
+    }
+    assert(make_node_id("a.go", "Foo") == make_node_id("a.go", "Foo"))
+    assert(make_node_id("a.go", "Foo") != make_node_id("b.go", "Foo"))
+    assert(make_node_id("a.go", "Foo") != make_node_id("a.go", "Bar"))
+
+    // 2. Lossless 128-bit `compact_edge_exact_key` distinguishes every single field!
+    let base_e = CompactEdge { src_idx: 10u32, dst_idx: 20u32, line: 42i32, col: 7u16, kind_code: 1u8, prov_code: 1u8 }
+    let k0 = compact_edge_exact_key(base_e)
+    assert(k0 != compact_edge_exact_key(CompactEdge { src_idx: 11u32, dst_idx: 20u32, line: 42i32, col: 7u16, kind_code: 1u8, prov_code: 1u8 }))
+    assert(k0 != compact_edge_exact_key(CompactEdge { src_idx: 10u32, dst_idx: 21u32, line: 42i32, col: 7u16, kind_code: 1u8, prov_code: 1u8 }))
+    assert(k0 != compact_edge_exact_key(CompactEdge { src_idx: 10u32, dst_idx: 20u32, line: 43i32, col: 7u16, kind_code: 1u8, prov_code: 1u8 }))
+    assert(k0 != compact_edge_exact_key(CompactEdge { src_idx: 10u32, dst_idx: 20u32, line: 42i32, col: 8u16, kind_code: 1u8, prov_code: 1u8 }))
+    assert(k0 != compact_edge_exact_key(CompactEdge { src_idx: 10u32, dst_idx: 20u32, line: 42i32, col: 7u16, kind_code: 2u8, prov_code: 1u8 }))
+
+    // 3. Adversarial SCIP phonebook hash collision: force TWO distinct symbols into the SAME bucket chain!
+    let sym_a = "scip-go gomod example 0.0 pkg/Alpha()."
+    let sym_b = "scip-go gomod example 0.0 pkg/Beta()."
+    let sym_c = "scip-go gomod example 0.0 pkg/Gamma()."
+    let doc = ScipDocument {
+        relative_path: "pkg/ab.go",
+        occurrences: [
+            ScipOccurrence { line: 1i32, symbol: sym_a.clone(), roles: 1u32 },
+            ScipOccurrence { line: 5i32, symbol: sym_b.clone(), roles: 1u32 },
+        ],
+        symbols: [],
+        doc_hash: "dh",
+    }
+    let doc_items: Vec<(ScipDocument, u32, u32)> = [(doc, 0u32, 2u32)]
+    // Deliberately point BOTH `scip_sym_hash(sym_a)`, `scip_sym_hash(sym_b)`, AND `scip_sym_hash(sym_c)`
+    // at the SAME 2-entry linked chain `[entry_b -> entry_a -> MAX]`!
+    let entries: Vec<PhoneEntry> = [
+        PhoneEntry { doc_idx: 0u32, occ_idx: 0u32, node_idx: 101u32, next: std.u32.MAX },
+        PhoneEntry { doc_idx: 0u32, occ_idx: 1u32, node_idx: 202u32, next: 0u32 },
+    ]
+    let heads: Map<u64, u32> = Map.new()
+    heads.insert(scip_sym_hash(sym_a), 1u32)
+    heads.insert(scip_sym_hash(sym_b), 1u32)
+    heads.insert(scip_sym_hash(sym_c), 1u32)
+    assert(phonebook_lookup_exact(doc_items, heads, entries, sym_a) is .Some(101u32))
+    assert(phonebook_lookup_exact(doc_items, heads, entries, sym_b) is .Some(202u32))
+    assert(phonebook_lookup_exact(doc_items, heads, entries, sym_c) is .None)
+
+    // 4. Exact byte-slice verification (`str_eq_bytes`) rejects near-misses & prefixes!
+    let raw: [u8] = b"pkg.ApproveInvoice"
+    assert(str_eq_bytes("ApproveInvoice", raw, 4u64, 18u64))
+    assert(!str_eq_bytes("ApproveInvoicf", raw, 4u64, 18u64))
+    assert(!str_eq_bytes("ApproveInvoic", raw, 4u64, 18u64))
+    assert(!str_eq_bytes("ApproveInvoices", raw, 4u64, 18u64))
+}
+
+
+// ---------------------------------------------------------------------------
+// 11. Regression: Multi-Tenant 50k-Repo Fleet Registry, Cross-Repo SCIP Linker,
+//     Shard Uniformity, Blast Radius & Live SQLite3 Fleet Delta
+// ---------------------------------------------------------------------------
+
+test "reg/fleet: SCIP normalization, shard uniformity, version-skew cross-repo linker & fleet.db integrity" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    // 1. SCIP symbol normalization 1:1 with upstream `symbol-parser.ts`
+    assert(parse_scip_symbol_norm("local 0") is .None)
+    assert(parse_scip_symbol_norm("malformed") is .None)
+    let p1 = match parse_scip_symbol_norm("scip-go gomod acme/core v1.4.2 pkg/Charge().") {
+        .Some(v) => v, .None => { assert(false); return }
+    }
+    let p2 = match parse_scip_symbol_norm("scip-go gomod acme/core v2.0.0 pkg/Charge().") {
+        .Some(v) => v, .None => { assert(false); return }
+    }
+    assert(p1.symbol_norm == "scip-go gomod acme/core . pkg/Charge().")
+    assert(p1.symbol_norm == p2.symbol_norm)
+    assert(p1.package_norm == "scip-go gomod acme/core")
+    assert(sym_hash256_of_str(p1.symbol_norm) == sym_hash256_of_str(p2.symbol_norm))
+    // scip-clang placeholder `.` yields empty `package_norm` while keeping `symbol_norm`!
+    let pc = match parse_scip_symbol_norm("cxx . . . foo/Bar#") {
+        .Some(v) => v, .None => { assert(false); return }
+    }
+    assert(pc.package_norm.is_empty())
+    assert(pc.symbol_norm == "cxx . . . foo/Bar#")
+    // 45KB pathological symbol hashes to fixed 32-byte (64-hex) key off Spanner's 8KB key cliff!
+    let huge_b = std.bytes.Bytes.with_capacity(45000u64)
+    huge_b.push_str("scip-ts npm big 1.0.0 ")
+    for _ in 0..4490u64 { huge_b.push_str("abcdefghij") }
+    let huge_s = (bytes_into_str_opt(move huge_b) ?? "")
+    let (_, hh) = scip_norm_hash256(huge_s)
+    assert(sym_hash256_hex(hh).len() == 64u64)
+
+    // 2. Uniform BLAKE3 shard distribution on 10,000 sequential `acme/svc-NNNN` IDs!
+    let ids: Vec<str> = Vec.with_capacity<str>(10000u64)
+    let muts: Vec<u32> = Vec.with_capacity<u32>(10000u64)
+    let bsz: Vec<u64> = Vec.with_capacity<u64>(10000u64)
+    for i in 0..10000u32 {
+        ids.push("acme/svc-$i")
+        muts.push(25u32)
+        bsz.push(4096u64)
+    }
+    let srep = analyze_fleet_shards(ids, 64u32)
+    assert(srep.total_repos == 10000u32)
+    assert(srep.spanner_dbs_needed == 1u32)
+    assert(srep.min_per_shard > 100u32)
+    assert(srep.max_over_mean_x100 < 140u32) // uniform BLAKE3 distribution (Poisson 3.5-sigma bound at 10k/64)
+
+    let batches = plan_fleet_tenant_batches(ids, muts, bsz, 64u32, 100u32, 1_048_576u64)
+    assert(batches.len() >= 64u64)
+    for bi in 0..batches.len() {
+        let bt = batches[bi]
+        assert(bt.repo_ids.len() <= 100u64)
+        assert(bt.est_bytes <= 1_048_576u64)
+        for ri in 0..bt.repo_ids.len() {
+            assert(repo_shard_id(bt.repo_ids[ri], 64u32) == bt.shard_id)
+        }
+    }
+
+    // 3. End-to-end 600-repo multi-tenant fleet: `SCGF0001` mmap + `fleet.db` SQLite3 + live delta!
+    let dir = p_mk_tmp("reg_fleet")
+    let _ = fs_mkdir_quiet(dir)
+    let fdata = generate_fleet_dataset(600u32, 64u32)
+    let bcgf = "$dir/fleet.bcgf"
+    let fdb = "$dir/fleet.db"
+    assert(save_fleet_binary(bcgf, fdata) is .Ok(_))
+    assert(save_fleet_sqlite(fdb, fdata) is .Ok(true))
+
+    let st = match fleet_status_cold(bcgf) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+    assert(st.total_repos == 600u32)
+    assert(st.num_shards == 64u32)
+
+    let r0 = match fleet_lookup_repo_cold(bcgf, "acme/core-lib-0") {
+        .Ok(.Some(r)) => r, _ => { assert(false); return }
+    }
+    assert(r0.repo_id == "acme/core-lib-0")
+    assert(r0.shard_id == repo_shard_id("acme/core-lib-0", 64u32))
+
+    // Version-skew cross-repo query: query with `v9.9.9` matches normalized `.` def & refs!
+    let defs = match fleet_who_defines_cold(bcgf, "scip-go gomod acme/core-lib-0 v9.9.9 pkg/Api0().") {
+        .Ok(d) => d, .Err(_) => { assert(false); return }
+    }
+    assert(defs.len() == 1u64 && defs[0].repo_id == "acme/core-lib-0")
+    let callers = match fleet_who_calls_cold(bcgf, "scip-go gomod acme/core-lib-0 v9.9.9 pkg/Api0().", 50u64) {
+        .Ok(c) => c, .Err(_) => { assert(false); return }
+    }
+    assert(callers.len() >= 4u64)
+
+    // Cross-repo blast radius for `acme/core-lib-0`
+    let br = match fleet_blast_radius_cold(bcgf, "acme/core-lib-0", 50u64) {
+        .Ok(b) => b, .Err(_) => { assert(false); return }
+    }
+    assert(br.exported_symbols == 10u32)
+    assert(br.affected_repo_count >= 20u32)
+
+    // Verify `fleet.db` passes `PRAGMA integrity_check == "ok"`, apply single-repo delta, re-verify!
+    let db0 = try { bsqlite.Database.open_rw_trusted(fdb)? } catch { _ => { assert(false); return } }
+    let ic0 = try { db0.query_params("PRAGMA integrity_check", [])? } catch { _ => { bsqlite.Database.close(move db0); assert(false); return } }
+    let rc0 = try { db0.query_params("SELECT COUNT(*) FROM repos", [])? } catch { _ => { bsqlite.Database.close(move db0); assert(false); return } }
+    bsqlite.Database.close(move db0)
+    assert(ic0.rows.len() == 1u64)
+    if ic0.rows[0].vals[0] is bsqlite.OwnedVal.Text(bs) { assert(std.text.from_utf8_lossy(bs.view_of()) == "ok") } else { assert(false) }
+    assert(rc0.rows[0].vals[0] is bsqlite.OwnedVal.Int(600i64))
+
+    let svc_id = "acme/service-10"
+    let svc_sh = repo_shard_id(svc_id, 64u32)
+    let upd_repo = FleetRepoRecord {
+        shard_id: svc_sh, repo_id: svc_id.clone(), head_sha: "updated_sha",
+        languages: "go", files_count: 45u32, nodes_count: 460u32, edges_count: 1200u32,
+        scip_covered: 44u32, writer_epoch: 2u32, status: "healthy",
+    }
+    assert(apply_fleet_repo_delta(fdb, upd_repo, [], []) is .Ok(true))
+    let db1 = try { bsqlite.Database.open_rw_trusted(fdb)? } catch { _ => { assert(false); return } }
+    let ic1 = try { db1.query_params("PRAGMA integrity_check", [])? } catch { _ => { bsqlite.Database.close(move db1); assert(false); return } }
+    let chk = try { db1.query_params("SELECT head_sha, writer_epoch FROM repos WHERE shard_id = ? AND repo_id = ?", [bsqlite.OwnedVal.Int(svc_sh.to_i64()), bsqlite.OwnedVal.Text(std.bytes.of_str(svc_id))])? } catch { _ => { bsqlite.Database.close(move db1); assert(false); return } }
+    bsqlite.Database.close(move db1)
+    assert(ic1.rows.len() == 1u64)
+    if ic1.rows[0].vals[0] is bsqlite.OwnedVal.Text(bs1) { assert(std.text.from_utf8_lossy(bs1.view_of()) == "ok") } else { assert(false) }
+    assert(chk.rows.len() == 1u64 && chk.rows[0].vals[1] is bsqlite.OwnedVal.Int(2i64))
+
+    // 4. Duplicate-repo rank backfill + out-of-bounds `repo_idx` filtering + >64KB symbol + corrupt SCGF0001 rejection!
+    let dup_db = "$dir/dup_fleet.db"
+    let dup_bcgf = "$dir/dup_fleet.bcgf"
+    let big_sym_b = std.bytes.Bytes.with_capacity(70000u64)
+    big_sym_b.push_str("scip-go gomod acme/big . pkg/")
+    for _ in 0..6900u64 { big_sym_b.push_str("0123456789") }
+    let big_sym = (bytes_into_str_opt(move big_sym_b) ?? "")
+    assert(big_sym.len() > 65535u64)
+    let big_h = sym_hash256_of_str(big_sym)
+    let f_dup = FleetData {
+        num_shards: 64u32,
+        repos: [
+            FleetRepoRecord { shard_id: 5u32, repo_id: "acme/a", head_sha: "s1", languages: "go", files_count: 1u32, nodes_count: 1u32, edges_count: 0u32, scip_covered: 1u32, writer_epoch: 1u32, status: "healthy" },
+            FleetRepoRecord { shard_id: 10u32, repo_id: "acme/b", head_sha: "s2", languages: "go", files_count: 1u32, nodes_count: 1u32, edges_count: 0u32, scip_covered: 1u32, writer_epoch: 1u32, status: "healthy" },
+            FleetRepoRecord { shard_id: 10u32, repo_id: "acme/b", head_sha: "s2", languages: "go", files_count: 1u32, nodes_count: 1u32, edges_count: 0u32, scip_covered: 1u32, writer_epoch: 1u32, status: "healthy" },
+        ],
+        defs: [
+            FleetDefRecord { repo_idx: 2u32, file_path: "b.go", symbol_norm: big_sym.clone(), symbol_hash: big_h, node_id: "n2", kind: "function" },
+            FleetDefRecord { repo_idx: 99u32, file_path: "bad.go", symbol_norm: big_sym.clone(), symbol_hash: big_h, node_id: "nbad", kind: "function" }, // out-of-bounds ignored!
+        ],
+        refs: [
+            FleetRefRecord { repo_idx: 0u32, file_path: "a.go", symbol_norm: big_sym.clone(), symbol_hash: big_h, edge_kind: "calls", node_id: "n0", occ_count: 1u32, first_line: 3i32 },
+        ],
+    }
+    assert(save_fleet_sqlite(dup_db, f_dup) is .Ok(true))
+    assert(save_fleet_binary(dup_bcgf, f_dup) is .Ok(_))
+    let db_dup = try { bsqlite.Database.open_rw_trusted(dup_db)? } catch { _ => { assert(false); return } }
+    let ic_dup = try { db_dup.query_params("PRAGMA integrity_check", [])? } catch { _ => { bsqlite.Database.close(move db_dup); assert(false); return } }
+    let dc_dup = try { db_dup.query_params("SELECT COUNT(*) FROM symbol_defs", [])? } catch { _ => { bsqlite.Database.close(move db_dup); assert(false); return } }
+    bsqlite.Database.close(move db_dup)
+    assert(ic_dup.rows.len() == 1u64)
+    if ic_dup.rows[0].vals[0] is bsqlite.OwnedVal.Text(bsd) { assert(std.text.from_utf8_lossy(bsd.view_of()) == "ok") } else { assert(false) }
+    assert(dc_dup.rows[0].vals[0] is bsqlite.OwnedVal.Int(1i64))
+    // >64KB symbol query succeeds end-to-end on `SCGF0001`!
+    let big_hits = match fleet_who_defines_cold(dup_bcgf, big_sym) { .Ok(v) => v, .Err(_) => { assert(false); return } }
+    assert(big_hits.len() == 1u64 && big_hits[0].repo_id == "acme/b")
+    // Corrupt SCGF0001 header with inflated `n_repos` MUST return `.Err` without panicking!
+    let bad_path = "$dir/corrupt.bcgf"
+    let bad_b = std.bytes.Bytes.zeroed(128u64)
+    bad_b.copy_from_slice(0u64, b"SCGF0001", 0u64, 8u64)
+    bad_b.put_u32_le(12u64, 999999u32) // bogus n_repos > file size!
+    for off_i in 0..8u64 { bad_b.put_u64_le(56u64 + (off_i * 8u64), 128u64) }
+    let _ = try std.sys.Fs.write_atomic(bad_path, bad_b.view_of())
+    assert(fleet_status_cold(bad_path) is .Err(_))
+
+    let _ = fs_remove_tree_quiet(dir)
+  }
+}
+
+priv fn build_intra_edges(ex: ExtractedFile) -> Vec<CompactEdge> {
+    let edges: Vec<CompactEdge> = []
+    for li in 0..ex.local_edges.len() {
+        let le = ex.local_edges[li]
+        edges.push(CompactEdge { src_idx: le.src_local, dst_idx: le.dst_local, line: le.line, col: 0u16, kind_code: le.kind_code, prov_code: 0u8 })
+    }
+    let nmap: Map<str, u32> = Map.with_capacity<str, u32>(ex.nodes.len() + 8u64)
+    for i in 0..ex.nodes.len() {
+        if ex.nodes[i].kind != "file" && !nmap.contains(ex.nodes[i].name) {
+            nmap.insert(ex.nodes[i].name.clone(), i.to_u32())
+        }
+    }
+    for ui in 0..ex.unresolved.len() {
+        let u = ex.unresolved[ui]
+        match nmap.lookup(u.reference_name) {
+            .Some(di) => edges.push(CompactEdge { src_idx: u.from_local, dst_idx: di, line: u.line.to_i32(), col: u.col, kind_code: u.reference_kind, prov_code: 1u8 })
+            .None => {}
+        }
+    }
+    edges
+}
+
+test "reg/semantic-diff: 28-line TS insert, intra-fn edit & fn delete with 100% exact line/col recovery" {
+    // Construct a real 80-function TypeScript module where each function calls 5 siblings (~400 calls).
+    let base_b = std.bytes.Bytes.with_capacity(16384u64)
+    for i in 0..80u32 {
+        let t1 = (i + 1u32) % 80u32
+        let t2 = (i + 2u32) % 80u32
+        let t3 = (i + 3u32) % 80u32
+        let t4 = (i + 4u32) % 80u32
+        let t5 = (i + 5u32) % 80u32
+        base_b.push_str("export function worker_$i(x: number): number {\n")
+        base_b.push_str("  const a = worker_$t1(x) + worker_$t2(x);\n")
+        base_b.push_str("  const b = worker_$t3(a) + worker_$t4(a) + worker_$t5(x);\n")
+        base_b.push_str("  return a + b;\n")
+        base_b.push_str("}\n")
+    }
+    let base_src = std.bytes.Bytes.into_vec(move base_b)
+
+    // Case 1: Insert EXACTLY 28 lines (comments/license header) at top of file!
+    let shift28_b = std.bytes.Bytes.with_capacity(base_src.len() + 2048u64)
+    for l in 1..29u32 { shift28_b.push_str("// header line $l\n") }
+    shift28_b.push_bytes(base_src.view_of())
+    let shift28_src = std.bytes.Bytes.into_vec(move shift28_b)
+
+    let rel = "src/workers.ts"
+    let ex_old = extract_file_source(rel, "typescript", base_src.view_of())
+    let ex_s28 = extract_file_source(rel, "typescript", shift28_src.view_of())
+    assert(ex_old.nodes.len() == 81u64) // 1 file node + 80 functions
+    assert(ex_s28.nodes.len() == 81u64)
+
+    let old_ce = build_intra_edges(ex_old)
+    let s28_ce = build_intra_edges(ex_s28)
+    assert(old_ce.len() >= 480u64) // 80 contains + 400 calls
+    let old_sem = build_semantic_edges_for_file(rel, ex_old.nodes, old_ce)
+    let s28_sem = build_semantic_edges_for_file(rel, ex_s28.nodes, s28_ce)
+
+    let diff28 = diff_file_semantic(7u32, "acme/ts-app", ex_s28.file, ex_old.nodes, old_sem, ex_s28.nodes, s28_sem, 500u32)
+    // Pure line shift: ZERO node mutations, ZERO edge mutations, ONLY 2 rows (`files` + `file_spans`)!
+    assert(diff28.nodes_insert.is_empty())
+    assert(diff28.nodes_update.is_empty())
+    assert(diff28.nodes_delete_ids.is_empty())
+    assert(diff28.edges_insert.is_empty())
+    assert(diff28.edges_update.is_empty())
+    assert(diff28.edges_delete.is_empty())
+    assert(diff28.unchanged_nodes == 81u32)
+    assert(diff28.unchanged_edges == s28_sem.len().to_u32())
+    assert(diff28.incoming_edges_spared == 500u32)
+    assert(diff28.decoupled_row_mutations == 2u32)
+    assert(diff28.decoupled_total_mutations == 2u32)
+    let sum28 = summarize_semantic_diff(diff28)
+    assert(sum28.legacy_total_mutations > 4000u32)
+    assert(sum28.reduction_factor_x10 >= 20000u32) // > 2,000x reduction!
+
+    // Verify 100% EXACT line/col recovery via `file_spans` for EVERY node & EVERY edge (against raw CompactEdge.line + cols)!
+    for i in 0..ex_old.nodes.len() {
+        let on = ex_old.nodes[i]
+        let nn = ex_s28.nodes[i]
+        assert(on.id == nn.id)
+        let loc = match lookup_span_by_node_id(diff28.span_blob.view_of(), nn.id) {
+            .Some(v) => v
+            .None => { assert(false); return }
+        }
+        assert(loc.start_line == nn.start_line)
+        assert(loc.end_line == nn.end_line)
+        assert(loc.start_col == nn.start_col.to_u16())
+        assert(loc.end_col == nn.end_col.to_u16())
+        if on.kind != "file" {
+            assert(loc.start_line == on.start_line + 28u32)
+            // Enclosing-symbol lookup at shifted callsite line finds this exact function!
+            let hit = match find_enclosing_symbol_in_spans(diff28.span_blob.view_of(), loc.start_line + 1u32) {
+                .Some(h) => h
+                .None => { assert(false); return }
+            }
+            assert(hit.node_id == nn.id)
+        }
+    }
+    // Sort raw `s28_ce` to match `s28_sem` and verify EVERY edge recovers its exact raw `CompactEdge.line` + `col`!
+    let s28_ord: Vec<u32> = Vec.with_capacity<u32>(s28_ce.len())
+    for ei in 0..s28_ce.len() { s28_ord.push(ei.to_u32()) }
+    s28_ord.sort_by { a, b =>
+        let ea = s28_ce[a.to_u64()]; let eb = s28_ce[b.to_u64()]
+        match ex_s28.nodes[ea.src_idx.to_u64()].id.cmp(ex_s28.nodes[eb.src_idx.to_u64()].id) {
+            .Equal => match ex_s28.nodes[ea.dst_idx.to_u64()].id.cmp(ex_s28.nodes[eb.dst_idx.to_u64()].id) {
+                .Equal => match ea.kind_code.cmp(eb.kind_code) {
+                    .Equal => match ea.line.cmp(eb.line) { .Equal => ea.col.cmp(eb.col), o => o }
+                    o => o
+                }
+                o => o
+            }
+            o => o
+        }
+    }
+    assert(old_sem.len() == s28_sem.len())
+    for i in 0..s28_sem.len() {
+        let raw_e = s28_ce[s28_ord[i].to_u64()]
+        let exp_abs = if raw_e.kind_code == 0u8 { ex_s28.nodes[raw_e.dst_idx.to_u64()].start_line.to_i32() } else { raw_e.line }
+        let abs_new = resolve_exact_edge_line(diff28.span_blob.view_of(), s28_sem[i])
+        assert(abs_new == exp_abs)
+        assert(s28_sem[i].col == raw_e.col)
+    }
+    // Verify file-sourced non-`contains` edge (e.g. top-level `imports` at line 7) round-trips without +1 drift!
+    let file_edge_ce: Vec<CompactEdge> = [CompactEdge { src_idx: 0u32, dst_idx: 1u32, line: 7i32, col: 0u16, kind_code: 2u8, prov_code: 0u8 }]
+    let file_sem = build_semantic_edges_for_file(rel, ex_s28.nodes, file_edge_ce)
+    assert(file_sem.len() == 1u64 && file_sem[0].rel_line == 6i32) // 7 - file.start_line(1) = 6
+    assert(resolve_exact_edge_line(diff28.span_blob.view_of(), file_sem[0]) == 7i32)
+
+    // Case 2: Intra-function edit (+5 lines INSIDE `worker_10` only!):
+    // `worker_11..worker_79` shift by +5 -> ZERO mutations!
+    // `worker_10`'s calls shift internally -> IN-PLACE `edges_update` (ZERO PK delete/insert, ZERO index churn)!
+    let intra_b = std.bytes.Bytes.with_capacity(base_src.len() + 512u64)
+    for i in 0..80u32 {
+        let t1 = (i + 1u32) % 80u32; let t2 = (i + 2u32) % 80u32; let t3 = (i + 3u32) % 80u32
+        let t4 = (i + 4u32) % 80u32; let t5 = (i + 5u32) % 80u32
+        intra_b.push_str("export function worker_$i(x: number): number {\n")
+        if i == 10u32 {
+            intra_b.push_str("  // pad 1\n  // pad 2\n  // pad 3\n  // pad 4\n  // pad 5\n")
+        }
+        intra_b.push_str("  const a = worker_$t1(x) + worker_$t2(x);\n")
+        intra_b.push_str("  const b = worker_$t3(a) + worker_$t4(a) + worker_$t5(x);\n")
+        intra_b.push_str("  return a + b;\n")
+        intra_b.push_str("}\n")
+    }
+    let intra_src = std.bytes.Bytes.into_vec(move intra_b)
+    let ex_intra = extract_file_source(rel, "typescript", intra_src.view_of())
+    let intra_sem = build_semantic_edges_for_file(rel, ex_intra.nodes, build_intra_edges(ex_intra))
+    let diff_intra = diff_file_semantic(7u32, "acme/ts-app", ex_intra.file, ex_old.nodes, old_sem, ex_intra.nodes, intra_sem, 500u32)
+    assert(diff_intra.nodes_insert.is_empty() && diff_intra.nodes_update.is_empty() && diff_intra.nodes_delete_ids.is_empty())
+    assert(diff_intra.edges_insert.is_empty() && diff_intra.edges_delete.is_empty())
+    assert(diff_intra.edges_update.len() == 5u64) // ONLY worker_10's 5 shifted calls updated in place!
+    assert(diff_intra.decoupled_total_mutations == 7u32) // 2 (`files` + `file_spans`) + 5 in-place edge updates (0 index writes!)
+
+    // Case 3: Delete `worker_5` -> ONLY 1 node deleted, its 5 outgoing calls cascade cleanly (NOT in `edges_delete`!),
+    // while incoming edges from surviving `worker_0..worker_4` + file `contains` (`6` edges) appear in `edges_delete`!
+    let del_b = std.bytes.Bytes.with_capacity(base_src.len())
+    for i in 0..80u32 {
+        if i == 5u32 { continue }
+        let t1 = (i + 1u32) % 80u32; let t2 = (i + 2u32) % 80u32; let t3 = (i + 3u32) % 80u32
+        let t4 = (i + 4u32) % 80u32; let t5 = (i + 5u32) % 80u32
+        del_b.push_str("export function worker_$i(x: number): number {\n")
+        del_b.push_str("  const a = worker_$t1(x) + worker_$t2(x);\n")
+        del_b.push_str("  const b = worker_$t3(a) + worker_$t4(a) + worker_$t5(x);\n")
+        del_b.push_str("  return a + b;\n")
+        del_b.push_str("}\n")
+    }
+    let del_src = std.bytes.Bytes.into_vec(move del_b)
+    let ex_del = extract_file_source(rel, "typescript", del_src.view_of())
+    let del_sem = build_semantic_edges_for_file(rel, ex_del.nodes, build_intra_edges(ex_del))
+    let diff_del = diff_file_semantic(7u32, "acme/ts-app", ex_del.file, ex_old.nodes, old_sem, ex_del.nodes, del_sem, 500u32)
+    let w5_id = make_node_id(rel, "$rel::worker_5")
+    assert(diff_del.nodes_delete_ids.len() == 1u64 && diff_del.nodes_delete_ids[0] == w5_id)
+    assert(diff_del.nodes_insert.is_empty() && diff_del.nodes_update.is_empty())
+    assert(diff_del.unchanged_nodes == 80u32)
+    // Outgoing edges of `worker_5` cascaded (never duplicated into `edges_delete`); surviving callers' 5 calls + 1 `contains` deleted explicitly!
+    assert(diff_del.edges_delete.len() == 6u64)
+    for di in 0..diff_del.edges_delete.len() {
+        assert(diff_del.edges_delete[di].src_id != w5_id)
+        assert(diff_del.edges_delete[di].dst_id == w5_id)
+    }
+    // 2 (`files`+`file_spans`) + 3 (`worker_5` del + 2 idx) + 10 (5 cascaded outgoing edges × 2) + 12 (6 explicit `edges_delete` × 2) = 27!
+    assert(diff_del.decoupled_total_mutations == 27u32)
+}
+
+priv fn test_pb_read_varint(buf: [u8], pos: u64) -> (u64, u64) {
+    let v: u64 = 0u64
+    let sh: u64 = 0u64
+    let p = pos
+    while p < buf.len() {
+        let b = buf[p]
+        p += 1u64
+        v = v | ((b & 0x7fu8).to_u64() << sh)
+        if (b & 0x80u8) == 0u8 { break }
+        sh += 7u64
+    }
+    (v, p)
+}
+
+priv fn test_pb_decode_list_value(buf: [u8], start: u64, end: u64) -> Vec<str> {
+    let vals: Vec<str> = []
+    let p = start
+    while p < end {
+        let (tag, p1) = test_pb_read_varint(buf, p)
+        assert(tag == 0x0au64) // ListValue.values (field 1, wire 2)
+        let (vlen, p2) = test_pb_read_varint(buf, p1)
+        let vend = p2 + vlen
+        assert(vend <= end)
+        let (vtag, vp1) = test_pb_read_varint(buf, p2)
+        let vfno = (vtag >> 3u64).to_u32()
+        let vwt = (vtag & 7u64).to_u32()
+        if vfno == 3u32 && vwt == 2u32 {
+            let (slen, vp2) = test_pb_read_varint(buf, vp1)
+            vals.push(std.text.from_utf8_lossy(buf[vp2..(vp2 + slen)]))
+        } else if vfno == 4u32 && vwt == 0u32 {
+            let (bv, _) = test_pb_read_varint(buf, vp1)
+            vals.push(if bv != 0u64 { "true" } else { "false" })
+        } else {
+            vals.push("<other>")
+        }
+        p = vend
+    }
+    vals
+}
+
+test "reg/spanner-wire: BatchWriteRequest wire walk (all op types, KeySet, neg rel_line, FS01 b64 & phased graph)" {
+  provide { std.tasks.PoolTasks } {
+    let f_rec = FileRecord { path: "src/a.ts", content_hash: "h1", language: "typescript", size: 50u64, node_count: 2u32, scip_doc_hash: "", mtime_ns: 1735000000000000u64 }
+    let id_file = make_node_id("src/a.ts", "src/a.ts")
+    let id_run = make_node_id("src/a.ts", "src/a.ts::run")
+    let id_old = make_node_id("src/a.ts", "src/a.ts::old_fn")
+    let id_upd = make_node_id("src/a.ts", "src/a.ts::upd_fn")
+    let nd0 = GraphNode {
+        id: id_file.clone(), kind: "file", name: "a.ts", qualified_name: "src/a.ts",
+        file_path: "src/a.ts", language: "typescript", start_line: 1u32, end_line: 20u32, start_col: 0u32, end_col: 0u32,
+        docstring: "", signature: "", return_type: "", visibility: "public", is_exported: true, is_async: false,
+    }
+    let nd1 = GraphNode {
+        id: id_run.clone(), kind: "function", name: "run", qualified_name: "src/a.ts::run",
+        file_path: "src/a.ts", language: "typescript", start_line: 5u32, end_line: 12u32, start_col: 0u32, end_col: 1u32,
+        docstring: "runs", signature: "export function run()", return_type: "", visibility: "public", is_exported: true, is_async: false,
+    }
+    let nd_upd_before = GraphNode {
+        id: id_upd.clone(), kind: "function", name: "upd_fn", qualified_name: "src/a.ts::upd_fn",
+        file_path: "src/a.ts", language: "typescript", start_line: 14u32, end_line: 18u32, start_col: 0u32, end_col: 1u32,
+        docstring: "v1", signature: "function upd_fn()", return_type: "", visibility: "private", is_exported: false, is_async: false,
+    }
+    let nd_upd_after = GraphNode {
+        id: id_upd.clone(), kind: "function", name: "upd_fn", qualified_name: "src/a.ts::upd_fn",
+        file_path: "src/a.ts", language: "typescript", start_line: 14u32, end_line: 18u32, start_col: 0u32, end_col: 1u32,
+        docstring: "v2", signature: "function upd_fn(x: number)", return_type: "", visibility: "public", is_exported: true, is_async: false,
+    }
+    let nd_del = GraphNode {
+        id: id_old.clone(), kind: "function", name: "old_fn", qualified_name: "src/a.ts::old_fn",
+        file_path: "src/a.ts", language: "typescript", start_line: 19u32, end_line: 20u32, start_col: 0u32, end_col: 1u32,
+        docstring: "", signature: "function old_fn()", return_type: "", visibility: "private", is_exported: false, is_async: false,
+    }
+    // Exercise ALL op paths: `files`+`file_spans` (op=3), `nodes` insert/update/delete, `edges` insert/update(neg rel_line!)/delete!
+    let old_edges: Vec<SemanticEdge> = [
+        SemanticEdge { src_id: id_upd.clone(), dst_id: id_old.clone(), kind_code: 1u8, occ_ordinal: 0u32, rel_line: 2i32, col: 4u16, prov_code: 1u8 },
+        SemanticEdge { src_id: id_upd.clone(), dst_id: id_file.clone(), kind_code: 1u8, occ_ordinal: 0u32, rel_line: 1i32, col: 2u16, prov_code: 1u8 },
+    ]
+    let new_edges: Vec<SemanticEdge> = [
+        SemanticEdge { src_id: id_run.clone(), dst_id: id_upd.clone(), kind_code: 1u8, occ_ordinal: 0u32, rel_line: 3i32, col: 4u16, prov_code: 1u8 },
+        // Negative `rel_line = -2` exercises negative decimal i64 wire encoding!
+        SemanticEdge { src_id: id_upd.clone(), dst_id: id_file.clone(), kind_code: 1u8, occ_ordinal: 0u32, rel_line: -2i32, col: 2u16, prov_code: 1u8 },
+    ]
+    let diff = diff_file_semantic(
+        3u32, "acme/w", f_rec,
+        [nd0.clone(), nd_upd_before, nd_del], old_edges,
+        [nd0.clone(), nd1.clone(), nd_upd_after], new_edges,
+        0u32,
+    )
+    let proto = encode_semantic_diff_batch_write("projects/p/instances/i/databases/d/sessions/s1", diff, 1735000000000i64)
+    let frame = wrap_grpc_frame(proto.view_of())
+    assert(frame.len() == proto.len() + 5u64 && frame[0] == 0u8)
+    let be_len = (frame[1].to_u32() << 24u32) | (frame[2].to_u32() << 16u32) | (frame[3].to_u32() << 8u32) | frame[4].to_u32()
+    assert(be_len.to_u64() == proto.len())
+
+    // Parse the full `BatchWriteRequest` protobuf wire tree, decoding EVERY `ListValue` & `KeySet`!
+    let p: u64 = 0u64
+    let seen_session = ""
+    let mut_ops: Vec<(u32, str, u32)> = [] // (op_field, table, col_count or key_arity)
+    let saw_neg2 = false
+    let saw_fs01_b64 = false
+    let saw_files_ts = false
+    while p < proto.len() {
+        let (tag, p1) = test_pb_read_varint(proto.view_of(), p)
+        let fno = (tag >> 3u64).to_u32()
+        assert((tag & 7u64) == 2u64)
+        let (mlen, p2) = test_pb_read_varint(proto.view_of(), p1)
+        let end = p2 + mlen
+        assert(end <= proto.len())
+        if fno == 1u32 {
+            seen_session = std.text.from_utf8_lossy(proto[p2..end])
+        } else if fno == 4u32 {
+            let gp = p2
+            while gp < end {
+                let (gtag, gp1) = test_pb_read_varint(proto.view_of(), gp)
+                assert(gtag == 0x0au64)
+                let (glen, gp2) = test_pb_read_varint(proto.view_of(), gp1)
+                let gend = gp2 + glen
+                let (mtag, mp1) = test_pb_read_varint(proto.view_of(), gp2)
+                let op = (mtag >> 3u64).to_u32()
+                let (oplen, mp2) = test_pb_read_varint(proto.view_of(), mp1)
+                let opend = mp2 + oplen
+                assert(opend == gend)
+                let tbl = ""
+                let col_cnt: u32 = 0u32
+                let key_arity: u32 = 0u32
+                let row_cnt: u32 = 0u32
+                let wp = mp2
+                while wp < opend {
+                    let (wtag, wp1) = test_pb_read_varint(proto.view_of(), wp)
+                    let wf = (wtag >> 3u64).to_u32()
+                    let (wlen, wp2) = test_pb_read_varint(proto.view_of(), wp1)
+                    let wend = wp2 + wlen
+                    if wf == 1u32 {
+                        tbl = std.text.from_utf8_lossy(proto[wp2..wend])
+                    } else if wf == 2u32 && op == 5u32 {
+                        // Delete.key_set (field 2) -> KeySet.keys (field 1 repeated ListValue)
+                        let kp = wp2
+                        while kp < wend {
+                            let (ktag, kp1) = test_pb_read_varint(proto.view_of(), kp)
+                            assert(ktag == 0x0au64)
+                            let (klen, kp2) = test_pb_read_varint(proto.view_of(), kp1)
+                            let kv = test_pb_decode_list_value(proto.view_of(), kp2, kp2 + klen)
+                            key_arity = kv.len().to_u32()
+                            row_cnt += 1u32
+                            kp = kp2 + klen
+                        }
+                    } else if wf == 2u32 {
+                        col_cnt += 1u32
+                    } else if wf == 3u32 {
+                        let rv = test_pb_decode_list_value(proto.view_of(), wp2, wend)
+                        assert(rv.len().to_u32() == col_cnt) // exact value count == column count!
+                        row_cnt += 1u32
+                        if tbl == "files" {
+                            // cols: shard_id, repo_id, path, content_hash, language, size, node_count, modified_at, indexed_at
+                            if rv[7] == "1735000000" && rv[8] == "1735000000000" { saw_files_ts = true }
+                        } else if tbl == "file_spans" {
+                            // span_count read from FS01 header (3 nodes in diff, even though f_rec.node_count was 2!)
+                            assert(rv[3] == "3")
+                            if rv[4].starts_with("RlMwMQ") { saw_fs01_b64 = true }
+                        } else if tbl == "edges" && op == 2u32 {
+                            if rv[6] == "-2" { saw_neg2 = true }
+                        }
+                    }
+                    wp = wend
+                }
+                assert(row_cnt >= 1u32)
+                mut_ops.push((op, tbl, if op == 5u32 { key_arity } else { col_cnt }))
+                gp = gend
+            }
+        }
+        p = end
+    }
+    assert(seen_session == "projects/p/instances/i/databases/d/sessions/s1")
+    assert(mut_ops.len() == 8u64)
+    assert(mut_ops[0].0 == 3u32 && mut_ops[0].1 == "files" && mut_ops[0].2 == 9u32)
+    assert(mut_ops[1].0 == 3u32 && mut_ops[1].1 == "file_spans" && mut_ops[1].2 == 6u32)
+    assert(mut_ops[2].0 == 5u32 && mut_ops[2].1 == "nodes" && mut_ops[2].2 == 3u32) // PK arity = 3!
+    assert(mut_ops[3].0 == 1u32 && mut_ops[3].1 == "nodes" && mut_ops[3].2 == 14u32)
+    assert(mut_ops[4].0 == 2u32 && mut_ops[4].1 == "nodes" && mut_ops[4].2 == 14u32)
+    assert(mut_ops[5].0 == 5u32 && mut_ops[5].1 == "edges" && mut_ops[5].2 == 6u32) // PK arity = 6!
+    assert(mut_ops[6].0 == 1u32 && mut_ops[6].1 == "edges" && mut_ops[6].2 == 10u32)
+    assert(mut_ops[7].0 == 2u32 && mut_ops[7].1 == "edges" && mut_ops[7].2 == 9u32)
+    assert(saw_files_ts && saw_neg2 && saw_fs01_b64)
+
+    // Phased parallel graph encoder with duplicate `init()` node ID:
+    // - Phase 1 must emit ONLY `files`, `file_spans`, `nodes` (with duplicate `init()` deduplicated -> 3 nodes, NOT 4!)
+    // - Phase 2 must emit ONLY `edges`, merging both `init()` nodes into ONE canonical `src_id` with `occ_ordinal = 0, 1`!
+    let id_init = make_node_id("src/a.ts", "src/a.ts::init")
+    let nd_init1 = GraphNode {
+        id: id_init.clone(), kind: "function", name: "init", qualified_name: "src/a.ts::init",
+        file_path: "src/a.ts", language: "typescript", start_line: 13u32, end_line: 15u32, start_col: 0u32, end_col: 1u32,
+        docstring: "", signature: "function init()", return_type: "", visibility: "private", is_exported: false, is_async: false,
+    }
+    let nd_init2 = GraphNode {
+        id: id_init.clone(), kind: "function", name: "init", qualified_name: "src/a.ts::init",
+        file_path: "src/a.ts", language: "typescript", start_line: 16u32, end_line: 19u32, start_col: 0u32, end_col: 1u32,
+        docstring: "", signature: "function init()", return_type: "", visibility: "private", is_exported: false, is_async: false,
+    }
+    let g = CodeGraphData {
+        root: "/tmp/w", files: [f_rec], nodes: [nd0, nd1, nd_init1, nd_init2],
+        edges: [
+            CompactEdge { src_idx: 0u32, dst_idx: 1u32, line: 5i32, col: 0u16, kind_code: 0u8, prov_code: 0u8 },
+            CompactEdge { src_idx: 1u32, dst_idx: 1u32, line: 8i32, col: 4u16, kind_code: 1u8, prov_code: 1u8 },
+            CompactEdge { src_idx: 1u32, dst_idx: 1u32, line: 10i32, col: 6u16, kind_code: 1u8, prov_code: 1u8 },
+            // Two calls to `run` from duplicate `init` indices `2` & `3` -> MUST share canonical `src_id` & get occ_ordinal 0 and 1!
+            CompactEdge { src_idx: 2u32, dst_idx: 1u32, line: 14i32, col: 2u16, kind_code: 1u8, prov_code: 1u8 },
+            CompactEdge { src_idx: 3u32, dst_idx: 1u32, line: 17i32, col: 2u16, kind_code: 1u8, prov_code: 1u8 },
+        ],
+        unresolved_count: 0u32, segments: [], scip_defs: [], scip_ext_refs: [],
+        scip_covered_files: 0u32, scip_edges: 0u32, heuristic_edges: 0u32, scip_corpus_hash: "",
+    }
+    let phased = encode_graph_batch_write_parallel("projects/p/instances/i/databases/d/sessions/s1", "acme/w", 3u32, g, 500u32, 1735000000000i64)
+    assert(phased.stats.file_spans_rows == 1u64)
+    assert(phased.stats.total_rows == 10u64) // 1 file + 1 file_spans + 3 canonical nodes (NOT 4!) + 5 edges!
+    assert(phased.phase1_base_frames.len() == 1u64 && phased.phase2_edge_frames.len() == 1u64)
+
+    // Wire-walk Phase 1 frame: assert ONLY `files`/`file_spans`/`nodes`, 3 deduped `nodes` rows, ZERO `edges`!
+    let p1f = phased.phase1_base_frames[0]
+    let p1_body = p1f[5..p1f.len()]
+    let p1_nodes_rows: u32 = 0u32
+    let p1_saw_files = false
+    let p1_saw_fspans = false
+    let q: u64 = 0u64
+    while q < p1_body.len() {
+        let (tag, q1) = test_pb_read_varint(p1_body, q)
+        let fno = (tag >> 3u64).to_u32()
+        let (mlen, q2) = test_pb_read_varint(p1_body, q1)
+        let end = q2 + mlen
+        if fno == 4u32 {
+            let gp = q2
+            while gp < end {
+                let (_, gp1) = test_pb_read_varint(p1_body, gp)
+                let (glen, gp2) = test_pb_read_varint(p1_body, gp1)
+                let (_, mp1) = test_pb_read_varint(p1_body, gp2)
+                let (oplen, mp2) = test_pb_read_varint(p1_body, mp1)
+                let wp = mp2
+                let tbl = ""
+                let rows_t: u32 = 0u32
+                while wp < mp2 + oplen {
+                    let (wtag, wp1) = test_pb_read_varint(p1_body, wp)
+                    let wf = (wtag >> 3u64).to_u32()
+                    let (wlen, wp2) = test_pb_read_varint(p1_body, wp1)
+                    if wf == 1u32 { tbl = std.text.from_utf8_lossy(p1_body[wp2..(wp2 + wlen)]) }
+                    else if wf == 3u32 { rows_t += 1u32 }
+                    wp = wp2 + wlen
+                }
+                assert(tbl != "edges")
+                if tbl == "files" { p1_saw_files = true }
+                if tbl == "file_spans" { p1_saw_fspans = true }
+                if tbl == "nodes" { p1_nodes_rows += rows_t }
+                gp = gp2 + glen
+            }
+        }
+        q = end
+    }
+    assert(p1_saw_files && p1_saw_fspans && p1_nodes_rows == 3u32)
+
+    // Wire-walk Phase 2 frame: assert ONLY `edges`, AND both `(run->run)` and `(init->run)` get `occ_ordinal = 0, 1`!
+    let p2f = phased.phase2_edge_frames[0]
+    let p2_body = p2f[5..p2f.len()]
+    let run_ords: Vec<str> = []
+    let init_ords: Vec<str> = []
+    let q2p: u64 = 0u64
+    while q2p < p2_body.len() {
+        let (tag, q1) = test_pb_read_varint(p2_body, q2p)
+        let fno = (tag >> 3u64).to_u32()
+        let (mlen, q2) = test_pb_read_varint(p2_body, q1)
+        let end = q2 + mlen
+        if fno == 4u32 {
+            let gp = q2
+            while gp < end {
+                let (_, gp1) = test_pb_read_varint(p2_body, gp)
+                let (glen, gp2) = test_pb_read_varint(p2_body, gp1)
+                let (_, mp1) = test_pb_read_varint(p2_body, gp2)
+                let (oplen, mp2) = test_pb_read_varint(p2_body, mp1)
+                let wp = mp2
+                let tbl = ""
+                while wp < mp2 + oplen {
+                    let (wtag, wp1) = test_pb_read_varint(p2_body, wp)
+                    let wf = (wtag >> 3u64).to_u32()
+                    let (wlen, wp2) = test_pb_read_varint(p2_body, wp1)
+                    if wf == 1u32 { tbl = std.text.from_utf8_lossy(p2_body[wp2..(wp2 + wlen)]) }
+                    else if wf == 3u32 {
+                        let rv = test_pb_decode_list_value(p2_body, wp2, wp2 + wlen)
+                        assert(rv.len() == 10u64)
+                        if rv[2] == id_run && rv[3] == id_run && rv[4] == "calls" { run_ords.push(rv[5].clone()) }
+                        if rv[2] == id_init && rv[3] == id_run && rv[4] == "calls" { init_ords.push(rv[5].clone()) }
+                    }
+                    wp = wp2 + wlen
+                }
+                assert(tbl == "edges")
+                gp = gp2 + glen
+            }
+        }
+        q2p = end
+    }
+    assert(run_ords.len() == 2u64 && run_ords[0] == "0" && run_ords[1] == "1")
+    assert(init_ords.len() == 2u64 && init_ords[0] == "0" && init_ords[1] == "1")
+  }
+}
+
+test "reg/fleet-wire: 450-separate-repo 12-worker shard-local phased BatchWriteRequest & edge-case dedup" {
+  provide { std.tasks.PoolTasks } {
+    // 450 repos across 16 shards produces >2,500 rows -> exercises the 12-worker parallel path!
+    let fleet = generate_fleet_dataset(450u32, 16u32)
+    let phased = encode_fleet_batch_write_parallel(
+        "projects/p/instances/i/databases/fleet-db-0/sessions/s1",
+        fleet,
+        100u32,
+        "2026-12-29T22:40:00Z",
+    )
+    assert(phased.stats.num_repos == 450u32 && phased.stats.num_shards == 16u32)
+    assert(phased.stats.repos_rows == 450u64)
+    assert(phased.stats.total_rows > 2000u64)
+    assert(phased.stats.symbol_defs_rows > 0u64 && phased.stats.symbol_refs_rows > 0u64)
+    assert(phased.stats.cross_shard_groups == 0u32)
+
+    // Wire-walk EVERY Phase 1 frame: verify exact 5B gRPC length, ONLY `repos` (10 cols), unique PK, strictly 1 shard/group!
+    let seen_repos: Set<str> = Set.new()
+    for fi in 0..phased.phase1_repo_frames.len() {
+        let fr = phased.phase1_repo_frames[fi]
+        assert(fr.len() > 5u64 && fr[0] == 0u8)
+        let be_len = (fr[1].to_u32() << 24u32) | (fr[2].to_u32() << 16u32) | (fr[3].to_u32() << 8u32) | fr[4].to_u32()
+        assert(be_len.to_u64() + 5u64 == fr.len())
+        let body = fr[5..fr.len()]
+        let p: u64 = 0u64
+        while p < body.len() {
+            let (tag, p1) = test_pb_read_varint(body, p)
+            let fno = (tag >> 3u64).to_u32()
+            let (mlen, p2) = test_pb_read_varint(body, p1)
+            let end = p2 + mlen
+            if fno == 4u32 {
+                let grp_shard = ""
+                let gp = p2
+                while gp < end {
+                    let (_, gp1) = test_pb_read_varint(body, gp)
+                    let (glen, gp2) = test_pb_read_varint(body, gp1)
+                    let (_, mp1) = test_pb_read_varint(body, gp2)
+                    let (oplen, mp2) = test_pb_read_varint(body, mp1)
+                    let wp = mp2
+                    let tbl = ""
+                    while wp < mp2 + oplen {
+                        let (wtag, wp1) = test_pb_read_varint(body, wp)
+                        let wf = (wtag >> 3u64).to_u32()
+                        let (wlen, wp2) = test_pb_read_varint(body, wp1)
+                        if wf == 1u32 { tbl = std.text.from_utf8_lossy(body[wp2..(wp2 + wlen)]) }
+                        else if wf == 3u32 {
+                            let rv = test_pb_decode_list_value(body, wp2, wp2 + wlen)
+                            assert(rv.len() == 10u64)
+                            if grp_shard.is_empty() { grp_shard = rv[0].clone() }
+                            else { assert(rv[0] == grp_shard) } // strictly single-shard MutationGroup!
+                            let pk = "${rv[0]}\0${rv[1]}"
+                            assert(!seen_repos.contains(pk))
+                            seen_repos.insert(pk)
+                        }
+                        wp = wp2 + wlen
+                    }
+                    assert(tbl == "repos")
+                    gp = gp2 + glen
+                }
+            }
+            p = end
+        }
+    }
+    assert(seen_repos.len() == 450u64)
+
+    // Wire-walk EVERY Phase 2 frame: ONLY `symbol_defs` (8 cols) & `symbol_refs` (9 cols), unique PKs, 44-char b64, 1 shard/group!
+    let seen_defs: Set<str> = Set.new()
+    let seen_refs: Set<str> = Set.new()
+    for fi in 0..phased.phase2_symbol_frames.len() {
+        let fr = phased.phase2_symbol_frames[fi]
+        assert(fr.len() > 5u64 && fr[0] == 0u8)
+        let be_len = (fr[1].to_u32() << 24u32) | (fr[2].to_u32() << 16u32) | (fr[3].to_u32() << 8u32) | fr[4].to_u32()
+        assert(be_len.to_u64() + 5u64 == fr.len())
+        let body = fr[5..fr.len()]
+        let p: u64 = 0u64
+        while p < body.len() {
+            let (tag, p1) = test_pb_read_varint(body, p)
+            let fno = (tag >> 3u64).to_u32()
+            let (mlen, p2) = test_pb_read_varint(body, p1)
+            let end = p2 + mlen
+            if fno == 4u32 {
+                let grp_shard = ""
+                let gp = p2
+                while gp < end {
+                    let (_, gp1) = test_pb_read_varint(body, gp)
+                    let (glen, gp2) = test_pb_read_varint(body, gp1)
+                    let (_, mp1) = test_pb_read_varint(body, gp2)
+                    let (oplen, mp2) = test_pb_read_varint(body, mp1)
+                    let wp = mp2
+                    let tbl = ""
+                    while wp < mp2 + oplen {
+                        let (wtag, wp1) = test_pb_read_varint(body, wp)
+                        let wf = (wtag >> 3u64).to_u32()
+                        let (wlen, wp2) = test_pb_read_varint(body, wp1)
+                        if wf == 1u32 { tbl = std.text.from_utf8_lossy(body[wp2..(wp2 + wlen)]) }
+                        else if wf == 3u32 {
+                            let rv = test_pb_decode_list_value(body, wp2, wp2 + wlen)
+                            assert(rv[3].len() == 44u64) // base64(32 bytes) == 44 chars!
+                            if grp_shard.is_empty() { grp_shard = rv[0].clone() }
+                            else { assert(rv[0] == grp_shard) } // strictly single-shard MutationGroup!
+                            if tbl == "symbol_defs" {
+                                assert(rv.len() == 8u64)
+                                let pk = "${rv[0]}\0${rv[1]}\0${rv[2]}\0${rv[3]}"
+                                assert(!seen_defs.contains(pk))
+                                seen_defs.insert(pk)
+                            } else if tbl == "symbol_refs" {
+                                assert(rv.len() == 9u64)
+                                let pk = "${rv[0]}\0${rv[1]}\0${rv[2]}\0${rv[3]}\0${rv[4]}"
+                                assert(!seen_refs.contains(pk))
+                                seen_refs.insert(pk)
+                            } else { assert(false) }
+                        }
+                        wp = wp2 + wlen
+                    }
+                    gp = gp2 + glen
+                }
+            }
+            p = end
+        }
+    }
+    assert(seen_defs.len() == phased.stats.symbol_defs_rows && seen_refs.len() == phased.stats.symbol_refs_rows)
+
+    // Edge cases: `shard_id >= num_shards` (5 and 21 with num_shards=16 must NOT alias!),
+    // duplicate repo dedup, out-of-bounds `repo_idx`, and full 256-bit `(w0,w1,w2,w3)` dedup!
+    let h_a = SymHash256 { w0: 1u64, w1: 2u64, w2: 3u64, w3: 4u64 }
+    let h_b = SymHash256 { w0: 1u64, w1: 2u64, w2: 3u64, w3: 5u64 } // differs ONLY in w3!
+    let edge_fleet = FleetData {
+        num_shards: 16u32,
+        repos: [
+            FleetRepoRecord { shard_id: 5u32, repo_id: "acme/same", head_sha: "s1", languages: "go", files_count: 1u32, nodes_count: 1u32, edges_count: 0u32, scip_covered: 1u32, writer_epoch: 1u32, status: "healthy" },
+            FleetRepoRecord { shard_id: 5u32, repo_id: "acme/same", head_sha: "s1", languages: "go", files_count: 1u32, nodes_count: 1u32, edges_count: 0u32, scip_covered: 1u32, writer_epoch: 1u32, status: "healthy" }, // dup!
+            FleetRepoRecord { shard_id: 21u32, repo_id: "acme/same", head_sha: "s2", languages: "go", files_count: 1u32, nodes_count: 1u32, edges_count: 0u32, scip_covered: 1u32, writer_epoch: 1u32, status: "healthy" }, // shard 21 != 5!
+        ],
+        defs: [
+            FleetDefRecord { repo_idx: 0u32, file_path: "a.go", symbol_norm: "sA", symbol_hash: h_a, node_id: "n1", kind: "function" },
+            FleetDefRecord { repo_idx: 0u32, file_path: "a.go", symbol_norm: "sB", symbol_hash: h_b, node_id: "n2", kind: "function" }, // must NOT collide with h_a!
+            FleetDefRecord { repo_idx: 2u32, file_path: "a.go", symbol_norm: "sA", symbol_hash: h_a, node_id: "n3", kind: "function" },
+            FleetDefRecord { repo_idx: 99u32, file_path: "bad.go", symbol_norm: "sBad", symbol_hash: h_a, node_id: "nb", kind: "function" }, // OOB ignored!
+        ],
+        refs: [
+            FleetRefRecord { repo_idx: 0u32, file_path: "a.go", symbol_norm: "sA", symbol_hash: h_a, edge_kind: "calls", node_id: "n1", occ_count: 1u32, first_line: 2i32 },
+            FleetRefRecord { repo_idx: 0u32, file_path: "a.go", symbol_norm: "sB", symbol_hash: h_b, edge_kind: "calls", node_id: "n2", occ_count: 1u32, first_line: 3i32 },
+            FleetRefRecord { repo_idx: 99u32, file_path: "bad.go", symbol_norm: "sBad", symbol_hash: h_a, edge_kind: "calls", node_id: "nb", occ_count: 1u32, first_line: 1i32 },
+        ],
+    }
+    let ep = encode_fleet_batch_write_parallel("projects/p/instances/i/databases/d/sessions/s1", edge_fleet, 100u32, "2026-12-29T22:40:00Z")
+    assert(ep.stats.num_shards == 22u32) // auto-expanded above max_shard_id=21!
+    assert(ep.stats.repos_rows == 2u64)  // shard 5 deduped + shard 21 preserved!
+    assert(ep.stats.symbol_defs_rows == 3u64) // h_a & h_b both kept + shard 21 kept, OOB ignored!
+    assert(ep.stats.symbol_refs_rows == 2u64) // h_a & h_b both kept, OOB ignored!
+  }
+}
+
+test "reg/compiler-abi-roaring-csr: ABI early-cutoff, Roaring multi-hop blast radius & CSR graph" {
+    // 1. ABI early-cutoff: 28-line insert + body edit + private helper change -> ABI UNCHANGED!
+    let src_v1 = "export function approve(id: string): Invoice {\n  return load(id);\n}\nfunction load(id: string): Invoice {\n  return { id };\n}\n"
+    let src_v2_body = "// pad 1\n// pad 2\n// pad 3\nexport function approve(id: string): Invoice {\n  const x = load(id);\n  return x;\n}\nfunction load(id: string): Invoice {\n  return { id };\n}\nfunction privateHelper(): void {}\n"
+    let src_v3_abi = "export function approve(id: string): ApprovedInvoice {\n  return load(id);\n}\nfunction load(id: string): ApprovedInvoice {\n  return { id };\n}\n"
+    let ex1 = extract_file_source("src/billing.ts", "typescript", std.bytes.of_str(src_v1).view_of())
+    let ex2 = extract_file_source("src/billing.ts", "typescript", std.bytes.of_str(src_v2_body).view_of())
+    let ex3 = extract_file_source("src/billing.ts", "typescript", std.bytes.of_str(src_v3_abi).view_of())
+
+    let c12 = check_abi_early_cutoff(ex1.nodes, ex1.imports, ex2.nodes, ex2.imports)
+    assert(!c12.abi_changed && c12.downstream_recheck_skipped)
+    assert(c12.exported_before == 1u32 && c12.exported_after == 1u32)
+
+    let c13 = check_abi_early_cutoff(ex1.nodes, ex1.imports, ex3.nodes, ex3.imports)
+    assert(c13.abi_changed && !c13.downstream_recheck_skipped)
+
+    // 2. `pkg/bitmap` Roaring multi-hop transitive blast radius across separate repos:
+    //    core-lib-0 -> platform-0 -> service-0 -> service-1 (3-hop chain!)
+    let h_core = sym_hash256_of_str("scip-go gomod acme/core . pkg/Core().")
+    let h_plat = sym_hash256_of_str("scip-go gomod acme/plat . pkg/Plat().")
+    let h_svc0 = sym_hash256_of_str("scip-go gomod acme/svc0 . pkg/Svc0().")
+    let chain_fleet = FleetData {
+        num_shards: 8u32,
+        repos: [
+            FleetRepoRecord { shard_id: 0u32, repo_id: "acme/core", head_sha: "a", languages: "go", files_count: 1u32, nodes_count: 1u32, edges_count: 0u32, scip_covered: 1u32, writer_epoch: 1u32, status: "healthy" },
+            FleetRepoRecord { shard_id: 1u32, repo_id: "acme/plat", head_sha: "b", languages: "go", files_count: 1u32, nodes_count: 1u32, edges_count: 0u32, scip_covered: 1u32, writer_epoch: 1u32, status: "healthy" },
+            FleetRepoRecord { shard_id: 2u32, repo_id: "acme/svc0", head_sha: "c", languages: "go", files_count: 1u32, nodes_count: 1u32, edges_count: 0u32, scip_covered: 1u32, writer_epoch: 1u32, status: "healthy" },
+            FleetRepoRecord { shard_id: 3u32, repo_id: "acme/svc1", head_sha: "d", languages: "go", files_count: 1u32, nodes_count: 1u32, edges_count: 0u32, scip_covered: 1u32, writer_epoch: 1u32, status: "healthy" },
+        ],
+        defs: [
+            FleetDefRecord { repo_idx: 0u32, file_path: "c.go", symbol_norm: "core", symbol_hash: h_core, node_id: "n0", kind: "function" },
+            FleetDefRecord { repo_idx: 1u32, file_path: "p.go", symbol_norm: "plat", symbol_hash: h_plat, node_id: "n1", kind: "function" },
+            FleetDefRecord { repo_idx: 2u32, file_path: "s0.go", symbol_norm: "svc0", symbol_hash: h_svc0, node_id: "n2", kind: "function" },
+        ],
+        refs: [
+            FleetRefRecord { repo_idx: 1u32, file_path: "p.go", symbol_norm: "core", symbol_hash: h_core, edge_kind: "calls", node_id: "n1", occ_count: 1u32, first_line: 2i32 },
+            FleetRefRecord { repo_idx: 2u32, file_path: "s0.go", symbol_norm: "plat", symbol_hash: h_plat, edge_kind: "calls", node_id: "n2", occ_count: 1u32, first_line: 2i32 },
+            FleetRefRecord { repo_idx: 3u32, file_path: "s1.go", symbol_norm: "svc0", symbol_hash: h_svc0, edge_kind: "calls", node_id: "n3", occ_count: 1u32, first_line: 2i32 },
+        ],
+    }
+    let ridx = build_roaring_fleet_index(chain_fleet)
+    let br_cutoff = match roaring_transitive_blast_radius(ridx, "acme/core", 8u32, false) {
+        .Some(v) => v, .None => { assert(false); return }
+    }
+    assert(br_cutoff.hop1_repos == 1u32 && br_cutoff.transitive_repos == 3u32 && br_cutoff.hops_run == 3u32)
+    assert(br_cutoff.abi_early_cutoff_rebuilds == 0u32) // ABI unchanged -> 0 rebuilds!
+
+    let br_changed = match roaring_transitive_blast_radius(ridx, "acme/core", 8u32, true) {
+        .Some(v) => v, .None => { assert(false); return }
+    }
+    assert(br_changed.abi_early_cutoff_rebuilds == 3u32) // ABI changed -> all 3 transitive dependents scheduled!
+
+    // 3. `pkg/graph` CsrDiGraph summary
+    let g_csr = CodeGraphData {
+        root: "/tmp/csr", files: [],
+        nodes: [
+            GraphNode { id: "a", kind: "function", name: "a", qualified_name: "f::a", file_path: "f", language: "ts", start_line: 1u32, end_line: 2u32, start_col: 0u32, end_col: 0u32, docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "" },
+            GraphNode { id: "b", kind: "function", name: "b", qualified_name: "f::b", file_path: "f", language: "ts", start_line: 3u32, end_line: 4u32, start_col: 0u32, end_col: 0u32, docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "" },
+            GraphNode { id: "hub", kind: "function", name: "hub", qualified_name: "f::hub", file_path: "f", language: "ts", start_line: 5u32, end_line: 6u32, start_col: 0u32, end_col: 0u32, docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "" },
+        ],
+        edges: [
+            CompactEdge { src_idx: 0u32, dst_idx: 2u32, line: 2i32, col: 0u16, kind_code: 1u8, prov_code: 1u8 },
+            CompactEdge { src_idx: 1u32, dst_idx: 2u32, line: 4i32, col: 0u16, kind_code: 1u8, prov_code: 1u8 },
+        ],
+        unresolved_count: 0u32, segments: [], scip_defs: [], scip_ext_refs: [],
+        scip_covered_files: 0u32, scip_edges: 0u32, heuristic_edges: 0u32, scip_corpus_hash: "",
+    }
+    let cs = analyze_graph_csr(g_csr)
+    assert(cs.node_count == 3u64 && cs.edge_count == 2u64 && cs.max_in_degree == 2u64 && cs.top_hub_name == "f::hub")
+}
+
+test "reg/ts-type-aware-resolution: barrels, this.prop.method, generics, template calls & heritage" {
+  provide { std.tasks.PoolTasks } {
+    let f_db = "export interface DbClient {\n  query<T>(sql: string): Promise<T[]>;\n}\nexport class BaseStore {\n  protected ping(): void {}\n}\nexport class SpannerDb extends BaseStore implements DbClient {\n  async query<T>(sql: string): Promise<T[]> { this.ping(); return []; }\n  private q<T>(sql: string): Promise<T[]> { return this.query<T>(sql); }\n}\n"
+    let f_barrel = "export {\n  SpannerDb,\n  DbClient,\n} from './db';\n"
+    let f_app = "import {\n  SpannerDb,\n  DbClient,\n} from './index';\nexport class AppService {\n  private db: SpannerDb;\n  constructor(db: SpannerDb) { this.db = db; }\n  async run(client: DbClient): Promise<void> {\n    await this.db.query<string>(`SELECT $${this.fmt()}`);\n    await client.query<number>('SELECT 1');\n  }\n  private fmt(): string { return '1'; }\n}\n"
+
+    let ex_db = extract_file_source("src/db.ts", "typescript", std.bytes.of_str(f_db).view_of())
+    let ex_br = extract_file_source("src/index.ts", "typescript", std.bytes.of_str(f_barrel).view_of())
+    let ex_ap = extract_file_source("src/app.ts", "typescript", std.bytes.of_str(f_app).view_of())
+
+    let files: Vec<FileRecord> = [ex_db.file, ex_br.file, ex_ap.file]
+    let nodes: Vec<GraphNode> = []
+    let base_nd: Vec<u32> = [0u32, ex_db.nodes.len().to_u32(), (ex_db.nodes.len() + ex_br.nodes.len()).to_u32()]
+    for nd in move ex_db.nodes { nodes.push(move nd) }
+    for nd in move ex_br.nodes { nodes.push(move nd) }
+    for nd in move ex_ap.nodes { nodes.push(move nd) }
+
+    let (edges, _) = resolve_references_flat(
+        files, nodes, base_nd,
+        [ex_db.imports, ex_br.imports, ex_ap.imports],
+        [ex_db.unresolved, ex_br.unresolved, ex_ap.unresolved],
+        [ex_db.field_types, ex_br.field_types, ex_ap.field_types],
+        Set.new(), "",
+    )
+    let resolved_pairs: Set<str> = Set.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.kind_code == 1u8 {
+            resolved_pairs.insert("${nodes[e.src_idx.to_u64()].qualified_name}->${nodes[e.dst_idx.to_u64()].qualified_name}")
+        }
+    }
+    // 1. Heritage `this.ping()` inside SpannerDb -> BaseStore.ping!
+    assert(resolved_pairs.contains("src/db.ts::SpannerDb.query->src/db.ts::BaseStore.ping"))
+    // 2. 1-letter generic method `q<T>` calling `this.query<T>`!
+    assert(resolved_pairs.contains("src/db.ts::SpannerDb.q->src/db.ts::SpannerDb.query"))
+    // 3. `this.db.query<string>(...)` through barrel `./index` -> SpannerDb.query!
+    assert(resolved_pairs.contains("src/app.ts::AppService.run->src/db.ts::SpannerDb.query"))
+    // 4. Template-literal `${this.fmt()}` -> AppService.fmt!
+    assert(resolved_pairs.contains("src/app.ts::AppService.run->src/app.ts::AppService.fmt"))
+    // 5. Interface receiver `client.query<number>(...)` -> DbClient.query!
+    assert(resolved_pairs.contains("src/app.ts::AppService.run->src/db.ts::DbClient.query"))
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// 26. TS Round 4 Accuracy + SCIP Enclosing Constructor / File-Node Regressions
+// ---------------------------------------------------------------------------
+
+test "regression/ts-round4: nested templates, regex braces, generators, cross-file fields, self-calls & SCIP fallbacks" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let base_dir = p_mk_tmp("ts_r4")
+    let _ = fs_mkdir_quiet("$base_dir/src")
+
+    let qb_ts = std.text.join([
+        "export interface QueryBuilder {",
+        "  getNodesByName?(name: string): string[];",
+        "}",
+        "export class SqliteQb implements QueryBuilder {",
+        "  private readonly q: QueryBuilder;",
+        "  constructor(q: QueryBuilder) { this.q = q; }",
+        "  *iterateNodesByKind(kind: string): Generator<string> {",
+        "    yield kind;",
+        "  }",
+        "  getNodesByName(name: string): string[] {",
+        "    return [name];",
+        "  }",
+        "}",
+        "export function* walkAll(): Generator<string> {",
+        "  yield \"a\";",
+        "}",
+        "export class RegistryStore {",
+        "  static open(): RegistryStore {",
+        "    return new RegistryStore();",
+        "  }",
+        "  lookup(): string {",
+        "    return \"ok\";",
+        "  }",
+        "}",
+        "export interface Shim {",
+        "  qb: SqliteQb;",
+        "}",
+        "",
+    ], "\n")
+
+    let svc_ts = std.text.join([
+        "import { SqliteQb, RegistryStore, walkAll, Shim } from \"./qb\";",
+        "export class BaseErr extends Error {",
+        "  constructor(m: string) {",
+        "    super(m);",
+        "  }",
+        "}",
+        "export class Service {",
+        "  private readonly q: SqliteQb;",
+        "  constructor(q: SqliteQb) { this.q = q; }",
+        "  render(): string {",
+        "    const re = /\\{%[^%]*['\"]%/g;",
+        "    const s = `outer $${true ? `{$${1}}` : ''}`;",
+        "    return s + re.source;",
+        "  }",
+        "  run(",
+        "    opts?: { a?: string, b?: number },",
+        "  ): string[] {",
+        "    const r = RegistryStore.open().lookup();",
+        "    const g = this.q.iterateNodesByKind(\"fn\");",
+        "    const m = this.q.getNodesByName(r);",
+        "    const w = walkAll();",
+        "    return m;",
+        "  }",
+        "  recurse(n: number): number {",
+        "    if (n <= 0) return 0;",
+        "    return this.recurse(n - 1);",
+        "  }",
+        "  visitNode(ctx: Service): void {",
+        "    ctx.visitNode(ctx);",
+        "  }",
+        "}",
+        "export function useShim(shim: Shim): string[] {",
+        "  return shim.qb.getNodesByName(\"x\");",
+        "}",
+        "export function topHelper(): number {",
+        "  return 42;",
+        "}",
+        "const _boot = topHelper();",
+        "",
+    ], "\n")
+
+    let _ = fs_write_text_quiet("$base_dir/src/qb.ts", qb_ts)
+    let _ = fs_write_text_quiet("$base_dir/src/service.ts", svc_ts)
+
+    let idx = run_index(base_dir.clone(), [], false)
+    assert(idx is .Ok(_))
+    let loaded = load_binary_graph("$base_dir/.spannercg-blood/graph.bcg")
+    let .Ok(g) = loaded else { assert(false); return }
+
+    // 1. `super(m)` must never be misparsed as a method node; generators & optional iface method exist.
+    let has_super = false
+    let has_iter_gen = false
+    let has_walk_gen = false
+    let has_opt_iface = false
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        if nd.name == "super" { has_super = true }
+        if nd.name == "iterateNodesByKind" && nd.kind == "method" { has_iter_gen = true }
+        if nd.name == "walkAll" && nd.kind == "function" { has_walk_gen = true }
+        if nd.name == "getNodesByName" && nd.file_path == "src/qb.ts" && nd.start_line == 2u32 { has_opt_iface = true }
+    }
+    assert(!has_super)
+    assert(has_iter_gen)
+    assert(has_walk_gen)
+    assert(has_opt_iface)
+
+    // 2. Verify all resolved call edges from `run`, `recurse`, `visitNode`, `useShim`, and top-level file.
+    let seen_calls: Set<str> = Set.new()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code != 1u8 { continue } // calls
+        let sn = g.nodes[e.src_idx.to_u64()].name
+        let dn = g.nodes[e.dst_idx.to_u64()].name
+        seen_calls.insert("$sn->$dn")
+    }
+    assert(seen_calls.contains("run->open"))
+    assert(seen_calls.contains("run->lookup"))
+    assert(seen_calls.contains("run->iterateNodesByKind"))
+    assert(seen_calls.contains("run->getNodesByName"))
+    assert(seen_calls.contains("run->walkAll"))
+    assert(seen_calls.contains("recurse->recurse"))
+    assert(seen_calls.contains("visitNode->visitNode"))
+    assert(seen_calls.contains("useShim->getNodesByName"))
+    assert(seen_calls.contains("service.ts->topHelper"))
+
+    // 3. SCIP helpers: top-level fallback to file node + enclosing class fallback for constructor defs.
+    let scip_nodes: Vec<GraphNode> = [
+        GraphNode { id: "f0", kind: "file", name: "err.ts", qualified_name: "err.ts", file_path: "err.ts", language: "typescript", start_line: 1u32, end_line: 1u32, start_col: 0u32, end_col: 0u32, docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "" },
+        GraphNode { id: "c1", kind: "class", name: "CodeGraphError", qualified_name: "err.ts::CodeGraphError", file_path: "err.ts", language: "typescript", start_line: 50u32, end_line: 70u32, start_col: 0u32, end_col: 0u32, docstring: "", signature: "", visibility: "public", is_exported: true, is_async: false, return_type: "" },
+    ]
+    assert(find_enclosing_container_range(scip_nodes, 0u32, 2u32, 95u32) == 0u32)
+    assert(match_node_at_def_range(scip_nodes, 0u32, 2u32, "CodeGraphError", 58i32) == 1u32)
+
+    let _ = fs_remove_tree_quiet(base_dir)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 27. Streaming Fleet Wire Encoder + `decode_batch_write_request_counts` Round-Trip
+// ---------------------------------------------------------------------------
+
+test "regression/wire: streaming fleet encoder + decode_batch_write_request_counts roundtrip & corrupt rejection" {
+    let fleet = generate_fleet_dataset(32u32, 4u32)
+    let csr = build_fleet_shard_csr(fleet)
+    let session = "projects/p/instances/i/databases/d/sessions/s1"
+    let sh_b = std.bytes.Bytes.with_capacity(64u64)
+    pb_push_str_field(mut sh_b, 1u32, session)
+    let session_hdr = std.bytes.Bytes.into_vec(move sh_b)
+
+    let req = std.bytes.Bytes.with_capacity(16_384u64)
+    let grp = std.bytes.Bytes.with_capacity(4096u64)
+    let w = std.bytes.Bytes.with_capacity(4096u64)
+    let lv = std.bytes.Bytes.with_capacity(256u64)
+    let seen_pk: Set<(u64, u64)> = Set.new()
+
+    // Phase 1 (`repos`): stream all 4 shards and verify exact decoded (groups, rows) == (p1_grps, 32).
+    req.clear()
+    req.push_bytes(session_hdr.view_of())
+    let p1_grps: u32 = 0u32
+    let p1_rows: u64 = 0u64
+    for sh in 0..csr.ns {
+        let (g_add, r_add) = encode_fleet_shard_p1_into(
+            fleet, csr, sh, 10u64, "2026-12-30T00:00:00Z", mut req, mut grp, mut w, mut lv, mut seen_pk,
+        )
+        p1_grps += g_add
+        p1_rows += r_add
+    }
+    let .Ok((dec_p1_g, dec_p1_r)) = decode_batch_write_request_counts(req.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(p1_rows == 32u64)
+    assert(dec_p1_g == p1_grps)
+    assert(dec_p1_r == p1_rows)
+
+    // Phase 2 (`symbol_defs` + `symbol_refs`): stream all 4 shards and verify exact decoded counts.
+    req.clear()
+    req.push_bytes(session_hdr.view_of())
+    let p2_grps: u32 = 0u32
+    let p2_rows: u64 = 0u64
+    for sh in 0..csr.ns {
+        let (g_add, d_add, f_add) = encode_fleet_shard_p2_into(
+            fleet, csr, sh, 10u64, mut req, mut grp, mut w, mut lv, mut seen_pk,
+        )
+        p2_grps += g_add
+        p2_rows += d_add + f_add
+    }
+    let .Ok((dec_p2_g, dec_p2_r)) = decode_batch_write_request_counts(req.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(p2_rows > 0u64)
+    assert(dec_p2_g == p2_grps)
+    assert(dec_p2_r == p2_rows)
+
+    // Corrupt / missing-session / truncated wire buffers MUST fail cleanly with `.Err(_)`.
+    let empty_buf: Vec<u8> = []
+    assert(decode_batch_write_request_counts(empty_buf.view_of()) is .Err(_))
+    let bad_wire: Vec<u8> = [0x0au8, 0x10u8, 0x61u8] // length 16, only 1 byte present
+    assert(decode_batch_write_request_counts(bad_wire.view_of()) is .Err(_))
+    let bad_wty: Vec<u8> = [0x0fu8] // wire type 7 (invalid protobuf wire type)
+    assert(decode_batch_write_request_counts(bad_wty.view_of()) is .Err(_))
+}
+
+// ---------------------------------------------------------------------------
+// 28. SplitMix64 `mix_u64` Bijection & OpenMeter `ForShare` Zero-Collision Proof
+// ---------------------------------------------------------------------------
+
+test "regression/hash: SplitMix64 mix_u64 bijection & OpenMeter ForShare non-collision" {
+    let dom_file: u64 = 0x1111111111111111u64
+    let h_for_share = fnv1a_str("ForShare")
+    // Exact historical boost::hash_combine collision pair (fi=4654 vs fi=4689 on "ForShare").
+    let k1 = mix_u64(4654u64 ^ dom_file, h_for_share)
+    let k2 = mix_u64(4689u64 ^ dom_file, h_for_share)
+    assert(k1 != k2)
+
+    // Bijectivity check across 4,096 distinct file indices with fixed symbol hash.
+    let seen: Set<u64> = Set.with_capacity<u64>(4096u64)
+    for fi in 0..4096u64 {
+        let k = mix_u64(fi ^ dom_file, h_for_share)
+        assert(!seen.contains(k))
+        seen.insert(k)
+    }
+    assert(seen.len() == 4096u64)
+}
+

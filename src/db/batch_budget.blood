@@ -1,0 +1,375 @@
+/// Spanner batch budget chunker, retry tracker & interleaved mutation-group planner (mirrors `src/db/batch-budget.ts`).
+namespace spannercg_blood
+
+pub const SPANNER_MAX_MUTATIONS_PER_GROUP: u32 = 4000u32
+pub const SPANNER_MAX_GROUPS_PER_RPC: u32 = 1000u32
+pub const SPANNER_DEFAULT_RPC_BYTES: u64 = 33554432u64 // 32 MiB (under Spanner's 100 MiB gRPC cap)
+pub const SPANNER_MAX_RPC_BYTES_CEILING: u64 = 99614720u64 // 95 MiB ceiling (parity with `batch-budget.ts:57`)
+pub const SPANNER_REQUEST_HARD_LIMIT: u64 = 104857600u64 // 100 MiB fixed Cloud Spanner gRPC cap
+
+/// Exact SpannerCG `chunkByBudget` partitioner: splits `sizes` into contiguous chunks
+/// bounded by BOTH `max_items` and `max_bytes`. A single item exceeding `max_bytes`
+/// travels alone (never dropped, never merged).
+pub fn chunk_sizes_by_budget(sizes: Vec<u64>, max_items: u32, max_bytes: u64) -> Vec<Vec<u64>> {
+    let chunks: Vec<Vec<u64>> = []
+    let cur: Vec<u64> = []
+    let cur_b: u64 = 0u64
+    let cap_i = if max_items > 0u32 { max_items.to_u64() } else { 1u64 }
+    for i in 0..sizes.len() {
+        let sz = sizes[i]
+        if !cur.is_empty() && (cur.len() >= cap_i || cur_b + sz > max_bytes) {
+            chunks.push(cur)
+            cur = []
+            cur_b = 0u64
+        }
+        cur.push(sz)
+        cur_b += sz
+    }
+    if !cur.is_empty() { chunks.push(cur) }
+    chunks
+}
+
+/// Transport-level drop message classifier (parity with `batch-budget.ts:225,247`).
+pub fn is_transient_transport_message(msg: str) -> bool {
+    let lo = ascii_lower(msg)
+    lo.contains("rst_stream") || lo.contains("goaway") || lo.contains("econnreset")
+        || lo.contains("etimedout") || lo.contains("epipe") || lo.contains("socket hang up")
+        || lo.contains("connection reset") || lo.contains("broken pipe")
+        || lo.contains("unexpected eof") || lo.contains("stream closed")
+}
+
+/// Exact SpannerCG `isRetryableBatchWriteStatus`: transient gRPC codes `4, 8, 10, 13, 14`
+/// or transport drops, EXCEPT code 8 (`RESOURCE_EXHAUSTED`) caused by >100MiB message.
+pub fn is_retryable_batch_write_status(code: u32, msg: str) -> bool {
+    if code == 8u32 && ascii_lower(msg).contains("received message larger than max") {
+        return false
+    }
+    code == 4u32 || code == 8u32 || code == 10u32 || code == 13u32 || code == 14u32
+        || is_transient_transport_message(msg)
+}
+
+/// Stateful subset-retry tracker for Cloud Spanner `BatchWrite` RPC streams:
+/// tracks acknowledged group indices per attempt, resends ONLY uncommitted / missing
+/// groups remapped to relative indices `0..remaining`, and fails fast with exact
+/// `{code, key}` diagnostics on permanent per-group errors.
+pub struct BatchRetryTracker {
+    pub keys: Vec<str>
+    pub committed: Vec<bool>
+    pub active_map: Vec<u32>   // relative index in current attempt -> global index in `keys`
+    pub perm_code: u32
+    pub perm_keys: Vec<str>
+    pub perm_msg: str
+    pub perm_errors: Vec<(str, u32, str)> = []
+}
+
+pub fn BatchRetryTracker.new(keys: Vec<str>) -> BatchRetryTracker {
+    let n = keys.len()
+    let committed: Vec<bool> = Vec.with_capacity<bool>(n)
+    let active_map: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        committed.push(false)
+        active_map.push(i.to_u32())
+    }
+    BatchRetryTracker {
+        keys: keys.clone(),
+        committed,
+        active_map,
+        perm_code: 0u32,
+        perm_keys: [],
+        perm_msg: "",
+        perm_errors: [],
+    }
+}
+
+pub fn BatchRetryTracker.record_response(mut st: BatchRetryTracker, rel_indexes: Vec<u32>, code: u32, msg: str) {
+    if code == 0u32 {
+        for i in 0..rel_indexes.len() {
+            let ri = rel_indexes[i].to_u64()
+            if ri < st.active_map.len() {
+                let gi = st.active_map[ri].to_u64()
+                if gi < st.committed.len() { st.committed[gi] = true }
+            }
+        }
+        return
+    }
+    if !is_retryable_batch_write_status(code, msg) {
+        if st.perm_code == 0u32 {
+            st.perm_code = code
+            st.perm_msg = msg.clone()
+        }
+        let recorded_any = false
+        for i in 0..rel_indexes.len() {
+            let ri = rel_indexes[i].to_u64()
+            if ri < st.active_map.len() {
+                let gi = st.active_map[ri].to_u64()
+                if gi < st.keys.len() {
+                    st.perm_keys.push(st.keys[gi].clone())
+                    st.perm_errors.push((st.keys[gi].clone(), code, msg.clone()))
+                    recorded_any = true
+                }
+            }
+        }
+        if !recorded_any {
+            st.perm_errors.push(("", code, msg.clone()))
+        }
+    }
+}
+
+pub fn BatchRetryTracker.advance_attempt(mut st: BatchRetryTracker) {
+    let next_map: Vec<u32> = []
+    for i in 0..st.committed.len() {
+        if !st.committed[i] { next_map.push(i.to_u32()) }
+    }
+    st.active_map = next_map
+}
+
+pub fn BatchRetryTracker.pending_keys(st: BatchRetryTracker) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..st.committed.len() {
+        if !st.committed[i] { out.push(st.keys[i].clone()) }
+    }
+    out
+}
+
+pub fn BatchRetryTracker.all_committed(st: BatchRetryTracker) -> bool {
+    for i in 0..st.committed.len() {
+        if !st.committed[i] { return false }
+    }
+    true
+}
+
+pub fn BatchRetryTracker.has_permanent_error(st: BatchRetryTracker) -> bool {
+    st.perm_code != 0u32
+}
+
+pub fn BatchRetryTracker.permanent_diagnostic(st: BatchRetryTracker) -> str {
+    if st.perm_code == 0u32 { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_u64(st.perm_keys.len())
+    out.push_str(" group(s) failed; code=")
+    out.push_u64(st.perm_code.to_u64())
+    if !st.perm_errors.is_empty() {
+        for i in 0..st.perm_errors.len() {
+            let (k, c, m) = st.perm_errors[i]
+            out.push_str(" [")
+            if !k.is_empty() {
+                out.push_str("key=")
+                out.push_str(k)
+                out.push_str(" code=")
+                out.push_u64(c.to_u64())
+                out.push_str(": ")
+            } else {
+                out.push_str("code=")
+                out.push_u64(c.to_u64())
+                out.push_str(": ")
+            }
+            out.push_str(m)
+            out.push_byte(']')
+        }
+    } else if !st.perm_msg.is_empty() {
+        out.push_str(": ")
+        out.push_str(st.perm_msg)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "permanent batch error" }
+}
+
+
+// ---------------------------------------------------------------------------
+// 4. Spanner 50k-Repo Scale Interleaved Mutation-Group Planner
+//    Mirrors `schema.spanner.sql` (`INTERLEAVE IN PARENT nodes ON DELETE CASCADE`)
+//    and `batch-budget.ts` (idempotent BatchWrite + byte/group RPC chunking).
+// ---------------------------------------------------------------------------
+
+/// Packs `groups` into Spanner `BatchWrite` RPC chunks via formally-verified `chunk_sizes_by_budget`
+/// obeying BOTH `max_groups_per_rpc` and `max_bytes_per_rpc`.
+pub fn count_rpc_chunks(groups: Vec<MutationGroup>, max_groups_per_rpc: u32, max_bytes_per_rpc: u64) -> u32 {
+    if groups.is_empty() { return 0u32 }
+    let sizes: Vec<u64> = Vec.with_capacity<u64>(groups.len())
+    for i in 0..groups.len() { sizes.push(groups[i].est_bytes) }
+    chunk_sizes_by_budget(sizes, max_groups_per_rpc, max_bytes_per_rpc).len().to_u32()
+}
+
+/// Plans minimal idempotent Spanner `MutationGroup`s for an incremental delta:
+/// - Deleted files: 1 `delete_file` group (`files` delete + `nodes` delete -> CASCADES all outgoing edges!).
+/// - Changed/added files: coalesced `upsert_file` group (`files` + `nodes` + interleaved `edges` + `segments`),
+///   split ONLY if a single mega-file exceeds `max_mutations_per_group` or `max_bytes_per_rpc`.
+/// - Zero mutations emitted for unchanged files!
+pub fn plan_delta_mutations(
+    changed_file_paths: Vec<str>,
+    changed_node_counts: Vec<u32>,
+    changed_edge_counts: Vec<u32>,
+    changed_seg_counts: Vec<u32>,
+    deleted_file_paths: Vec<str>,
+    deleted_node_counts: Vec<u32>,
+    deleted_outgoing_edges: Vec<u32>,
+    unchanged_files: u32,
+    full_graph_nodes: u32,
+    full_graph_edges: u32,
+    max_mutations_per_group: u32,
+    max_groups_per_rpc: u32,
+    max_bytes_per_rpc: u64,
+) -> MutationPlan {
+    let cap_mut = if max_mutations_per_group > 0u32 { max_mutations_per_group } else { SPANNER_MAX_MUTATIONS_PER_GROUP }
+    let cap_grp = if max_groups_per_rpc > 0u32 { max_groups_per_rpc } else { SPANNER_MAX_GROUPS_PER_RPC }
+    let raw_cap_bytes = if max_bytes_per_rpc >= 4096u64 { max_bytes_per_rpc } else { SPANNER_DEFAULT_RPC_BYTES }
+    let cap_bytes = if raw_cap_bytes > SPANNER_MAX_RPC_BYTES_CEILING { SPANNER_MAX_RPC_BYTES_CEILING } else { raw_cap_bytes }
+    let del_byte_cap_u64 = (cap_bytes - 128u64) / 64u64
+    let del_byte_cap = if del_byte_cap_u64 > 0u64 { del_byte_cap_u64.to_u32() } else { 1u32 }
+    let eff_del_cap = if cap_mut < del_byte_cap { cap_mut } else { del_byte_cap }
+
+    let groups: Vec<MutationGroup> = []
+    let total_mutations: u32 = 0u32
+    let total_bytes: u64 = 0u64
+    let naive_row_groups: u32 = 0u32
+    let cascaded_edge_deletes: u32 = 0u32
+
+    // 1. Deleted files: INTERLEAVE IN PARENT nodes ON DELETE CASCADE eliminates outgoing edge deletes!
+    for i in 0..deleted_file_paths.len() {
+        let nc = if i < deleted_node_counts.len() { deleted_node_counts[i] } else { 1u32 }
+        let oe = if i < deleted_outgoing_edges.len() { deleted_outgoing_edges[i] } else { 0u32 }
+        cascaded_edge_deletes += oe
+        let muts = 1u32 + nc
+        let est_b = 128u64 + (nc.to_u64() * 64u64)
+        naive_row_groups += 1u32 + nc + oe
+        total_mutations += muts
+
+        if muts <= cap_mut && est_b <= cap_bytes {
+            total_bytes += est_b
+            groups.push(MutationGroup {
+                group_key: deleted_file_paths[i].clone(),
+                op_kind: "delete_file",
+                file_mutations: 1u32,
+                node_mutations: nc,
+                edge_mutations: 0u32,
+                segment_mutations: 0u32,
+                total_mutations: muts,
+                est_bytes: est_b,
+                idempotent: true,
+            })
+        } else {
+            // Shard oversized mega-delete within both mutation and byte budgets!
+            let rem_mut = muts
+            let shard: u32 = 0u32
+            while rem_mut > 0u32 {
+                let take = if rem_mut > eff_del_cap { eff_del_cap } else { rem_mut }
+                let fm = if shard == 0u32 { 1u32 } else { 0u32 }
+                let nm = take - fm
+                let take_b = 128u64 + (nm.to_u64() * 64u64)
+                let clamped_b = if take_b <= cap_bytes { take_b } else { cap_bytes }
+                total_bytes += clamped_b
+                groups.push(MutationGroup {
+                    group_key: "${deleted_file_paths[i]}#$shard",
+                    op_kind: "delete_file",
+                    file_mutations: fm,
+                    node_mutations: nm,
+                    edge_mutations: 0u32,
+                    segment_mutations: 0u32,
+                    total_mutations: take,
+                    est_bytes: clamped_b,
+                    idempotent: true,
+                })
+                rem_mut -= take
+                shard += 1u32
+            }
+        }
+    }
+
+    // 2. Changed / added files: coalesce all file + node + interleaved edge + segment mutations per file!
+    for i in 0..changed_file_paths.len() {
+        let nc = if i < changed_node_counts.len() { changed_node_counts[i] } else { 1u32 }
+        let ec = if i < changed_edge_counts.len() { changed_edge_counts[i] } else { 0u32 }
+        let sc = if i < changed_seg_counts.len() { changed_seg_counts[i] } else { 0u32 }
+        let muts = 1u32 + nc + ec + sc
+        let est_b = 256u64 + (nc.to_u64() * 220u64) + (ec.to_u64() * 112u64) + (sc.to_u64() * 48u64)
+        naive_row_groups += muts
+        total_mutations += muts
+
+        if muts <= cap_mut && est_b <= cap_bytes {
+            total_bytes += est_b
+            groups.push(MutationGroup {
+                group_key: changed_file_paths[i].clone(),
+                op_kind: "upsert_file",
+                file_mutations: 1u32,
+                node_mutations: nc,
+                edge_mutations: ec,
+                segment_mutations: sc,
+                total_mutations: muts,
+                est_bytes: est_b,
+                idempotent: true,
+            })
+        } else {
+            // Split oversized mega-file into budget-safe sub-groups using the exact same byte model
+            // (`256 + 220*nm + 112*em + 48*sm <= cap_bytes` and `fm + nm + em + sm <= cap_mut`)!
+            let rem_nodes = nc
+            let rem_edges = ec
+            let rem_segs = sc
+            let shard: u32 = 0u32
+            while shard == 0u32 || rem_nodes > 0u32 || rem_edges > 0u32 || rem_segs > 0u32 {
+                let fm = if shard == 0u32 { 1u32 } else { 0u32 }
+                let mut_left = if cap_mut > fm { cap_mut - fm } else { 0u32 }
+                let bytes_left = if cap_bytes > 256u64 { cap_bytes - 256u64 } else { 0u64 }
+
+                let nm_by_b = (bytes_left / 220u64).to_u32()
+                let nm_lim = if mut_left < nm_by_b { mut_left } else { nm_by_b }
+                let nm = if rem_nodes <= nm_lim { rem_nodes } else { nm_lim }
+                rem_nodes -= nm
+                mut_left -= nm
+                bytes_left -= nm.to_u64() * 220u64
+
+                let em_by_b = (bytes_left / 112u64).to_u32()
+                let em_lim = if mut_left < em_by_b { mut_left } else { em_by_b }
+                let em = if rem_edges <= em_lim { rem_edges } else { em_lim }
+                rem_edges -= em
+                mut_left -= em
+                bytes_left -= em.to_u64() * 112u64
+
+                let sm_by_b = (bytes_left / 48u64).to_u32()
+                let sm_lim = if mut_left < sm_by_b { mut_left } else { sm_by_b }
+                let sm = if rem_segs <= sm_lim { rem_segs } else { sm_lim }
+                rem_segs -= sm
+
+                let take = fm + nm + em + sm
+                if take == 0u32 {
+                    // Ensure progress even under extreme tiny caps
+                    if rem_nodes > 0u32 { nm = 1u32; rem_nodes -= 1u32; take = 1u32 }
+                    else if rem_edges > 0u32 { em = 1u32; rem_edges -= 1u32; take = 1u32 }
+                    else if rem_segs > 0u32 { sm = 1u32; rem_segs -= 1u32; take = 1u32 }
+                    else { break }
+                }
+                let take_b = 256u64 + (nm.to_u64() * 220u64) + (em.to_u64() * 112u64) + (sm.to_u64() * 48u64)
+                let clamped_b = if take_b <= cap_bytes { take_b } else { cap_bytes }
+                total_bytes += clamped_b
+                groups.push(MutationGroup {
+                    group_key: "${changed_file_paths[i]}#$shard",
+                    op_kind: "upsert_file",
+                    file_mutations: fm,
+                    node_mutations: nm,
+                    edge_mutations: em,
+                    segment_mutations: sm,
+                    total_mutations: take,
+                    est_bytes: clamped_b,
+                    idempotent: true,
+                })
+                shard += 1u32
+            }
+        }
+    }
+
+    let rpc_chunks = count_rpc_chunks(groups, cap_grp, cap_bytes)
+    let full_reindex_muts = unchanged_files + changed_file_paths.len().to_u32() + full_graph_nodes + full_graph_edges
+
+    MutationPlan {
+        changed_files: changed_file_paths.len().to_u32(),
+        deleted_files: deleted_file_paths.len().to_u32(),
+        unchanged_files,
+        total_mutations,
+        mutation_groups: groups.len().to_u32(),
+        rpc_chunks,
+        est_bytes: total_bytes,
+        naive_row_groups,
+        cascaded_edge_deletes,
+        full_reindex_mutations: full_reindex_muts,
+        groups,
+    }
+}
+

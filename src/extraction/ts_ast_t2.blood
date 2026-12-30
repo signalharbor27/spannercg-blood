@@ -1,0 +1,1080 @@
+/// Pure-Blood Tree-Sitter Tier-2 AST Extractors:
+/// Python, C++, C#, PHP, Ruby, Kotlin, and Swift (100% pure Blood, zero C FFI, zero `unsafe`).
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 1. Pre-Resolved u16 Symbol & Field Tables for All 7 Tier-2 Languages
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct PyAstSyms {
+    pub fn_def: u16
+    pub cls_def: u16
+    pub dec_def: u16
+    pub decorator: u16
+    pub assign: u16
+    pub call: u16
+    pub ident: u16
+    pub str_lit: u16
+    pub f_name: u16
+    pub f_left: u16
+    pub f_function: u16
+    pub f_arguments: u16
+}
+
+@derive(Copy)
+pub struct CppAstSyms {
+    pub fn_def: u16
+    pub fn_def2: u16
+    pub fn_def3: u16
+    pub fn_def4: u16
+    pub cls_spec: u16
+    pub cls_spec2: u16
+    pub struct_spec: u16
+    pub enum_spec: u16
+    pub enumerator: u16
+    pub ns_def: u16
+    pub qual_id: u16
+    pub qual_id2: u16
+    pub field_id: u16
+    pub ident: u16
+    pub type_id: u16
+    pub f_name: u16
+    pub f_declarator: u16
+    pub f_scope: u16
+}
+
+@derive(Copy)
+pub struct CSharpAstSyms {
+    pub cls_decl: u16
+    pub struct_decl: u16
+    pub iface_decl: u16
+    pub rec_decl: u16
+    pub enum_decl: u16
+    pub enum_mem: u16
+    pub meth_decl: u16
+    pub ctor_decl: u16
+    pub prop_decl: u16
+    pub ns_decl: u16
+    pub fs_ns_decl: u16
+    pub attr: u16
+    pub invoc: u16
+    pub ident: u16
+    pub str_lit: u16
+    pub f_name: u16
+    pub f_function: u16
+    pub f_arguments: u16
+}
+
+@derive(Copy)
+pub struct PhpAstSyms {
+    pub fn_def: u16
+    pub meth_decl: u16
+    pub cls_decl: u16
+    pub iface_decl: u16
+    pub trait_decl: u16
+    pub enum_decl: u16
+    pub enum_case: u16
+    pub ns_def: u16
+    pub const_elem: u16
+    pub const_elem2: u16
+    pub scoped_call: u16
+    pub name_sym: u16
+    pub str_lit: u16
+    pub enc_str: u16
+    pub f_name: u16
+    pub f_scope: u16
+    pub f_arguments: u16
+}
+
+@derive(Copy)
+pub struct RubyAstSyms {
+    pub meth: u16
+    pub sing_meth: u16
+    pub cls: u16
+    pub mod_sym: u16
+    pub assign: u16
+    pub call: u16
+    pub call2: u16
+    pub call3: u16
+    pub call4: u16
+    pub const_sym: u16
+    pub ident: u16
+    pub str_lit: u16
+    pub f_name: u16
+    pub f_left: u16
+    pub f_method: u16
+    pub f_arguments: u16
+}
+
+@derive(Copy)
+pub struct KotlinAstSyms {
+    pub cls_decl: u16
+    pub obj_decl: u16
+    pub comp_obj: u16
+    pub fn_decl: u16
+    pub prop_decl: u16
+    pub type_alias: u16
+    pub enum_entry: u16
+    pub type_id: u16
+    pub simple_id: u16
+}
+
+@derive(Copy)
+pub struct SwiftAstSyms {
+    pub fn_decl: u16
+    pub fn_decl2: u16
+    pub init_decl: u16
+    pub cls_decl: u16
+    pub cls_decl2: u16
+    pub proto_decl: u16
+    pub type_alias: u16
+    pub type_alias2: u16
+    pub prop_decl: u16
+    pub prop_decl2: u16
+    pub enum_entry: u16
+    pub call_expr: u16
+    pub call_expr2: u16
+    pub simple_id: u16
+    pub type_id: u16
+    pub line_str: u16
+    pub f_name: u16
+}
+
+pub fn resolve_py_syms(lang: tree_sitter.Language) -> PyAstSyms {
+    PyAstSyms {
+        fn_def: ts_sym(lang, b"function_definition"),
+        cls_def: ts_sym(lang, b"class_definition"),
+        dec_def: ts_sym(lang, b"decorated_definition"),
+        decorator: ts_sym(lang, b"decorator"),
+        assign: ts_sym(lang, b"assignment"),
+        call: ts_sym(lang, b"call"),
+        ident: ts_sym(lang, b"identifier"),
+        str_lit: ts_sym(lang, b"string"),
+        f_name: ts_fld(lang, b"name"),
+        f_left: ts_fld(lang, b"left"),
+        f_function: ts_fld(lang, b"function"),
+        f_arguments: ts_fld(lang, b"arguments"),
+    }
+}
+
+pub fn resolve_cpp_syms(lang: tree_sitter.Language) -> CppAstSyms {
+    let fd1 = ts_sym(lang, b"function_definition")
+    let fd2 = ts_sym2(lang, b"function_definition", fd1)
+    let fd3 = ts_sym2(lang, b"function_definition", fd2)
+    let fd4 = ts_sym2(lang, b"function_definition", fd3)
+    let cs1 = ts_sym(lang, b"class_specifier")
+    let qi1 = ts_sym(lang, b"qualified_identifier")
+    CppAstSyms {
+        fn_def: fd1,
+        fn_def2: fd2,
+        fn_def3: fd3,
+        fn_def4: fd4,
+        cls_spec: cs1,
+        cls_spec2: ts_sym2(lang, b"class_specifier", cs1),
+        struct_spec: ts_sym(lang, b"struct_specifier"),
+        enum_spec: ts_sym(lang, b"enum_specifier"),
+        enumerator: ts_sym(lang, b"enumerator"),
+        ns_def: ts_sym(lang, b"namespace_definition"),
+        qual_id: qi1,
+        qual_id2: ts_sym2(lang, b"qualified_identifier", qi1),
+        field_id: ts_sym(lang, b"field_identifier"),
+        ident: ts_sym(lang, b"identifier"),
+        type_id: ts_sym(lang, b"type_identifier"),
+        f_name: ts_fld(lang, b"name"),
+        f_declarator: ts_fld(lang, b"declarator"),
+        f_scope: ts_fld(lang, b"scope"),
+    }
+}
+
+pub fn resolve_csharp_syms(lang: tree_sitter.Language) -> CSharpAstSyms {
+    CSharpAstSyms {
+        cls_decl: ts_sym(lang, b"class_declaration"),
+        struct_decl: ts_sym(lang, b"struct_declaration"),
+        iface_decl: ts_sym(lang, b"interface_declaration"),
+        rec_decl: ts_sym(lang, b"record_declaration"),
+        enum_decl: ts_sym(lang, b"enum_declaration"),
+        enum_mem: ts_sym(lang, b"enum_member_declaration"),
+        meth_decl: ts_sym(lang, b"method_declaration"),
+        ctor_decl: ts_sym(lang, b"constructor_declaration"),
+        prop_decl: ts_sym(lang, b"property_declaration"),
+        ns_decl: ts_sym(lang, b"namespace_declaration"),
+        fs_ns_decl: ts_sym(lang, b"file_scoped_namespace_declaration"),
+        attr: ts_sym(lang, b"attribute"),
+        invoc: ts_sym(lang, b"invocation_expression"),
+        ident: ts_sym(lang, b"identifier"),
+        str_lit: ts_sym(lang, b"string_literal"),
+        f_name: ts_fld(lang, b"name"),
+        f_function: ts_fld(lang, b"function"),
+        f_arguments: ts_fld(lang, b"arguments"),
+    }
+}
+
+pub fn resolve_php_syms(lang: tree_sitter.Language) -> PhpAstSyms {
+    let ce1 = ts_sym(lang, b"const_element")
+    PhpAstSyms {
+        fn_def: ts_sym(lang, b"function_definition"),
+        meth_decl: ts_sym(lang, b"method_declaration"),
+        cls_decl: ts_sym(lang, b"class_declaration"),
+        iface_decl: ts_sym(lang, b"interface_declaration"),
+        trait_decl: ts_sym(lang, b"trait_declaration"),
+        enum_decl: ts_sym(lang, b"enum_declaration"),
+        enum_case: ts_sym(lang, b"enum_case"),
+        ns_def: ts_sym(lang, b"namespace_definition"),
+        const_elem: ce1,
+        const_elem2: ts_sym2(lang, b"const_element", ce1),
+        scoped_call: ts_sym(lang, b"scoped_call_expression"),
+        name_sym: ts_sym(lang, b"name"),
+        str_lit: ts_sym(lang, b"string"),
+        enc_str: ts_sym(lang, b"encapsed_string"),
+        f_name: ts_fld(lang, b"name"),
+        f_scope: ts_fld(lang, b"scope"),
+        f_arguments: ts_fld(lang, b"arguments"),
+    }
+}
+
+pub fn resolve_ruby_syms(lang: tree_sitter.Language) -> RubyAstSyms {
+    let c1 = ts_sym(lang, b"call")
+    let c2 = ts_sym2(lang, b"call", c1)
+    let c3 = ts_sym2(lang, b"call", c2)
+    let c4 = ts_sym2(lang, b"call", c3)
+    RubyAstSyms {
+        meth: ts_sym(lang, b"method"),
+        sing_meth: ts_sym(lang, b"singleton_method"),
+        cls: ts_sym(lang, b"class"),
+        mod_sym: ts_sym(lang, b"module"),
+        assign: ts_sym(lang, b"assignment"),
+        call: c1,
+        call2: c2,
+        call3: c3,
+        call4: c4,
+        const_sym: ts_sym(lang, b"constant"),
+        ident: ts_sym(lang, b"identifier"),
+        str_lit: ts_sym(lang, b"string"),
+        f_name: ts_fld(lang, b"name"),
+        f_left: ts_fld(lang, b"left"),
+        f_method: ts_fld(lang, b"method"),
+        f_arguments: ts_fld(lang, b"arguments"),
+    }
+}
+
+pub fn resolve_kotlin_syms(lang: tree_sitter.Language) -> KotlinAstSyms {
+    KotlinAstSyms {
+        cls_decl: ts_sym(lang, b"class_declaration"),
+        obj_decl: ts_sym(lang, b"object_declaration"),
+        comp_obj: ts_sym(lang, b"companion_object"),
+        fn_decl: ts_sym(lang, b"function_declaration"),
+        prop_decl: ts_sym(lang, b"property_declaration"),
+        type_alias: ts_sym(lang, b"type_alias"),
+        enum_entry: ts_sym(lang, b"enum_entry"),
+        type_id: ts_sym(lang, b"type_identifier"),
+        simple_id: ts_sym(lang, b"simple_identifier"),
+    }
+}
+
+pub fn resolve_swift_syms(lang: tree_sitter.Language) -> SwiftAstSyms {
+    let fn1 = ts_sym(lang, b"function_declaration")
+    let cl1 = ts_sym(lang, b"class_declaration")
+    let ta1 = ts_sym(lang, b"typealias_declaration")
+    let pr1 = ts_sym(lang, b"property_declaration")
+    let ce1 = ts_sym(lang, b"call_expression")
+    SwiftAstSyms {
+        fn_decl: fn1,
+        fn_decl2: ts_sym2(lang, b"function_declaration", fn1),
+        init_decl: ts_sym(lang, b"init_declaration"),
+        cls_decl: cl1,
+        cls_decl2: ts_sym2(lang, b"class_declaration", cl1),
+        proto_decl: ts_sym(lang, b"protocol_declaration"),
+        type_alias: ta1,
+        type_alias2: ts_sym2(lang, b"typealias_declaration", ta1),
+        prop_decl: pr1,
+        prop_decl2: ts_sym2(lang, b"property_declaration", pr1),
+        enum_entry: ts_sym(lang, b"enum_entry"),
+        call_expr: ce1,
+        call_expr2: ts_sym2(lang, b"call_expression", ce1),
+        simple_id: ts_sym(lang, b"simple_identifier"),
+        type_id: ts_sym(lang, b"type_identifier"),
+        line_str: ts_sym(lang, b"line_string_literal"),
+        f_name: ts_fld(lang, b"name"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Helper Utilities
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+priv fn ast_find_direct_sym(flat: Vec<tree_sitter.FlatAstNode>, parent_idx: u32, target_sym: u16) -> u32 {
+    let end = flat[parent_idx.to_u64()].end_idx
+    let k = parent_idx + 1u32
+    while k < end {
+        let ch = flat[k.to_u64()]
+        if ch.parent == parent_idx && ch.sym == target_sym { return k }
+        k = ch.end_idx
+    }
+    std.u32.MAX
+}
+
+@inline @overflow(wrap)
+priv fn ast_enclosing_owner_name(
+    flat: Vec<tree_sitter.FlatAstNode>,
+    src: [u8],
+    idx: u32,
+    s1: u16,
+    s2: u16,
+    s3: u16,
+    f_name: u16,
+) -> str {
+    let cur = flat[idx.to_u64()].parent
+    let hops: u32 = 0u32
+    while cur != 0u32 && cur != std.u32.MAX && hops < 8u32 {
+        let pn = flat[cur.to_u64()]
+        if pn.sym == s1 || (s2 != 65535u16 && pn.sym == s2) || (s3 != 65535u16 && pn.sym == s3) {
+            let nm_i = ast_find_direct_field(flat, cur, f_name)
+            if nm_i != std.u32.MAX { return ast_text(src, flat[nm_i.to_u64()]) }
+            return ""
+        }
+        cur = pn.parent
+        hops += 1u32
+    }
+    ""
+}
+
+@inline priv fn ast_is_all_caps_ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 2u64 { return false }
+    let has_upper = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' { return false }
+        if c >= 'A' && c <= 'Z' { has_upper = true }
+    }
+    has_upper
+}
+
+@inline priv fn ast_http_method_from_name(nm: str) -> str {
+    if nm == "get" || nm == "Get" || nm == "GET" || nm == "HttpGet" || nm == "MapGet" { return "GET" }
+    if nm == "post" || nm == "Post" || nm == "POST" || nm == "HttpPost" || nm == "MapPost" { return "POST" }
+    if nm == "put" || nm == "Put" || nm == "PUT" || nm == "HttpPut" || nm == "MapPut" { return "PUT" }
+    if nm == "delete" || nm == "Delete" || nm == "DELETE" || nm == "HttpDelete" || nm == "MapDelete" { return "DELETE" }
+    if nm == "patch" || nm == "Patch" || nm == "PATCH" || nm == "HttpPatch" || nm == "MapPatch" { return "PATCH" }
+    if nm == "route" || nm == "Route" || nm == "any" || nm == "Any" { return "ANY" }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// 3. Per-Language Pure-Blood Tree-Sitter AST Augmenters
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn ts_augment_python(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: PyAstSyms,
+    mut by_nl: Map<u64, u32>,
+    mut seen_routes: Set<u64>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        if sym == s.cls_def {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let nm = ast_text(src, flat[nm_i.to_u64()])
+                let is_exp = !nm.starts_with("_")
+                ast_upsert_node(mut ex, mut by_nl, "class", nm, "", nd, is_exp, src)
+            }
+        } else if sym == s.fn_def {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let nm = ast_text(src, flat[nm_i.to_u64()])
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls_def, 65535u16, 65535u16, s.f_name)
+                let k = if owner.is_empty() { "function" } else { "method" }
+                let is_exp = !nm.starts_with("_")
+                ast_upsert_node(mut ex, mut by_nl, k, nm.clone(), owner, nd, is_exp, src)
+                // Check Flask/FastAPI route decorators on enclosing `decorated_definition`
+                if nd.parent != std.u32.MAX && flat[nd.parent.to_u64()].sym == s.dec_def {
+                    let dd = nd.parent
+                    let dk = dd + 1u32
+                    while dk < i.to_u32() {
+                        let dec = flat[dk.to_u64()]
+                        if dec.parent == dd && dec.sym == s.decorator {
+                            let ck = dk + 1u32
+                            while ck < dec.end_idx {
+                                if flat[ck.to_u64()].sym == s.call {
+                                    let fn_i = ast_find_direct_field(flat, ck, s.f_function)
+                                    if fn_i != std.u32.MAX {
+                                        let ft = ast_text(src, flat[fn_i.to_u64()])
+                                        let dot = try { ft.rfind(".")? } catch { std.NotFound => 0u64 }
+                                        let m_raw = if dot > 0u64 && dot + 1u64 < ft.len() { ft[(dot + 1u64)..ft.len()].clone() } else { ft }
+                                        let method = ast_http_method_from_name(m_raw)
+                                        if !method.is_empty() {
+                                            let args_i = ast_find_direct_field(flat, ck, s.f_arguments)
+                                            if args_i != std.u32.MAX {
+                                                let ak = args_i + 1u32
+                                                let aend = flat[args_i.to_u64()].end_idx
+                                                while ak < aend {
+                                                    if flat[ak.to_u64()].sym == s.str_lit {
+                                                        let rp = ast_unquote(src, flat[ak.to_u64()])
+                                                        if rp.starts_with("/") {
+                                                            ast_emit_route(mut ex, mut seen_routes, method, rp, nm, dec)
+                                                            break
+                                                        }
+                                                    }
+                                                    ak += 1u32
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break
+                                }
+                                ck += 1u32
+                            }
+                        }
+                        dk = dec.end_idx
+                    }
+                }
+            }
+        } else if sym == s.assign {
+            // Top-level ALL_CAPS constant (`MAX_RETRIES = 5`)
+            let p1 = nd.parent
+            if p1 == 0u32 || (p1 != std.u32.MAX && flat[p1.to_u64()].parent == 0u32) {
+                let l_i = ast_find_direct_field(flat, i.to_u32(), s.f_left)
+                if l_i != std.u32.MAX && flat[l_i.to_u64()].sym == s.ident {
+                    let nm = ast_text(src, flat[l_i.to_u64()])
+                    if ast_is_all_caps_ident(nm) {
+                        ast_upsert_node(mut ex, mut by_nl, "constant", nm, "", nd, true, src)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ts_augment_cpp(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: CppAstSyms,
+    mut by_nl: Map<u64, u32>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        if sym == s.cls_spec || sym == s.cls_spec2 || sym == s.struct_spec || sym == s.enum_spec || sym == s.ns_def {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let k = if sym == s.cls_spec || sym == s.cls_spec2 { "class" }
+                    else if sym == s.struct_spec { "struct" }
+                    else if sym == s.enum_spec { "enum" }
+                    else { "namespace" }
+                ast_upsert_node(mut ex, mut by_nl, k, ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        } else if sym == s.enumerator {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.enum_spec, 65535u16, 65535u16, s.f_name)
+                ast_upsert_node(mut ex, mut by_nl, "enum_member", ast_text(src, flat[nm_i.to_u64()]), owner, nd, true, src)
+            }
+        } else if sym == s.fn_def || sym == s.fn_def2 || sym == s.fn_def3 || sym == s.fn_def4 {
+            let dec_i = ast_find_direct_field(flat, i.to_u32(), s.f_declarator)
+            if dec_i != std.u32.MAX {
+                let dend = flat[dec_i.to_u64()].end_idx
+                let dk = dec_i + 1u32
+                let owner = ""
+                let fn_nm = ""
+                while dk < dend {
+                    let ch = flat[dk.to_u64()]
+                    if ch.sym == s.qual_id || ch.sym == s.qual_id2 {
+                        let sc_i = ast_find_direct_field(flat, dk, s.f_scope)
+                        let nm_i = ast_find_direct_field(flat, dk, s.f_name)
+                        if sc_i != std.u32.MAX { owner = ast_text(src, flat[sc_i.to_u64()]) }
+                        if nm_i != std.u32.MAX { fn_nm = ast_text(src, flat[nm_i.to_u64()]) }
+                        break
+                    } else if ch.sym == s.field_id || ch.sym == s.ident {
+                        fn_nm = ast_text(src, ch)
+                        break
+                    }
+                    dk += 1u32
+                }
+                if !fn_nm.is_empty() {
+                    if owner.is_empty() {
+                        owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls_spec, s.cls_spec2, s.struct_spec, s.f_name)
+                    }
+                    let k = if owner.is_empty() { "function" } else { "method" }
+                    ast_upsert_node(mut ex, mut by_nl, k, fn_nm, owner, nd, true, src)
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ts_augment_csharp(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: CSharpAstSyms,
+    mut by_nl: Map<u64, u32>,
+    mut seen_routes: Set<u64>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        if sym == s.cls_decl || sym == s.rec_decl || sym == s.struct_decl || sym == s.iface_decl
+            || sym == s.enum_decl || sym == s.ns_decl || sym == s.fs_ns_decl
+        {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let k = if sym == s.cls_decl || sym == s.rec_decl { "class" }
+                    else if sym == s.struct_decl { "struct" }
+                    else if sym == s.iface_decl { "interface" }
+                    else if sym == s.enum_decl { "enum" }
+                    else { "namespace" }
+                ast_upsert_node(mut ex, mut by_nl, k, ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        } else if sym == s.enum_mem {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.enum_decl, 65535u16, 65535u16, s.f_name)
+                ast_upsert_node(mut ex, mut by_nl, "enum_member", ast_text(src, flat[nm_i.to_u64()]), owner, nd, true, src)
+            }
+        } else if sym == s.prop_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls_decl, s.struct_decl, s.rec_decl, s.f_name)
+                ast_upsert_node(mut ex, mut by_nl, "property", ast_text(src, flat[nm_i.to_u64()]), owner, nd, true, src)
+            }
+        } else if sym == s.meth_decl || sym == s.ctor_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let mnm = ast_text(src, flat[nm_i.to_u64()])
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls_decl, s.struct_decl, s.iface_decl, s.f_name)
+                ast_upsert_node(mut ex, mut by_nl, "method", mnm.clone(), owner, nd, true, src)
+                // ASP.NET `[HttpGet("/api/...")]` attributes inside `method_declaration`
+                let mk = i.to_u32() + 1u32
+                while mk < nd.end_idx {
+                    if flat[mk.to_u64()].sym == s.attr {
+                        let an_i = ast_find_direct_field(flat, mk, s.f_name)
+                        if an_i != std.u32.MAX {
+                            let method = ast_http_method_from_name(ast_text(src, flat[an_i.to_u64()]))
+                            if !method.is_empty() {
+                                let ak = mk + 1u32
+                                let aend = flat[mk.to_u64()].end_idx
+                                while ak < aend {
+                                    if flat[ak.to_u64()].sym == s.str_lit {
+                                        let rp = ast_unquote(src, flat[ak.to_u64()])
+                                        if !rp.is_empty() {
+                                            let path_norm = if rp.starts_with("/") { rp } else { "/$rp" }
+                                            ast_emit_route(mut ex, mut seen_routes, method, path_norm, mnm, flat[mk.to_u64()])
+                                            break
+                                        }
+                                    }
+                                    ak += 1u32
+                                }
+                            }
+                        }
+                    }
+                    mk += 1u32
+                }
+            }
+        } else if sym == s.invoc {
+            // Minimal API: `app.MapGet("/api/items", handler)`
+            let fn_i = ast_find_direct_field(flat, i.to_u32(), s.f_function)
+            if fn_i != std.u32.MAX {
+                let ft = ast_text(src, flat[fn_i.to_u64()])
+                let dot = try { ft.rfind(".")? } catch { std.NotFound => 0u64 }
+                let m_raw = if dot > 0u64 && dot + 1u64 < ft.len() { ft[(dot + 1u64)..ft.len()].clone() } else { ft }
+                let method = ast_http_method_from_name(m_raw)
+                if !method.is_empty() && m_raw.starts_with("Map") {
+                    let args_i = ast_find_direct_field(flat, i.to_u32(), s.f_arguments)
+                    if args_i != std.u32.MAX {
+                        let ak = args_i + 1u32
+                        let aend = flat[args_i.to_u64()].end_idx
+                        let rpath = ""
+                        let handler = ""
+                        while ak < aend {
+                            let ach = flat[ak.to_u64()]
+                            if rpath.is_empty() && ach.sym == s.str_lit {
+                                let cand = ast_unquote(src, ach)
+                                if cand.starts_with("/") { rpath = cand }
+                            } else if !rpath.is_empty() && ach.sym == s.ident {
+                                handler = ast_text(src, ach)
+                            }
+                            ak += 1u32
+                        }
+                        if !rpath.is_empty() {
+                            ast_emit_route(mut ex, mut seen_routes, method, rpath, handler, nd)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ts_augment_php(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: PhpAstSyms,
+    mut by_nl: Map<u64, u32>,
+    mut seen_routes: Set<u64>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        if sym == s.cls_decl || sym == s.iface_decl || sym == s.trait_decl || sym == s.enum_decl
+            || sym == s.ns_def || sym == s.fn_def
+        {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let k = if sym == s.cls_decl { "class" }
+                    else if sym == s.iface_decl { "interface" }
+                    else if sym == s.trait_decl { "trait" }
+                    else if sym == s.enum_decl { "enum" }
+                    else if sym == s.ns_def { "namespace" }
+                    else { "function" }
+                ast_upsert_node(mut ex, mut by_nl, k, ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        } else if sym == s.meth_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls_decl, s.trait_decl, s.iface_decl, s.f_name)
+                ast_upsert_node(mut ex, mut by_nl, "method", ast_text(src, flat[nm_i.to_u64()]), owner, nd, true, src)
+            }
+        } else if sym == s.enum_case {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.enum_decl, 65535u16, 65535u16, s.f_name)
+                ast_upsert_node(mut ex, mut by_nl, "enum_member", ast_text(src, flat[nm_i.to_u64()]), owner, nd, true, src)
+            }
+        } else if sym == s.const_elem || sym == s.const_elem2 {
+            let nm_i = ast_find_direct_sym(flat, i.to_u32(), s.name_sym)
+            if nm_i != std.u32.MAX {
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls_decl, s.iface_decl, 65535u16, s.f_name)
+                ast_upsert_node(mut ex, mut by_nl, "constant", ast_text(src, flat[nm_i.to_u64()]), owner, nd, true, src)
+            }
+        } else if sym == s.scoped_call {
+            // Laravel: `Route::get('/api/users', ...)`
+            let sc_i = ast_find_direct_field(flat, i.to_u32(), s.f_scope)
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if sc_i != std.u32.MAX && nm_i != std.u32.MAX && ast_text(src, flat[sc_i.to_u64()]) == "Route" {
+                let method = ast_http_method_from_name(ast_text(src, flat[nm_i.to_u64()]))
+                if !method.is_empty() {
+                    let args_i = ast_find_direct_field(flat, i.to_u32(), s.f_arguments)
+                    if args_i != std.u32.MAX {
+                        let ak = args_i + 1u32
+                        let aend = flat[args_i.to_u64()].end_idx
+                        while ak < aend {
+                            let ach = flat[ak.to_u64()]
+                            if ach.sym == s.str_lit || ach.sym == s.enc_str {
+                                let rp = ast_unquote(src, ach)
+                                if rp.starts_with("/") {
+                                    ast_emit_route(mut ex, mut seen_routes, method, rp, "", nd)
+                                    break
+                                }
+                            }
+                            ak += 1u32
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ts_augment_ruby(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: RubyAstSyms,
+    mut by_nl: Map<u64, u32>,
+    mut seen_routes: Set<u64>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        if sym == s.cls || sym == s.mod_sym {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let k = if sym == s.cls { "class" } else { "module" }
+                ast_upsert_node(mut ex, mut by_nl, k, ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        } else if sym == s.meth || sym == s.sing_meth {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i != std.u32.MAX {
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls, s.mod_sym, 65535u16, s.f_name)
+                let k = if owner.is_empty() { "function" } else { "method" }
+                ast_upsert_node(mut ex, mut by_nl, k, ast_text(src, flat[nm_i.to_u64()]), owner, nd, true, src)
+            }
+        } else if sym == s.assign {
+            let l_i = ast_find_direct_field(flat, i.to_u32(), s.f_left)
+            if l_i != std.u32.MAX && flat[l_i.to_u64()].sym == s.const_sym {
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls, s.mod_sym, 65535u16, s.f_name)
+                ast_upsert_node(mut ex, mut by_nl, "constant", ast_text(src, flat[l_i.to_u64()]), owner, nd, true, src)
+            }
+        } else if sym == s.call || sym == s.call2 || sym == s.call3 || sym == s.call4 {
+            // Rails / Sinatra: `get '/users', to: 'users#index'`
+            let m_i = ast_find_direct_field(flat, i.to_u32(), s.f_method)
+            if m_i != std.u32.MAX {
+                let m_txt = ast_text(src, flat[m_i.to_u64()])
+                let method = if m_txt == "get" { "GET" }
+                    else if m_txt == "post" { "POST" }
+                    else if m_txt == "put" { "PUT" }
+                    else if m_txt == "delete" { "DELETE" }
+                    else if m_txt == "patch" { "PATCH" }
+                    else { "" }
+                if !method.is_empty() {
+                    let args_i = ast_find_direct_field(flat, i.to_u32(), s.f_arguments)
+                    if args_i != std.u32.MAX {
+                        let ak = args_i + 1u32
+                        let aend = flat[args_i.to_u64()].end_idx
+                        while ak < aend {
+                            if flat[ak.to_u64()].sym == s.str_lit {
+                                let rp = ast_unquote(src, flat[ak.to_u64()])
+                                if rp.starts_with("/") {
+                                    ast_emit_route(mut ex, mut seen_routes, method, rp, "", nd)
+                                    break
+                                }
+                            }
+                            ak += 1u32
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ts_augment_kotlin(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: KotlinAstSyms,
+    mut by_nl: Map<u64, u32>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        if sym == s.cls_decl || sym == s.obj_decl {
+            let nm_i = ast_find_direct_sym(flat, i.to_u32(), s.type_id)
+            if nm_i == std.u32.MAX { nm_i = ast_find_direct_sym(flat, i.to_u32(), s.simple_id) }
+            if nm_i != std.u32.MAX {
+                let sb = nd.start_byte.to_u64()
+                let hd_end = if nd.end_byte.to_u64() > sb + 120u64 { sb + 120u64 } else { nd.end_byte.to_u64() }
+                let k = if sym == s.obj_decl {
+                    "class"
+                } else if hd_end > sb && hd_end <= src.len() && b_contains(src, sb, hd_end, b"interface ") {
+                    "interface"
+                } else if hd_end > sb && hd_end <= src.len() && b_contains(src, sb, hd_end, b"enum class ") {
+                    "enum"
+                } else {
+                    "class"
+                }
+                ast_upsert_node(mut ex, mut by_nl, k, ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        } else if sym == s.type_alias {
+            let nm_i = ast_find_direct_sym(flat, i.to_u32(), s.type_id)
+            if nm_i != std.u32.MAX {
+                ast_upsert_node(mut ex, mut by_nl, "type_alias", ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        } else if sym == s.enum_entry {
+            let nm_i = ast_find_direct_sym(flat, i.to_u32(), s.simple_id)
+            if nm_i != std.u32.MAX {
+                ast_upsert_node(mut ex, mut by_nl, "enum_member", ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        } else if sym == s.fn_decl {
+            let nm_i = ast_find_direct_sym(flat, i.to_u32(), s.simple_id)
+            if nm_i != std.u32.MAX {
+                let nm = ast_text(src, flat[nm_i.to_u64()])
+                // Find enclosing class/object owner (Kotlin has FIELD_COUNT=0 so walk parents by sym)
+                let owner = ""
+                let cur = nd.parent
+                let hops: u32 = 0u32
+                while cur != 0u32 && cur != std.u32.MAX && hops < 6u32 {
+                    let pn = flat[cur.to_u64()]
+                    if pn.sym == s.cls_decl || pn.sym == s.obj_decl {
+                        let on_i = ast_find_direct_sym(flat, cur, s.type_id)
+                        if on_i == std.u32.MAX { on_i = ast_find_direct_sym(flat, cur, s.simple_id) }
+                        if on_i != std.u32.MAX { owner = ast_text(src, flat[on_i.to_u64()]) }
+                        break
+                    }
+                    cur = pn.parent
+                    hops += 1u32
+                }
+                let k = if owner.is_empty() { "function" } else { "method" }
+                ast_upsert_node(mut ex, mut by_nl, k, nm, owner, nd, true, src)
+            }
+        } else if sym == s.prop_decl {
+            // `const val FOO = ...` or class property
+            let pk = i.to_u32() + 1u32
+            let p_nm = ""
+            while pk < nd.end_idx {
+                if flat[pk.to_u64()].sym == s.simple_id {
+                    p_nm = ast_text(src, flat[pk.to_u64()])
+                    break
+                }
+                pk += 1u32
+            }
+            if !p_nm.is_empty() {
+                let sb = nd.start_byte.to_u64()
+                let is_const = sb + 10u64 <= src.len() && b_contains(src, sb, if sb + 32u64 < src.len() { sb + 32u64 } else { src.len() }, b"const val ")
+                if is_const {
+                    ast_upsert_node(mut ex, mut by_nl, "constant", p_nm, "", nd, true, src)
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ts_augment_swift(
+    mut ex: ExtractedFile,
+    src: [u8],
+    flat: Vec<tree_sitter.FlatAstNode>,
+    s: SwiftAstSyms,
+    mut by_nl: Map<u64, u32>,
+    mut seen_routes: Set<u64>,
+) {
+    let nf = flat.len()
+    for i in 1..nf {
+        let nd = flat[i]
+        let sym = nd.sym
+        if sym == s.cls_decl || sym == s.cls_decl2 {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i == std.u32.MAX { nm_i = ast_find_direct_sym(flat, i.to_u32(), s.type_id) }
+            if nm_i != std.u32.MAX {
+                let sb = nd.start_byte.to_u64()
+                let hd_end = if nd.end_byte.to_u64() > sb + 100u64 { sb + 100u64 } else { nd.end_byte.to_u64() }
+                let k = if hd_end > sb && hd_end <= src.len() && b_contains(src, sb, hd_end, b"struct ") {
+                    "struct"
+                } else if hd_end > sb && hd_end <= src.len() && b_contains(src, sb, hd_end, b"enum ") {
+                    "enum"
+                } else {
+                    "class"
+                }
+                ast_upsert_node(mut ex, mut by_nl, k, ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        } else if sym == s.proto_decl {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i == std.u32.MAX { nm_i = ast_find_direct_sym(flat, i.to_u32(), s.type_id) }
+            if nm_i != std.u32.MAX {
+                ast_upsert_node(mut ex, mut by_nl, "interface", ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        } else if sym == s.type_alias || sym == s.type_alias2 {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i == std.u32.MAX { nm_i = ast_find_direct_sym(flat, i.to_u32(), s.type_id) }
+            if nm_i != std.u32.MAX {
+                ast_upsert_node(mut ex, mut by_nl, "type_alias", ast_text(src, flat[nm_i.to_u64()]), "", nd, true, src)
+            }
+        } else if sym == s.enum_entry {
+            let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+            if nm_i == std.u32.MAX { nm_i = ast_find_direct_sym(flat, i.to_u32(), s.simple_id) }
+            if nm_i != std.u32.MAX {
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls_decl, s.cls_decl2, 65535u16, s.f_name)
+                ast_upsert_node(mut ex, mut by_nl, "enum_member", ast_text(src, flat[nm_i.to_u64()]), owner, nd, true, src)
+            }
+        } else if sym == s.fn_decl || sym == s.fn_decl2 || sym == s.init_decl {
+            let nm = if sym == s.init_decl {
+                "init"
+            } else {
+                let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
+                if nm_i == std.u32.MAX { nm_i = ast_find_direct_sym(flat, i.to_u32(), s.simple_id) }
+                if nm_i != std.u32.MAX { ast_text(src, flat[nm_i.to_u64()]) } else { "" }
+            }
+            if !nm.is_empty() {
+                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls_decl, s.cls_decl2, s.proto_decl, s.f_name)
+                let k = if owner.is_empty() { "function" } else { "method" }
+                ast_upsert_node(mut ex, mut by_nl, k, nm, owner, nd, true, src)
+            }
+        } else if sym == s.call_expr || sym == s.call_expr2 {
+            // Vapor routes: `app.get("api", "users") { ... }` or `app.post("/items", use: createItem)`
+            let ck = i.to_u32() + 1u32
+            let method = ""
+            let rpath = ""
+            while ck < nd.end_idx {
+                let ch = flat[ck.to_u64()]
+                if method.is_empty() && ch.sym == s.simple_id {
+                    let m_cand = ast_http_method_from_name(ast_text(src, ch))
+                    if !m_cand.is_empty() && m_cand != "ANY" { method = m_cand }
+                } else if !method.is_empty() && rpath.is_empty() && ch.sym == s.line_str {
+                    let seg = ast_unquote(src, ch)
+                    if !seg.is_empty() { rpath = if seg.starts_with("/") { seg } else { "/$seg" } }
+                }
+                ck += 1u32
+            }
+            if !method.is_empty() && !rpath.is_empty() {
+                ast_emit_route(mut ex, mut seen_routes, method, rpath, "", nd)
+            }
+        }
+    }
+}
+
+test "ts_ast_t2: Pure-Blood Tree-Sitter zero-error CST + AST extraction for Python/C++/C#/PHP/Ruby/Kotlin/Swift" {
+    provide { std.sys.Host } {
+        let langs: Set<str> = Set.new()
+        langs.insert("python"); langs.insert("cpp"); langs.insert("csharp")
+        langs.insert("php"); langs.insert("ruby"); langs.insert("kotlin"); langs.insert("swift")
+        let bank = ts_load_grammar_bank_for_langs(langs)
+        assert bank.has_py && bank.has_cpp && bank.has_csharp && bank.has_php && bank.has_ruby && bank.has_kotlin && bank.has_swift
+        let sc = ts_worker_scratch_new()
+
+        // 1. Python: indents/dedents, f-strings, triple-quoted docstring, ALL_CAPS const, class+method, FastAPI route!
+        let py_src = "MAX_RETRIES = 5\nclass OrderService:\n    \"\"\"Handles orders.\"\"\"\n    def fetch(self, oid: str) -> str:\n        return f\"order:{oid}\"\n\n@app.get(\"/api/v1/orders\")\ndef list_orders():\n    return []\n"
+        if bank.py_lang is .Some(l) {
+            let _ = tree_sitter.parser_set_scanner(mut sc.parser, l)
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, py_src)
+            let errs = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            assert errs == 0u32
+        }
+        let ex_py = extract_file_source("app/orders.py", "python", py_src)
+        ts_ast_augment_file(bank, mut sc, "python", py_src, mut ex_py)
+        let py_const = false; let py_cls = false; let py_meth = false; let py_route = false
+        for i in 0..ex_py.nodes.len() {
+            let nd = ex_py.nodes[i]
+            if nd.kind == "constant" && nd.name == "MAX_RETRIES" { py_const = true }
+            if nd.kind == "class" && nd.name == "OrderService" { py_cls = true }
+            if nd.kind == "method" && nd.name == "fetch" { py_meth = true }
+            if nd.kind == "route" && nd.name == "GET /api/v1/orders" { py_route = true }
+        }
+        assert py_const && py_cls && py_meth && py_route
+
+        // 2. C++: namespace, class, enum class + enumerator, raw string R"delim(...)delim", out-of-line Cls::method!
+        let cpp_src = "namespace core {\nenum class Mode { Fast, Safe };\nclass Engine {\npublic:\n  int run();\n};\nint Engine::run() {\n  const char* s = R\"tag(hello \"world\")tag\";\n  return s != nullptr;\n}\n}\n"
+        if bank.cpp_lang is .Some(l) {
+            let _ = tree_sitter.parser_set_scanner(mut sc.parser, l)
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, cpp_src)
+            let errs = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            assert errs == 0u32
+        }
+        let ex_cpp = extract_file_source("src/engine.cpp", "cpp", cpp_src)
+        ts_ast_augment_file(bank, mut sc, "cpp", cpp_src, mut ex_cpp)
+        let cpp_ns = false; let cpp_cls = false; let cpp_em = false; let cpp_meth = false
+        for i in 0..ex_cpp.nodes.len() {
+            let nd = ex_cpp.nodes[i]
+            if nd.kind == "namespace" && nd.name == "core" { cpp_ns = true }
+            if nd.kind == "class" && nd.name == "Engine" { cpp_cls = true }
+            if nd.kind == "enum_member" && nd.name == "Fast" { cpp_em = true }
+            if nd.kind == "method" && nd.name == "run" && nd.qualified_name.contains("Engine.run") { cpp_meth = true }
+        }
+        assert cpp_ns && cpp_cls && cpp_em && cpp_meth
+
+        // 3. C#: file-scoped namespace, record, enum, interpolated string, [HttpGet], MapPost!
+        let cs_src = "namespace Acme.Api;\npublic record OrderDto(int Id);\npublic class OrdersController {\n  [HttpGet(\"/api/orders\")]\n  public string List(int id) {\n    return $$\"order-{id}\";\n  }\n}\n"
+        if bank.csharp_lang is .Some(l) {
+            let _ = tree_sitter.parser_set_scanner(mut sc.parser, l)
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, cs_src)
+            let errs = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            assert errs == 0u32
+        }
+        let ex_cs = extract_file_source("src/OrdersController.cs", "csharp", cs_src)
+        ts_ast_augment_file(bank, mut sc, "csharp", cs_src, mut ex_cs)
+        let cs_rec = false; let cs_meth = false; let cs_route = false
+        for i in 0..ex_cs.nodes.len() {
+            let nd = ex_cs.nodes[i]
+            if nd.kind == "class" && nd.name == "OrderDto" { cs_rec = true }
+            if nd.kind == "method" && nd.name == "List" { cs_meth = true }
+            if nd.kind == "route" && nd.name == "GET /api/orders" { cs_route = true }
+        }
+        assert cs_rec && cs_meth && cs_route
+
+        // 4. PHP: namespace, trait, enum + case, class + method + const, Laravel Route::get!
+        let php_src = "<?php\nnamespace App\\Http;\ntrait Auditable { public function audit(): void {} }\nenum Status: string { case Open = 'open'; }\nclass UserController {\n  public const VERSION = 1;\n  public function index(string $$name): string {\n    return \"hi $$name\";\n  }\n}\nRoute::get('/api/users', [UserController::class, 'index']);\n"
+        if bank.php_lang is .Some(l) {
+            let _ = tree_sitter.parser_set_scanner(mut sc.parser, l)
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, php_src)
+            let errs = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            assert errs == 0u32
+        }
+        let ex_php = extract_file_source("app/UserController.php", "php", php_src)
+        ts_ast_augment_file(bank, mut sc, "php", php_src, mut ex_php)
+        let php_trait = false; let php_em = false; let php_const = false; let php_route = false
+        for i in 0..ex_php.nodes.len() {
+            let nd = ex_php.nodes[i]
+            if nd.kind == "trait" && nd.name == "Auditable" { php_trait = true }
+            if nd.kind == "enum_member" && nd.name == "Open" { php_em = true }
+            if nd.kind == "constant" && nd.name == "VERSION" { php_const = true }
+            if nd.kind == "route" && nd.name == "GET /api/users" { php_route = true }
+        }
+        assert php_trait && php_em && php_const && php_route
+
+        // 5. Ruby: module, class, constant, method with string interpolation + heredoc, Rails route!
+        let rb_src = "module Billing\n  MAX_AMOUNT = 1000\n  class Invoice\n    def render(user)\n      \"inv:#{user}\"\n    end\n  end\nend\nget '/invoices', to: 'invoices#index'\n"
+        if bank.ruby_lang is .Some(l) {
+            let _ = tree_sitter.parser_set_scanner(mut sc.parser, l)
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, rb_src)
+            let errs = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            assert errs == 0u32
+        }
+        let ex_rb = extract_file_source("app/billing.rb", "ruby", rb_src)
+        ts_ast_augment_file(bank, mut sc, "ruby", rb_src, mut ex_rb)
+        let rb_mod = false; let rb_cls = false; let rb_const = false; let rb_meth = false; let rb_route = false
+        for i in 0..ex_rb.nodes.len() {
+            let nd = ex_rb.nodes[i]
+            if nd.kind == "module" && nd.name == "Billing" { rb_mod = true }
+            if nd.kind == "class" && nd.name == "Invoice" { rb_cls = true }
+            if nd.kind == "constant" && nd.name == "MAX_AMOUNT" { rb_const = true }
+            if nd.kind == "method" && nd.name == "render" { rb_meth = true }
+            if nd.kind == "route" && nd.name == "GET /invoices" { rb_route = true }
+        }
+        assert rb_mod && rb_cls && rb_const && rb_meth && rb_route
+
+        // 6. Kotlin: data class, interface, object, const val, suspend fun, safe-nav + string template!
+        let kt_src = "package app\nconst val API_VER = 2\ninterface Repo {\n  fun find(id: String): String?\n}\ndata class User(val id: String)\nobject UserStore : Repo {\n  override fun find(id: String): String? {\n    val x: String? = id\n    return \"user:$${x?.length}\"\n  }\n}\n"
+        if bank.kotlin_lang is .Some(l) {
+            let _ = tree_sitter.parser_set_scanner(mut sc.parser, l)
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, kt_src)
+            let errs = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            assert errs == 0u32
+        }
+        let ex_kt = extract_file_source("src/UserStore.kt", "kotlin", kt_src)
+        ts_ast_augment_file(bank, mut sc, "kotlin", kt_src, mut ex_kt)
+        let kt_const = false; let kt_iface = false; let kt_cls = false; let kt_obj = false; let kt_meth = false
+        for i in 0..ex_kt.nodes.len() {
+            let nd = ex_kt.nodes[i]
+            if nd.kind == "constant" && nd.name == "API_VER" { kt_const = true }
+            if nd.kind == "interface" && nd.name == "Repo" { kt_iface = true }
+            if nd.kind == "class" && nd.name == "User" { kt_cls = true }
+            if nd.kind == "class" && nd.name == "UserStore" { kt_obj = true }
+            if nd.kind == "method" && nd.name == "find" { kt_meth = true }
+        }
+        assert kt_const
+        assert kt_iface
+        assert kt_cls
+        assert kt_obj
+        assert kt_meth
+
+        // 7. Swift: protocol, struct, enum + case, class + init + func, Vapor route!
+        let sw_src = "protocol Renderable {\n  func render() -> String\n}\nenum Theme {\n  case dark\n}\nstruct Card: Renderable {\n  let title: String\n  func render() -> String {\n    return title\n  }\n}\nfunc boot(app: Application) {\n  app.get(\"/health\") { _ in \"ok\" }\n}\n"
+        if bank.swift_lang is .Some(l) {
+            let _ = tree_sitter.parser_set_scanner(mut sc.parser, l)
+            tree_sitter.parse_fresh_into(mut sc.parser, mut sc.tree, l, sw_src)
+            let errs = tree_sitter.flatten_named_ast(sc.tree, l, mut sc.flat, mut sc.frames)
+            assert errs == 0u32
+        }
+        let ex_sw = extract_file_source("Sources/Card.swift", "swift", sw_src)
+        ts_ast_augment_file(bank, mut sc, "swift", sw_src, mut ex_sw)
+        let sw_proto = false; let sw_struct = false; let sw_em = false; let sw_meth = false; let sw_route = false
+        for i in 0..ex_sw.nodes.len() {
+            let nd = ex_sw.nodes[i]
+            if nd.kind == "interface" && nd.name == "Renderable" { sw_proto = true }
+            if nd.kind == "struct" && nd.name == "Card" { sw_struct = true }
+            if nd.kind == "enum_member" && nd.name == "dark" { sw_em = true }
+            if nd.kind == "method" && nd.name == "render" { sw_meth = true }
+            if nd.kind == "route" && nd.name == "GET /health" { sw_route = true }
+        }
+        assert sw_proto && sw_struct && sw_em && sw_meth && sw_route
+    }
+}

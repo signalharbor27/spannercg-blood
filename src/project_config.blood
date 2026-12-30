@@ -1,0 +1,512 @@
+/// Security guards (#383 secret-value protection, #527 symlink containment),
+/// writer FileLock, `spannercg.json` project config, full nested `.gitignore`
+/// glob/negation matcher, SCIP downgrade guard, and terminal UI/progress helpers.
+namespace spannercg_blood
+
+pub const APP_VERSION: str = "0.1.0"
+pub const EXTRACTION_VERSION: u32 = 25u32
+pub const SCHEMA_VERSION: u32 = 10u32
+pub const MAX_FILE_SIZE_BYTES: u64 = 1_048_576u64 // 1 MiB (parity with orig `index.ts:150`)
+pub const MAX_FILE_PATH_BYTES: u64 = 1024u64
+
+/// #383: Config-leaf secret-value guard.
+/// Constants in config/properties languages often hold credentials/API keys on disk.
+/// SpannerCG surfaces the KEY name only and never exposes the raw value line to agents.
+pub fn is_config_leaf_node(kind: str, language: str) -> bool {
+    if kind != "constant" && kind != "property" && kind != "variable" && kind != "field" { return false }
+    match language {
+        "yaml" | "toml" | "properties" | "ini" | "dotenv" | "env" | "json" | "hcl" | "terraform" | "xml" => true,
+        _ => false,
+    }
+}
+
+/// Checks whether `child` is `parent` itself or lexically underneath `parent`.
+pub fn is_within_dir(child: str, parent: str) -> bool {
+    let c = std.path.normalize(child)
+    let p = std.path.normalize(parent)
+    if p == "/" { return c.starts_with("/") }
+    c == p || c.starts_with("$p/")
+}
+
+/// Resolves symlinks along `path` (bounded to 40 hops to prevent ELOOP).
+/// Returns `.Some(canonical)` when resolvable (or lexical path on ENOENT for pending files),
+/// and `.None` on symlink loops or unexpected I/O errors.
+pub fn canonicalize_path_bounded(path: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = std.path.normalize(path)
+    let hops: u32 = 0u32
+    while hops < 40u32 {
+        // Walk path prefixes to resolve any intermediate symlink components
+        let segs = cur.split("/")
+        let is_abs = cur.starts_with("/")
+        let built = if is_abs { "/" } else { "" }
+        let expanded = false
+        for si in 0..segs.len() {
+            let seg = segs[si]
+            if seg.is_empty() || seg == "." { continue }
+            let next_p = if built.is_empty() {
+                seg.clone()
+            } else if built == "/" {
+                "/$seg"
+            } else {
+                "$built/$seg"
+            }
+            let link_opt: Option<str> = try {
+                let target = std.sys.Fs.read_link(next_p)?
+                .Some(target)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if link_opt is .Some(target) {
+                let resolved_prefix = if target.starts_with("/") {
+                    target
+                } else if built.is_empty() {
+                    target
+                } else if built == "/" {
+                    "/$target"
+                } else {
+                    "$built/$target"
+                }
+                let rest: Vec<str> = []
+                for rj in (si + 1u64)..segs.len() {
+                    if !segs[rj].is_empty() { rest.push(segs[rj].clone()) }
+                }
+                let joined = if rest.is_empty() {
+                    resolved_prefix
+                } else {
+                    "$resolved_prefix/${std.text.join(rest, "/")}"
+                }
+                cur = std.path.normalize(joined)
+                expanded = true
+                hops += 1u32
+                break
+            } else {
+                built = next_p
+            }
+        }
+        if !expanded {
+            return .Some(if built.is_empty() { "." } else { built })
+        }
+    }
+    .None
+}
+
+/// #527: Two-layer lexical + symlink-aware path containment check.
+/// Rejects `../` traversal and in-repo symlinks pointing outside `project_root`.
+/// Content-serving sinks MUST pass `allow_symlink_escape = false`.
+pub fn validate_path_within_root(project_root: str, file_path: str, allow_symlink_escape: bool) -> Option<str> needs { std.sys.Fs } {
+    if project_root.is_empty() || file_path.is_empty() { return .None }
+    let norm_root = std.path.normalize(project_root)
+    let combined = if file_path.starts_with("/") {
+        std.path.normalize(file_path)
+    } else if norm_root == "/" {
+        std.path.normalize("/$file_path")
+    } else {
+        std.path.normalize("$norm_root/$file_path")
+    }
+    // Layer 1: lexical containment
+    if !is_within_dir(combined, norm_root) { return .None }
+
+    // Layer 2: realpath symlink containment
+    let .Some(real_root) = canonicalize_path_bounded(norm_root) else { return .None }
+    let .Some(real_resolved) = canonicalize_path_bounded(combined) else { return .None }
+    if allow_symlink_escape { return .Some(real_resolved) }
+    if is_within_dir(real_resolved, real_root) { .Some(real_resolved) } else { .None }
+}
+
+/// Refuses indexing `/` or `$HOME` or sensitive OS root directories unless `--force`.
+pub fn unsafe_index_root_reason(dir: str) -> Option<str> needs { std.sys.Env } {
+    let norm = std.path.normalize(dir)
+    if norm == "/" || norm == "/etc" || norm == "/usr" || norm == "/var" || norm == "/bin"
+        || norm == "/sbin" || norm == "/lib" || norm == "/proc" || norm == "/sys" || norm == "/dev"
+        || norm == "/System" || norm == "/Library" || norm == "/Windows" {
+        return .Some("refusing to index system directory '$norm' (pass --force to override)")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let hnorm = std.path.normalize(home)
+        if !hnorm.is_empty() && norm == hnorm {
+            return .Some("refusing to index home directory '$norm' (pass --force to override)")
+        }
+    }
+    .None
+}
+
+/// Resolves the local graph data directory (honors `SPANNERCG_DIR` override).
+pub fn resolve_data_dir(root: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SPANNERCG_DIR") is .Some(custom) {
+        let t = custom.trim()
+        if !t.is_empty() { return std.path.normalize(t) }
+    }
+    "$root/.spannercg-blood"
+}
+
+/// Safe `exists` wrapper returning `false` on `IoError`.
+pub fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn fs_mkdir_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fs_write_text_quiet(path: str, content: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(path, content)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fs_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fs_remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bytes_to_str_opt(b: std.bytes.Bytes) -> Option<str> {
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn bytes_into_str_opt(move b: std.bytes.Bytes) -> Option<str> {
+    try { .Some(std.bytes.Bytes.into_str(move b)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn utf8_slice_opt(b: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(b)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    try { .Some(std.num.parse_u32(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn fs_close_quiet(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn stdio_write_quiet(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fs_list_opt(dir: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn fs_write_bytes_quiet(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, data)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn path_parent_opt(path: str) -> Option<str> {
+    try { .Some(std.path.parent(path)?) } catch { std.NotFound => .None }
+}
+
+/// Auto-writes `.gitignore` (`*\n!.gitignore\n`) inside the data dir so graph files are never committed.
+pub fn ensure_data_dir_gitignore(data_dir: str) needs { std.sys.Fs } {
+    let _ = fs_mkdir_quiet(data_dir)
+    let gi = "$data_dir/.gitignore"
+    if !fs_exists_quiet(gi) {
+        let _ = fs_write_text_quiet(gi, "*\n!.gitignore\n")
+    }
+}
+
+/// Run-level SCIP downgrade guard (`ScipGuardError` parity with `src/db/scip-guard.ts`).
+priv fn check_scip_downgrade_guard(remote_covered: bool, scip_supplied: bool, no_scip_guard: bool) -> Result<(), str> {
+    if scip_supplied || no_scip_guard || !remote_covered {
+        return .Ok(())
+    }
+    .Err("ScipGuardError: Refusing to update — the graph carries compiler-verified SCIP coverage and this run omitted --scip. Re-run with --scip <artifact>, or pass --no-scip-guard to accept the downgrade.")
+}
+
+// ---------------------------------------------------------------------------
+// Project Config (`spannercg.json`)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct ProjectConfig {
+    pub extensions: Map<str, str> = Map.new()
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    pub include_ignored: Vec<str> = []
+    pub repo_id: str = ""
+    pub spanner_project: str = ""
+    pub spanner_instance: str = ""
+    pub spanner_database: str = ""
+}
+
+/// Loads `spannercg.json` from `root` (or `root/.spannercg/config.json`) if present.
+pub fn load_project_config(root: str) -> ProjectConfig needs { std.sys.Fs } {
+    let paths: Vec<str> = ["$root/spannercg.json", "$root/.spannercg/config.json"]
+    for pi in 0..paths.len() {
+        let raw = try { std.sys.Fs.read_text(paths[pi])? } catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        // Support camelCase `includeIgnored` as well as snake_case `include_ignored`
+        let norm = raw.replace("\"includeIgnored\"", "\"include_ignored\"")
+            .replace("\"repoId\"", "\"repo_id\"")
+            .replace("\"spannerProject\"", "\"spanner_project\"")
+            .replace("\"spannerInstance\"", "\"spanner_instance\"")
+            .replace("\"spannerDatabase\"", "\"spanner_database\"")
+        let decoded: Option<ProjectConfig> = try {
+            .Some(std.json.decode<ProjectConfig>(norm)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if decoded is .Some(cfg) { return cfg }
+    }
+    ProjectConfig {}
+}
+
+pub fn save_project_config(root: str, cfg: ProjectConfig) -> Result<(), str> needs { std.sys.Fs } {
+    let raw = std.json.encode(cfg)
+    let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+    try { std.sys.write_text("$root/spannercg.json", "$pretty\n")? } catch {
+        std.sys.IoError { .. } => return .Err("failed to write $root/spannercg.json")
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Full Gitignore / Glob Matcher (`*`, `?`, `**`, `[abc]`, `!` negation, nested)
+// ---------------------------------------------------------------------------
+
+/// Matches a gitignore/glob pattern against a string (`*`, `?`, `**`, `[abc]`).
+/// Pure DP/backtracking matcher — zero regex dependency, handles `**/` zero-or-more dirs.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pb: [u8] = pattern
+    let tb: [u8] = text
+    glob_match_bytes(pb, 0u64, tb, 0u64)
+}
+
+priv fn glob_match_bytes(p: [u8], pi0: u64, t: [u8], ti0: u64) -> bool {
+    let pi = pi0
+    let ti = ti0
+    let pn = p.len()
+    let tn = t.len()
+    while pi < pn {
+        let pc = p[pi]
+        if pc == '*' {
+            // Handle `**` (matches across `/`)
+            if pi + 1u64 < pn && p[pi + 1u64] == '*' {
+                let next_pi = pi + 2u64
+                if next_pi < pn && p[next_pi] == '/' { next_pi += 1u64 }
+                // Try matching zero or more chars/segments
+                let k = ti
+                while k <= tn {
+                    if glob_match_bytes(p, next_pi, t, k) { return true }
+                    k += 1u64
+                }
+                return false
+            }
+            // Single `*`: matches any chars except `/`
+            let next_pi = pi + 1u64
+            let k = ti
+            while true {
+                if glob_match_bytes(p, next_pi, t, k) { return true }
+                if k >= tn || t[k] == '/' { break }
+                k += 1u64
+            }
+            return false
+        } else if pc == '?' {
+            if ti >= tn || t[ti] == '/' { return false }
+            pi += 1u64
+            ti += 1u64
+        } else if pc == '[' {
+            if ti >= tn || t[ti] == '/' { return false }
+            let tc = t[ti]
+            let j = pi + 1u64
+            let neg = false
+            if j < pn && (p[j] == '!' || p[j] == '^') { neg = true; j += 1u64 }
+            let matched = false
+            let closed = false
+            while j < pn {
+                if p[j] == ']' { closed = true; j += 1u64; break }
+                if j + 2u64 < pn && p[j + 1u64] == '-' && p[j + 2u64] != ']' {
+                    if tc >= p[j] && tc <= p[j + 2u64] { matched = true }
+                    j += 3u64
+                } else {
+                    if tc == p[j] { matched = true }
+                    j += 1u64
+                }
+            }
+            if !closed {
+                if tc != '[' { return false }
+                pi += 1u64
+                ti += 1u64
+            } else {
+                if neg { matched = !matched }
+                if !matched { return false }
+                pi = j
+                ti += 1u64
+            }
+        } else {
+            if ti >= tn || t[ti] != pc { return false }
+            pi += 1u64
+            ti += 1u64
+        }
+    }
+    ti == tn
+}
+
+pub struct IgnoreRule {
+    pub base_dir: str
+    pub pattern: str
+    pub negated: bool
+    pub dir_only: bool
+    pub anchored: bool
+}
+
+/// Parses lines of a `.gitignore` file anchored at `base_dir` (empty for repo root).
+pub fn parse_gitignore_rules(raw: str, base_dir: str) -> Vec<IgnoreRule> {
+    let out: Vec<IgnoreRule> = []
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let negated = false
+        let pat = t.clone()
+        if pat.starts_with("!") {
+            negated = true
+            pat = pat[1..pat.len()].clone()
+        }
+        if pat.is_empty() { continue }
+        let dir_only = false
+        if pat.ends_with("/") && pat.len() > 1u64 {
+            dir_only = true
+            pat = pat[0..(pat.len() - 1u64)].clone()
+        }
+        let anchored = false
+        if pat.starts_with("/") {
+            anchored = true
+            pat = pat[1..pat.len()].clone()
+        } else if pat.contains("/") {
+            anchored = true
+        }
+        if pat.is_empty() { continue }
+        out.push(IgnoreRule { base_dir: base_dir.clone(), pattern: pat, negated, dir_only, anchored })
+    }
+    out
+}
+
+/// Evaluates an ordered list of `IgnoreRule`s (last matching rule wins, supporting `!` negation).
+pub fn is_ignored_by_rules(rules: Vec<IgnoreRule>, rel_path: str, is_dir: bool) -> bool {
+    let ignored = false
+    let bn = path_basename(rel_path)
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if r.dir_only && !is_dir { continue }
+        let sub_start: u64 = if r.base_dir.is_empty() {
+            0u64
+        } else if rel_path.starts_with("${r.base_dir}/") {
+            r.base_dir.len() + 1u64
+        } else {
+            continue
+        }
+        let sub_path = rel_path[sub_start..rel_path.len()]
+        let matched = if r.anchored {
+            glob_match(r.pattern, sub_path)
+        } else {
+            glob_match(r.pattern, bn) || glob_match("**/${r.pattern}", sub_path) || glob_match(r.pattern, sub_path)
+        }
+        if matched {
+            ignored = !r.negated
+        }
+    }
+    ignored
+}
+
+// ---------------------------------------------------------------------------
+// Writer FileLock (prevents concurrent index/sync corruption)
+// ---------------------------------------------------------------------------
+
+pub struct RepoFileLock {
+    pub lock_path: str
+    pub held: bool
+}
+
+priv fn fs_write_and_close_quiet(move fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Fs } {
+    let w_ok = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
+    let c_ok = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    w_ok && c_ok
+}
+
+/// Acquires an exclusive writer lock at `$data_dir/index.lock` with stale-lock recovery.
+pub fn acquire_repo_lock(data_dir: str) -> Result<RepoFileLock, str> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = fs_mkdir_quiet(data_dir)
+    let lp = "$data_dir/index.lock"
+    let now_s = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    let fd_res: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open(lp, std.sys.OpenHow.CreateNew)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("locked")
+    }
+    match fd_res {
+        .Ok(fd) => {
+            let body = "ts=$now_s\n"
+            let bb: [u8] = body
+            let _ = fs_write_and_close_quiet(move fd, bb)
+            .Ok(RepoFileLock { lock_path: lp, held: true })
+        }
+        .Err(_) => {
+            // Check staleness (> 15 minutes old -> reclaim)
+            let stale = try {
+                let st = std.sys.Fs.stat(lp)?
+                let mt_s = if st.modified.ns > 0i64 { (st.modified.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
+                now_s > mt_s + 900u64
+            } catch {
+                std.sys.IoError { .. } => true
+            }
+            if stale {
+                let _ = fs_remove_quiet(lp)
+                let fd2 = try { std.sys.Fs.open(lp, std.sys.OpenHow.CreateNew)? } catch {
+                    std.sys.IoError { .. } => return .Err("another spannercg-blood writer holds $lp (run `spannercg-blood unlock` to clear stale lock)")
+                }
+                let body = "ts=$now_s\n"
+                let bb: [u8] = body
+                let _ = fs_write_and_close_quiet(move fd2, bb)
+                return .Ok(RepoFileLock { lock_path: lp, held: true })
+            }
+            .Err("another spannercg-blood writer holds $lp (run `spannercg-blood unlock` to clear stale lock)")
+        }
+    }
+}
+
+pub fn release_repo_lock(mut lock: RepoFileLock) needs { std.sys.Fs } {
+    if lock.held {
+        let _ = fs_remove_quiet(lock.lock_path)
+        lock.held = false
+    }
+}
+
+pub fn force_unlock_repo(data_dir: str) -> bool needs { std.sys.Fs } {
+    let lp = "$data_dir/index.lock"
+    if !fs_exists_quiet(lp) { return false }
+    try { std.sys.Fs.remove(lp)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal UI: Timing Gate
+// ---------------------------------------------------------------------------
+
+/// Engineering timing gate matching `src/ui/timing-log.ts`.
+pub fn should_emit_timing(verbose: bool) -> bool needs { std.sys.Env } {
+    if verbose { return true }
+    if std.sys.Env.var("SPANNERCG_TIMING") is .Some(v) {
+        if v == "1" || v == "true" { return true }
+    }
+    if std.sys.Env.var("SPANNERCG_VERBOSE") is .Some(v) {
+        if v == "1" || v == "true" { return true }
+    }
+    false
+}

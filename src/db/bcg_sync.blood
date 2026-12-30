@@ -1,0 +1,1464 @@
+/// Zero-decode in-place `mmap` binary splice incremental sync (`SCGB0004+EXT6`).
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 6. Zero-Decode Binary Splice Incremental Sync (`SCGB0004+EXT6`)
+//    Splices unchanged files' raw compact node bytes, sorted `sym_idx`, sorted
+//    `seg_idx`, CSR edges, and raw `EXT6` unresolved refs DIRECTLY from `mmap`
+//    with ZERO full-graph `GraphNode` decoding or re-sorting (~10× faster sync!).
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+priv fn raw_ref_tail_bounds(d: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let i = hi
+    while i > lo {
+        i -= 1u64
+        let c = d[i]
+        if c == '.' || c == ':' || c == '/' {
+            return (i + 1u64, hi)
+        }
+    }
+    (lo, hi)
+}
+
+/// Decodes ONLY `name` & `owner` & `return_type` & `is_exported` & `kind` for a single candidate node
+/// during zero-decode delta resolution, returning full `GraphNode` via `mmap_decode_node`.
+@overflow(wrap)
+pub fn sync_binary_splice_zero_decode(
+    root: str,
+    bcg_path: str,
+    mut delta_extracted: Vec<ExtractedFile>,
+    mut changed_set: Set<str>,
+    deleted_set: Set<str>,
+    go_prefix: str,
+    mod_cnt: u32,
+    add_cnt: u32,
+    t_start: u64,
+    t_walk: u64,
+    t_extract: u64,
+) -> Result<SyncStats, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let mapped = match open_mmap_ro(bcg_path) {
+        .Ok(m) => move m
+        .Err(e) => return .Err(e)
+    }
+    let d = mapped.view_of()
+    let h = match parse_bcg_header(d) {
+        .Ok(hdr) => hdr
+        .Err(e) => { close_mmap_ro(move mapped); return .Err(e) }
+    }
+    let old_nf = h.n_files.to_u64()
+    let old_nn = h.n_nodes.to_u64()
+    let old_ne = h.n_edges.to_u64()
+
+    // Locate EXT6 trailer inside `off_scip`; if legacy EXT5 or SCIP-covered, fall back cleanly!
+    let px = h.off_scip
+    if px + 16u64 > d.len() { close_mmap_ro(move mapped); return .Err("fallback") }
+    let old_root = read_len_str(d, mut px)
+    let _old_scip_hash = read_len_str(d, mut px)
+    let n_defs = read_u32_le(d, mut px).to_u64()
+    if n_defs > 0u64 { close_mmap_ro(move mapped); return .Err("fallback") }
+    let n_ext = read_u32_le(d, mut px).to_u64()
+    if n_ext > 0u64 { close_mmap_ro(move mapped); return .Err("fallback") }
+    if px + 20u64 > d.len() || d[px] != 'E' || d[px + 1u64] != 'X' || d[px + 2u64] != 'T' || d[px + 3u64] != '6' {
+        close_mmap_ro(move mapped)
+        return .Err("fallback")
+    }
+    px += 4u64
+    let ext_ver = read_u32_le(d, mut px)
+    let sch_ver = read_u32_le(d, mut px)
+    let _old_unres_cnt = read_u32_le(d, mut px)
+    let old_n_ur = read_u32_le(d, mut px).to_u64()
+    let ext6_data_off = px
+
+    // 1. Decode ONLY `old_files` (14k–18k records, ~2ms) + prefix sums `old_file_base`!
+    let old_files: Vec<FileRecord> = Vec.with_capacity<FileRecord>(old_nf)
+    let old_file_base: Vec<u32> = Vec.with_capacity<u32>(old_nf)
+    let old_file_idx_by_path: Map<str, u32> = Map.with_capacity<str, u32>(old_nf + 16u64)
+    let cursor_oi: u32 = 0u32
+    for fi in 0..old_nf {
+        let f = mmap_decode_file(d, h, fi.to_u32())
+        old_file_idx_by_path.insert(f.path.clone(), fi.to_u32())
+        old_file_base.push(cursor_oi)
+        cursor_oi += f.node_count
+        old_files.push(f)
+    }
+
+    // 2. O(changed) Population Gate directly on `mmap` (decodes ONLY ~20 nodes of changed/deleted files!)
+    let old_pop_by_file: Map<str, Vec<str>> = Map.new()
+    let old_exp_by_file: Map<str, Set<str>> = Map.new()
+    let changed_sym_names: Set<str> = Set.new()
+    let exported_removed_files: Set<str> = Set.new()
+    for fi in 0..old_nf {
+        let fp = old_files[fi].path
+        let base = old_file_base[fi]
+        let cnt = old_files[fi].node_count
+        if deleted_set.contains(fp) {
+            for k in 0..cnt {
+                let oi = base + k
+                if oi >= h.n_nodes { break }
+                let nd = mmap_decode_node(d, h, oi)
+                if nd.kind == "file" { continue }
+                changed_sym_names.insert(nd.name.clone())
+                if nd.is_exported { exported_removed_files.insert(fp.clone()) }
+            }
+        } else if changed_set.contains(fp) {
+            let pop_v: Vec<str> = []
+            let exp_s: Set<str> = Set.new()
+            for k in 0..cnt {
+                let oi = base + k
+                if oi >= h.n_nodes { break }
+                let nd = mmap_decode_node(d, h, oi)
+                if nd.kind == "file" { continue }
+                pop_v.push("${nd.id}:${nd.name}")
+                if nd.is_exported { exp_s.insert(nd.name.clone()) }
+            }
+            if !pop_v.is_empty() { old_pop_by_file.insert(fp.clone(), pop_v) }
+            if !exp_s.is_empty() { old_exp_by_file.insert(fp.clone(), exp_s) }
+        }
+    }
+    for di in 0..delta_extracted.len() {
+        let ex = delta_extracted[di]
+        let new_pop: Vec<str> = []
+        let new_exp: Set<str> = Set.new()
+        for ni in 1..ex.nodes.len() {
+            new_pop.push("${ex.nodes[ni].id}:${ex.nodes[ni].name}")
+            if ex.nodes[ni].is_exported { new_exp.insert(ex.nodes[ni].name.clone()) }
+        }
+        new_pop.sort()
+        let old_pop = old_pop_by_file.lookup(ex.file.path) ?? []
+        old_pop.sort()
+        if new_pop != old_pop {
+            let old_set: Set<str> = Set.new()
+            for oi in 0..old_pop.len() { old_set.insert(old_pop[oi].clone()) }
+            let new_set: Set<str> = Set.new()
+            for ni in 0..new_pop.len() { new_set.insert(new_pop[ni].clone()) }
+            for ni in 0..new_pop.len() {
+                let s = new_pop[ni]
+                if !old_set.contains(s) {
+                    let col = try { s.find(":")? } catch { std.NotFound => 0u64 }
+                    if col > 0u64 && col + 1u64 < s.len() { changed_sym_names.insert(s[(col + 1u64)..s.len()].clone()) }
+                }
+            }
+            let old_exp = old_exp_by_file.lookup(ex.file.path) ?? Set.new()
+            for oi in 0..old_pop.len() {
+                let s = old_pop[oi]
+                if !new_set.contains(s) {
+                    let col = try { s.find(":")? } catch { std.NotFound => 0u64 }
+                    if col > 0u64 && col + 1u64 < s.len() {
+                        let nm = s[(col + 1u64)..s.len()].clone()
+                        changed_sym_names.insert(nm.clone())
+                        if old_exp.contains(nm) && !new_exp.contains(nm) {
+                            exported_removed_files.insert(ex.file.path.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let csr_out_edges_off = h.off_csr_out + ((old_nn + 1u64) * 4u64)
+    let csr_in_idx_off = h.off_csr_in + ((old_nn + 1u64) * 4u64)
+
+    // O(log N) mmap caller discovery for Population Gate rebinding (ZERO 1.86M edge scan!)
+    if !changed_sym_names.is_empty() || !exported_removed_files.is_empty() {
+        let rebind_paths: Vec<str> = []
+        let seen_rb: Set<str> = Set.new()
+        let sym_items = changed_sym_names.items_view()
+        for si in 0..sym_items.len() {
+            let nm = sym_items[si]
+            let th = fnv1a_lower_str(nm)
+            let lo: u64 = 0u64
+            let hi: u64 = old_nn
+            while lo < hi {
+                let mid = lo + ((hi - lo) / 2u64)
+                if peek_u64_le(d, h.off_sym_idx + (mid * 12u64)) < th { lo = mid + 1u64 } else { hi = mid }
+            }
+            let p = lo
+            while p < old_nn && peek_u64_le(d, h.off_sym_idx + (p * 12u64)) == th {
+                let oi = peek_u32_le(d, h.off_sym_idx + (p * 12u64) + 8u64)
+                if oi < h.n_nodes {
+                    let nd = mmap_decode_node(d, h, oi)
+                    if nd.name == nm {
+                        let s0 = peek_u32_le(d, h.off_csr_in + (oi.to_u64() * 4u64)).to_u64()
+                        let s1 = peek_u32_le(d, h.off_csr_in + ((oi.to_u64() + 1u64) * 4u64)).to_u64()
+                        if s0 <= s1 && s1 <= old_ne {
+                            for k in s0..s1 {
+                                let ei = peek_u32_le(d, csr_in_idx_off + (k * 4u64)).to_u64()
+                                if ei >= old_ne { continue }
+                                let e = peek_compact_edge(d, csr_out_edges_off + (ei * 16u64))
+                                if e.prov_code != 2u8 { continue }
+                                let sfi = mmap_node_file_idx(d, h, e.src_idx)
+                                if sfi < h.n_files {
+                                    let sfp = old_files[sfi.to_u64()].path
+                                    if !changed_set.contains(sfp) && !deleted_set.contains(sfp) && !seen_rb.contains(sfp) {
+                                        seen_rb.insert(sfp.clone())
+                                        rebind_paths.push(sfp.clone())
+                                        changed_set.insert(sfp.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                p += 1u64
+            }
+        }
+        let exp_items = exported_removed_files.items_view()
+        for ei in 0..exp_items.len() {
+            if old_file_idx_by_path.lookup(exp_items[ei]) is .Some(efi) {
+                let fnd = old_file_base[efi.to_u64()]
+                let s0 = peek_u32_le(d, h.off_csr_in + (fnd.to_u64() * 4u64)).to_u64()
+                let s1 = peek_u32_le(d, h.off_csr_in + ((fnd.to_u64() + 1u64) * 4u64)).to_u64()
+                if s0 <= s1 && s1 <= old_ne {
+                    for k in s0..s1 {
+                        let eidx = peek_u32_le(d, csr_in_idx_off + (k * 4u64)).to_u64()
+                        if eidx >= old_ne { continue }
+                        let e = peek_compact_edge(d, csr_out_edges_off + (eidx * 16u64))
+                        if e.kind_code != 2u8 { continue }
+                        let sfi = mmap_node_file_idx(d, h, e.src_idx)
+                        if sfi < h.n_files {
+                            let sfp = old_files[sfi.to_u64()].path
+                            if !changed_set.contains(sfp) && !deleted_set.contains(sfp) && !seen_rb.contains(sfp) {
+                                seen_rb.insert(sfp.clone())
+                                rebind_paths.push(sfp.clone())
+                                changed_set.insert(sfp.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !rebind_paths.is_empty() {
+            let rb_ext = extract_repo_parallel(root, rebind_paths)
+            for rx in move rb_ext { delta_extracted.push(move rx) }
+        }
+    }
+
+    // 3. Build strictly-monotonic `old_to_new`, `old_file_to_new`, `new_files`, and `old_mod_remap`!
+    //    When `deleted_set.is_empty()`, keep EVERY unchanged & modified file at its exact original `file_idx`
+    //    so ZERO unchanged node bytes need `fidx` patching -> 100% ZERO-COPY `mmap` streaming to disk!
+    let old_nodes_sec_len = h.off_sym_idx - h.off_nodes
+    let in_place_mode = deleted_set.is_empty()
+    let old_to_new: Vec<u32> = Vec.filled(old_nn, std.u32.MAX)
+    let old_file_to_new: Vec<u32> = Vec.filled(old_nf, std.u32.MAX)
+    let new_files: Vec<FileRecord> = Vec.with_capacity<FileRecord>(old_nf + delta_extracted.len())
+    let surviving_file_spans: Vec<(u32, u32, u32)> = Vec.with_capacity<(u32, u32, u32)>(if in_place_mode { 0u64 } else { old_nf })
+    let node_write_runs: Vec<NodeWriteRun> = Vec.with_capacity<NodeWriteRun>(delta_extracted.len() * 2u64 + 4u64)
+    let deleted_paths_aligned: Vec<str> = []
+    let deleted_node_counts: Vec<u32> = []
+    let deleted_out_edges: Vec<u32> = []
+    let replaced_old_ids: Vec<(u32, str)> = []
+    let unchanged_count: u32 = 0u32
+    let next_ni: u32 = 0u32
+
+    let delta_file_base: Vec<u32> = Vec.filled(delta_extracted.len(), 0u32)
+    let changed_paths_vec: Vec<str> = Vec.with_capacity<str>(delta_extracted.len())
+    let changed_node_counts: Vec<u32> = Vec.with_capacity<u32>(delta_extracted.len())
+    let changed_seg_counts: Vec<u32> = Vec.with_capacity<u32>(delta_extracted.len())
+    let new_id_to_idx: Map<str, u32> = Map.new()
+
+    if in_place_mode {
+        let delta_by_path: Map<str, u64> = Map.with_capacity<str, u64>(delta_extracted.len() + 8u64)
+        for di in 0..delta_extracted.len() { delta_by_path.insert(delta_extracted[di].file.path.clone(), di) }
+        let delta_placed: Vec<u8> = Vec.filled(delta_extracted.len(), 0u8)
+
+        for fi in 0..old_nf {
+            let f = old_files[fi]
+            let base = old_file_base[fi]
+            let cnt = f.node_count
+            if changed_set.contains(f.path) {
+                for k in 0..cnt {
+                    let oi = base + k
+                    if oi >= h.n_nodes { break }
+                    let nd = mmap_decode_node(d, h, oi)
+                    replaced_old_ids.push((oi, nd.id))
+                }
+                if delta_by_path.lookup(f.path) is .Some(di) {
+                    let ex = delta_extracted[di]
+                    let nc = ex.nodes.len().to_u32()
+                    delta_file_base[di] = next_ni
+                    delta_placed[di] = 1u8
+                    new_files.push(FileRecord {
+                        path: ex.file.path.clone(), content_hash: ex.file.content_hash.clone(),
+                        language: ex.file.language.clone(), size: ex.file.size,
+                        node_count: nc, scip_doc_hash: "", mtime_ns: ex.file.mtime_ns,
+                    })
+                    for ni in 0..ex.nodes.len() { new_id_to_idx.insert(ex.nodes[ni].id.clone(), next_ni + ni.to_u32()) }
+                    node_write_runs.push(NodeWriteRun { is_mmap: false, delta_idx: di, mmap_lo: 0u64, mmap_hi: 0u64, old_base: 0u32, cnt: nc })
+                    next_ni += nc
+                } else {
+                    // Changed file disappeared during rebind — keep zero-node placeholder to preserve `file_idx`!
+                    new_files.push(FileRecord {
+                        path: f.path.clone(), content_hash: f.content_hash.clone(),
+                        language: f.language.clone(), size: 0u64,
+                        node_count: 0u32, scip_doc_hash: "", mtime_ns: f.mtime_ns,
+                    })
+                }
+            } else {
+                let nfi = fi.to_u32()
+                old_file_to_new[fi] = nfi
+                unchanged_count += 1u32
+                new_files.push(f.clone())
+                if cnt > 0u32 && base.to_u64() < old_nn {
+                    let r_a = h.off_nodes + peek_u64_le(d, h.off_node_offsets + (base.to_u64() * 8u64))
+                    let end_oi = (base + cnt).to_u64()
+                    let r_b = h.off_nodes + (if end_oi < old_nn { peek_u64_le(d, h.off_node_offsets + (end_oi * 8u64)) } else { old_nodes_sec_len })
+                    let n_runs = node_write_runs.len()
+                    if n_runs > 0u64 && node_write_runs[n_runs - 1u64].is_mmap && node_write_runs[n_runs - 1u64].mmap_hi == r_a
+                        && node_write_runs[n_runs - 1u64].old_base + node_write_runs[n_runs - 1u64].cnt == base
+                    {
+                        node_write_runs[n_runs - 1u64].mmap_hi = r_b
+                        node_write_runs[n_runs - 1u64].cnt += cnt
+                    } else {
+                        node_write_runs.push(NodeWriteRun { is_mmap: true, delta_idx: 0u64, mmap_lo: r_a, mmap_hi: r_b, old_base: base, cnt })
+                    }
+                    for k in 0..cnt {
+                        let oi = (base + k).to_u64()
+                        if oi < old_nn { old_to_new[oi] = next_ni; next_ni += 1u32 }
+                    }
+                }
+            }
+        }
+        // Append newly added delta files (after `old_nf`, so no existing `file_idx` shifts!)
+        for di in 0..delta_extracted.len() {
+            let ex = delta_extracted[di]
+            let nc = ex.nodes.len().to_u32()
+            changed_paths_vec.push(ex.file.path.clone())
+            changed_node_counts.push(nc)
+            changed_seg_counts.push(ex.segments.len().to_u32())
+            if delta_placed[di] == 0u8 {
+                delta_file_base[di] = next_ni
+                new_files.push(FileRecord {
+                    path: ex.file.path.clone(), content_hash: ex.file.content_hash.clone(),
+                    language: ex.file.language.clone(), size: ex.file.size,
+                    node_count: nc, scip_doc_hash: "", mtime_ns: ex.file.mtime_ns,
+                })
+                for ni in 0..ex.nodes.len() { new_id_to_idx.insert(ex.nodes[ni].id.clone(), next_ni + ni.to_u32()) }
+                node_write_runs.push(NodeWriteRun { is_mmap: false, delta_idx: di, mmap_lo: 0u64, mmap_hi: 0u64, old_base: 0u32, cnt: nc })
+                next_ni += nc
+            }
+        }
+    } else {
+        for fi in 0..old_nf {
+            let f = old_files[fi]
+            let base = old_file_base[fi]
+            let cnt = f.node_count
+            if deleted_set.contains(f.path) {
+                deleted_paths_aligned.push(f.path.clone())
+                deleted_node_counts.push(cnt)
+                let out_e: u32 = 0u32
+                if cnt > 0u32 && (base + cnt).to_u64() <= old_nn {
+                    let d0 = peek_u32_le(d, h.off_csr_out + (base.to_u64() * 4u64))
+                    let d1 = peek_u32_le(d, h.off_csr_out + ((base + cnt).to_u64() * 4u64))
+                    if d1 >= d0 { out_e = d1 - d0 }
+                }
+                deleted_out_edges.push(out_e)
+            } else if changed_set.contains(f.path) {
+                for k in 0..cnt {
+                    let oi = base + k
+                    if oi >= h.n_nodes { break }
+                    let nd = mmap_decode_node(d, h, oi)
+                    replaced_old_ids.push((oi, nd.id))
+                }
+            } else {
+                let nfi = new_files.len().to_u32()
+                old_file_to_new[fi] = nfi
+                unchanged_count += 1u32
+                new_files.push(f.clone())
+                surviving_file_spans.push((base, cnt, nfi))
+                for k in 0..cnt {
+                    let oi = (base + k).to_u64()
+                    if oi < old_nn { old_to_new[oi] = next_ni; next_ni += 1u32 }
+                }
+            }
+        }
+        for di in 0..delta_extracted.len() {
+            let ex = delta_extracted[di]
+            let base = next_ni
+            delta_file_base[di] = base
+            let nc = ex.nodes.len().to_u32()
+            new_files.push(FileRecord {
+                path: ex.file.path.clone(), content_hash: ex.file.content_hash.clone(),
+                language: ex.file.language.clone(), size: ex.file.size,
+                node_count: nc, scip_doc_hash: "", mtime_ns: ex.file.mtime_ns,
+            })
+            changed_paths_vec.push(ex.file.path.clone())
+            changed_node_counts.push(nc)
+            changed_seg_counts.push(ex.segments.len().to_u32())
+            for ni in 0..ex.nodes.len() { new_id_to_idx.insert(ex.nodes[ni].id.clone(), base + ni.to_u32()) }
+            next_ni += nc
+        }
+    }
+    let new_nn = next_ni.to_u64()
+    let new_nf = new_files.len()
+
+    let old_mod_remap: Vec<u32> = old_to_new.clone()
+    for ri in 0..replaced_old_ids.len() {
+        let (oi, oid) = replaced_old_ids[ri]
+        if new_id_to_idx.lookup(oid) is .Some(nidx) {
+            old_mod_remap[oi.to_u64()] = nidx
+        }
+    }
+
+    // 4. Resolve delta files' cross-file edges DIRECTLY AGAINST `mmap`'s sorted `sym_idx` (ZERO 380k node decode!)
+    let file_to_idx: Map<str, u32> = Map.with_capacity<str, u32>(new_nf + 16u64)
+    let dir_to_bucket: Map<str, u64> = Map.with_capacity<str, u64>((new_nf / 4u64) + 16u64)
+    let dir_buckets: Vec<Vec<u32>> = []
+    let file_dir_hash: Vec<u64> = Vec.with_capacity<u64>(new_nf)
+    let file_pkg_hash: Vec<u64> = Vec.with_capacity<u64>(new_nf)
+    let file_base_all: Vec<u32> = Vec.with_capacity<u32>(new_nf)
+    let cur_base_f: u32 = 0u32
+    for fi in 0..new_nf {
+        let fp = new_files[fi].path
+        let fi32 = fi.to_u32()
+        file_to_idx.insert(fp.clone(), fi32)
+        file_base_all.push(cur_base_f)
+        cur_base_f += new_files[fi].node_count
+        let sl = try { fp.rfind("/")? } catch { std.NotFound => 0u64 }
+        let dr = if sl > 0u64 { fp[0..sl].clone() } else { "" }
+        let dh = fnv1a_str(dr)
+        file_dir_hash.push(dh)
+        let d_sl = try { dr.rfind("/")? } catch { std.NotFound => 0u64 }
+        let pkh = if !dr.is_empty() {
+            if d_sl > 0u64 && d_sl + 1u64 < dr.len() { fnv1a_str(dr[(d_sl + 1u64)..dr.len()]) } else { fnv1a_str(dr) }
+        } else { 0u64 }
+        file_pkg_hash.push(pkh)
+        match dir_to_bucket.lookup(dr) {
+            .Some(bi) => dir_buckets[bi].push(fi32)
+            .None => { dir_to_bucket.insert(dr.clone(), dir_buckets.len()); dir_buckets.push([fi32]) }
+        }
+    }
+    for bi in 0..dir_buckets.len() {
+        if dir_buckets[bi].len() > 1u64 {
+            dir_buckets[bi].sort_by { a, b => new_files[a.to_u64()].path.cmp(new_files[b.to_u64()].path) }
+        }
+    }
+
+    // Collect ONLY the unique bare names needed by `delta_extracted` (typically 20–100 names!)
+    let need_name_list: Vec<str> = []
+    let need_name_set: Set<str> = Set.new()
+    let need_ret_set: Set<str> = Set.new()
+    for di in 0..delta_extracted.len() {
+        let lang = delta_extracted[di].file.language
+        let urefs = delta_extracted[di].unresolved
+        for ui in 0..urefs.len() {
+            let r = urefs[ui]
+            let rb: [u8] = r.reference_name
+            if is_builtin_bytes(lang, rb, 0u64, rb.len()) { continue }
+            let (q_lo, q_hi, nm_lo, nm_hi) = split_qualifier_bytes(rb)
+            if q_hi <= q_lo && is_builtin_bytes(lang, rb, nm_lo, nm_hi) { continue }
+            if nm_hi > nm_lo {
+                let nm = std.text.from_utf8_lossy(rb[nm_lo..nm_hi])
+                if !need_name_set.contains(nm) { need_name_set.insert(nm.clone()); need_name_list.push(nm) }
+            }
+            if q_hi >= q_lo + 2u64 && rb[q_hi - 2u64] == '(' && rb[q_hi - 1u64] == ')' {
+                let inner_hi = q_hi - 2u64
+                let col_p = std.bytes.find_byte(rb, q_lo, inner_hi, ':')
+                let f_lo = if col_p > q_lo && col_p + 1u64 < inner_hi { col_p + 1u64 } else { q_lo }
+                if inner_hi > f_lo {
+                    let fnm = std.text.from_utf8_lossy(rb[f_lo..inner_hi])
+                    need_ret_set.insert(fnm.clone())
+                    if !need_name_set.contains(fnm) { need_name_set.insert(fnm.clone()); need_name_list.push(fnm) }
+                }
+            }
+        }
+    }
+
+    let scoped_first: Map<u64, u32> = Map.with_capacity<u64, u32>(need_name_list.len() * 8u64 + 64u64)
+    let scoped_first_path: Map<u64, str> = Map.with_capacity<u64, str>(need_name_list.len() * 4u64 + 32u64)
+    let scoped_uniq: Map<u64, u32> = Map.with_capacity<u64, u32>(need_name_list.len() * 4u64 + 64u64)
+    let fn_ret_type: Map<u64, u64> = Map.new()
+    let cand_node_name: Map<u32, str> = Map.with_capacity<u32, str>(need_name_list.len() * 4u64 + 64u64)
+    let dom_file: u64 = 0x1111111111111111u64
+    let dom_dir: u64 = 0x2222222222222222u64
+    let dom_owner: u64 = 0x3333333333333333u64
+    let dom_glob: u64 = 0x4444444444444444u64
+    let dom_pkg: u64 = 0x5555555555555555u64
+    let dom_file_owner: u64 = 0x6666666666666666u64
+    let dom_owner_any: u64 = 0x7777777777777777u64
+
+    // Lookup ONLY those 20–100 needed symbol names in O(log N) on `mmap`'s `sym_idx`!
+    for ni_l in 0..need_name_list.len() {
+        let target_nm = need_name_list[ni_l]
+        let th = fnv1a_lower_str(target_nm)
+        let lo: u64 = 0u64
+        let hi: u64 = old_nn
+        while lo < hi {
+            let mid = lo + ((hi - lo) / 2u64)
+            if peek_u64_le(d, h.off_sym_idx + (mid * 12u64)) < th { lo = mid + 1u64 } else { hi = mid }
+        }
+        let p = lo
+        while p < old_nn && peek_u64_le(d, h.off_sym_idx + (p * 12u64)) == th {
+            let oi = peek_u32_le(d, h.off_sym_idx + (p * 12u64) + 8u64)
+            if oi < h.n_nodes {
+                let nidx = old_to_new[oi.to_u64()]
+                if nidx != std.u32.MAX {
+                    let old_fi = mmap_node_file_idx(d, h, oi)
+                    let nd = mmap_decode_node(d, h, oi)
+                    if nd.name == target_nm && nd.kind != "file" && nd.kind != "import" && old_fi < h.n_files {
+                        let new_fi = old_file_to_new[old_fi.to_u64()].to_u64()
+                        if new_fi < new_nf {
+                            let fp = new_files[new_fi].path
+                            let dh = file_dir_hash[new_fi]
+                            let pkh = file_pkg_hash[new_fi]
+                            let is_test = is_test_path(fp)
+                            let nh = fnv1a_str(nd.name)
+                            cand_node_name.insert(nidx, nd.name.clone())
+                            if !nd.return_type.is_empty() && !is_test && need_ret_set.contains(nd.name) {
+                                let rh = fnv1a_str(nd.return_type)
+                                if !fn_ret_type.contains(nh) { fn_ret_type.insert(nh, rh) }
+                                if nd.kind == "method" {
+                                    let oh = owner_hash_from_qname(nd.qualified_name)
+                                    if oh != 0u64 {
+                                        let ok_r = mix_u64(oh, nh)
+                                        if !fn_ret_type.contains(ok_r) { fn_ret_type.insert(ok_r, rh) }
+                                    }
+                                }
+                            }
+                            let fk = mix_u64(new_fi ^ dom_file, nh)
+                            if !scoped_first.contains(fk) { scoped_first.insert(fk, nidx) }
+                            let dk = mix_u64(dh ^ dom_dir, nh)
+                            match scoped_first_path.lookup(dk) {
+                                .Some(prev_fp) => { if fp < prev_fp { scoped_first_path.insert(dk, fp.clone()); scoped_first.insert(dk, nidx) } }
+                                .None => { scoped_first_path.insert(dk, fp.clone()); scoped_first.insert(dk, nidx) }
+                            }
+                            if !is_test {
+                                if nd.kind == "method" {
+                                    let oh = owner_hash_from_qname(nd.qualified_name)
+                                    if oh != 0u64 {
+                                        let f_ok = mix_u64(new_fi ^ dom_file_owner, mix_u64(oh, nh))
+                                        if !scoped_first.contains(f_ok) { scoped_first.insert(f_ok, nidx) }
+                                        let any_ok = mix_u64(oh ^ dom_owner_any, nh)
+                                        match scoped_first_path.lookup(any_ok) {
+                                            .Some(prev_fp) => { if fp < prev_fp { scoped_first_path.insert(any_ok, fp.clone()); scoped_first.insert(any_ok, nidx) } }
+                                            .None => { scoped_first_path.insert(any_ok, fp.clone()); scoped_first.insert(any_ok, nidx) }
+                                        }
+                                        let ok = mix_u64(oh ^ dom_owner, nh)
+                                        match scoped_uniq.lookup(ok) {
+                                            .Some(prev) => { if prev != std.u32.MAX { scoped_uniq.insert(ok, std.u32.MAX) } }
+                                            .None => scoped_uniq.insert(ok, nidx + 1u32)
+                                        }
+                                    }
+                                }
+                                if nd.is_exported {
+                                    let gk = nh ^ dom_glob
+                                    match scoped_uniq.lookup(gk) {
+                                        .Some(prev) => { if prev != std.u32.MAX { scoped_uniq.insert(gk, std.u32.MAX) } }
+                                        .None => scoped_uniq.insert(gk, nidx + 1u32)
+                                    }
+                                    if pkh != 0u64 {
+                                        let pk = mix_u64(pkh ^ dom_pkg, nh)
+                                        match scoped_uniq.lookup(pk) {
+                                            .Some(prev) => { if prev != std.u32.MAX { scoped_uniq.insert(pk, std.u32.MAX) } }
+                                            .None => scoped_uniq.insert(pk, nidx + 1u32)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            p += 1u64
+        }
+    }
+    // Also index `delta_extracted`'s own nodes whose names are in `need_name_set`!
+    for di in 0..delta_extracted.len() {
+        let ex = delta_extracted[di]
+        let base = delta_file_base[di]
+        let fp = ex.file.path
+        let new_fi = (file_to_idx.lookup(fp) ?? 0u32).to_u64()
+        let dh = file_dir_hash[new_fi]
+        let pkh = file_pkg_hash[new_fi]
+        let is_test = is_test_path(fp)
+        for ni in 1..ex.nodes.len() {
+            let nd = ex.nodes[ni]
+            if nd.kind == "import" || !need_name_set.contains(nd.name) { continue }
+            let nidx = base + ni.to_u32()
+            let nh = fnv1a_str(nd.name)
+            cand_node_name.insert(nidx, nd.name.clone())
+            if !nd.return_type.is_empty() && !is_test && need_ret_set.contains(nd.name) {
+                let rh = fnv1a_str(nd.return_type)
+                if !fn_ret_type.contains(nh) { fn_ret_type.insert(nh, rh) }
+            }
+            let fk = mix_u64(new_fi ^ dom_file, nh)
+            if !scoped_first.contains(fk) { scoped_first.insert(fk, nidx) }
+            let dk = mix_u64(dh ^ dom_dir, nh)
+            match scoped_first_path.lookup(dk) {
+                .Some(prev_fp) => { if fp < prev_fp { scoped_first_path.insert(dk, fp.clone()); scoped_first.insert(dk, nidx) } }
+                .None => { scoped_first_path.insert(dk, fp.clone()); scoped_first.insert(dk, nidx) }
+            }
+            if !is_test {
+                if nd.kind == "method" {
+                    let oh = owner_hash_from_qname(nd.qualified_name)
+                    if oh != 0u64 {
+                        let f_ok = mix_u64(new_fi ^ dom_file_owner, mix_u64(oh, nh))
+                        if !scoped_first.contains(f_ok) { scoped_first.insert(f_ok, nidx) }
+                        let any_ok = mix_u64(oh ^ dom_owner_any, nh)
+                        match scoped_first_path.lookup(any_ok) {
+                            .Some(prev_fp) => { if fp < prev_fp { scoped_first_path.insert(any_ok, fp.clone()); scoped_first.insert(any_ok, nidx) } }
+                            .None => { scoped_first_path.insert(any_ok, fp.clone()); scoped_first.insert(any_ok, nidx) }
+                        }
+                        let ok = mix_u64(oh ^ dom_owner, nh)
+                        match scoped_uniq.lookup(ok) {
+                            .Some(prev) => { if prev != std.u32.MAX { scoped_uniq.insert(ok, std.u32.MAX) } }
+                            .None => scoped_uniq.insert(ok, nidx + 1u32)
+                        }
+                    }
+                }
+                if nd.is_exported {
+                    let gk = nh ^ dom_glob
+                    match scoped_uniq.lookup(gk) {
+                        .Some(prev) => { if prev != std.u32.MAX { scoped_uniq.insert(gk, std.u32.MAX) } }
+                        .None => scoped_uniq.insert(gk, nidx + 1u32)
+                    }
+                    if pkh != 0u64 {
+                        let pk = mix_u64(pkh ^ dom_pkg, nh)
+                        match scoped_uniq.lookup(pk) {
+                            .Some(prev) => { if prev != std.u32.MAX { scoped_uniq.insert(pk, std.u32.MAX) } }
+                            .None => scoped_uniq.insert(pk, nidx + 1u32)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Remap surviving `old_csr_out_edges` directly from `mmap` + append delta local/cross edges!
+    let new_edges: Vec<CompactEdge> = Vec.with_capacity<CompactEdge>(old_ne + (delta_extracted.len() * 24u64) + 64u64)
+    let seen_edges: Set<(u64, u64)> = Set.with_capacity<(u64, u64)>((delta_extracted.len() * 48u64) + 64u64)
+    let heur_edges_cnt: u32 = 0u32
+    for ei in 0..old_ne {
+        let e = peek_compact_edge(d, csr_out_edges_off + (ei * 16u64))
+        let s_old = e.src_idx.to_u64()
+        let d_old = e.dst_idx.to_u64()
+        if s_old >= old_nn || d_old >= old_nn { continue }
+        let ns = old_to_new[s_old]
+        if ns == std.u32.MAX { continue }
+        let nd = old_mod_remap[d_old]
+        if nd == std.u32.MAX { continue }
+        let remapped = CompactEdge {
+            src_idx: ns, dst_idx: nd, line: e.line, col: e.col,
+            kind_code: e.kind_code, prov_code: e.prov_code,
+        }
+        if old_to_new[d_old] != std.u32.MAX {
+            new_edges.push(remapped)
+            if remapped.prov_code == 2u8 { heur_edges_cnt += 1u32 }
+        } else {
+            let ek = compact_edge_exact_key(remapped)
+            if !seen_edges.contains(ek) {
+                seen_edges.insert(ek)
+                new_edges.push(remapped)
+                if remapped.prov_code == 2u8 { heur_edges_cnt += 1u32 }
+            }
+        }
+    }
+
+    // Add delta local edges + resolve delta imports & unresolved refs!
+    let delta_edge_counts: Vec<u32> = Vec.with_capacity<u32>(delta_extracted.len())
+    let delta_failed_ur: Vec<(u32, str, u8, u32, u16)> = []
+    for di in 0..delta_extracted.len() {
+        let ex = delta_extracted[di]
+        let base_nd = delta_file_base[di]
+        let fp = ex.file.path
+        let lang = ex.file.language
+        let fi_all = file_to_idx.lookup(fp) ?? 0u32
+        let fi_u = fi_all.to_u64()
+        let dh = if fi_u < file_dir_hash.len() { file_dir_hash[fi_u] } else { 0u64 }
+        let added_for_file: u32 = 0u32
+
+        for li in 0..ex.local_edges.len() {
+            let le = ex.local_edges[li]
+            let ce = CompactEdge {
+                src_idx: base_nd + le.src_local, dst_idx: base_nd + le.dst_local,
+                line: le.line, col: 0u16, kind_code: le.kind_code, prov_code: 0u8,
+            }
+            let ek = compact_edge_exact_key(ce)
+            if !seen_edges.contains(ek) { seen_edges.insert(ek); new_edges.push(ce); added_for_file += 1u32 }
+        }
+
+        let imp_targets: Vec<u32> = []
+        let pkg_dirs: Vec<(u64, u64)> = []
+        for ii in 0..ex.imports.len() {
+            let (raw_pkg_h, bi_opt, single_fi) = resolve_import_target_fast(fp, ex.imports[ii].spec, file_to_idx, dir_to_bucket, go_prefix)
+            let pkg_h = if ex.imports[ii].file_path.starts_with("go_alias:") {
+                fnv1a_str(ex.imports[ii].file_path[9..ex.imports[ii].file_path.len()])
+            } else { raw_pkg_h }
+            if bi_opt != std.u64.MAX {
+                let dsts = dir_buckets[bi_opt]
+                let rep_fi: u32 = std.u32.MAX
+                for k in 0..dsts.len() { if dsts[k] != fi_all { rep_fi = dsts[k]; break } }
+                if rep_fi != std.u32.MAX {
+                    let e = CompactEdge {
+                        src_idx: base_nd, dst_idx: file_base_all[rep_fi.to_u64()],
+                        line: ex.imports[ii].line.to_i32(), col: 0u16, kind_code: 2u8, prov_code: 0u8,
+                    }
+                    let ek = compact_edge_exact_key(e)
+                    if !seen_edges.contains(ek) { seen_edges.insert(ek); new_edges.push(e); added_for_file += 1u32 }
+                    if pkg_h != 0u64 { pkg_dirs.push((pkg_h, file_dir_hash[rep_fi.to_u64()])) }
+                }
+                let lim = if dsts.len() > 24u64 { 24u64 } else { dsts.len() }
+                for k in 0..lim { if dsts[k] != fi_all { imp_targets.push(dsts[k]) } }
+            } else if single_fi != std.u32.MAX && single_fi != fi_all {
+                let e = CompactEdge {
+                    src_idx: base_nd, dst_idx: file_base_all[single_fi.to_u64()],
+                    line: ex.imports[ii].line.to_i32(), col: 0u16, kind_code: 2u8, prov_code: 0u8,
+                }
+                let ek = compact_edge_exact_key(e)
+                if !seen_edges.contains(ek) { seen_edges.insert(ek); new_edges.push(e); added_for_file += 1u32 }
+                if pkg_h != 0u64 { pkg_dirs.push((pkg_h, file_dir_hash[single_fi.to_u64()])) }
+                imp_targets.push(single_fi)
+            }
+        }
+
+        for ui in 0..ex.unresolved.len() {
+            let r = ex.unresolved[ui]
+            let rb: [u8] = r.reference_name
+            if is_builtin_bytes(lang, rb, 0u64, rb.len()) { continue }
+            let (q_lo, q_hi, nm_lo, nm_hi) = split_qualifier_bytes(rb)
+            let has_qual = q_hi > q_lo
+            if !has_qual && is_builtin_bytes(lang, rb, nm_lo, nm_hi) { continue }
+            let nh = fnv1a_bytes(rb[nm_lo..nm_hi])
+            let qh: u64 = 0u64
+            if has_qual {
+                if q_hi >= q_lo + 2u64 && rb[q_hi - 2u64] == '(' && rb[q_hi - 1u64] == ')' {
+                    let inner_hi = q_hi - 2u64
+                    let col_p = std.bytes.find_byte(rb, q_lo, inner_hi, ':')
+                    if col_p > q_lo && col_p + 1u64 < inner_hi {
+                        let oh_r = fnv1a_bytes(rb[q_lo..col_p])
+                        let mh_r = fnv1a_bytes(rb[(col_p + 1u64)..inner_hi])
+                        qh = fn_ret_type.lookup(mix_u64(oh_r, mh_r)) ?? (fn_ret_type.lookup(mh_r) ?? 0u64)
+                    } else {
+                        qh = fn_ret_type.lookup(fnv1a_bytes(rb[q_lo..inner_hi])) ?? 0u64
+                    }
+                } else {
+                    qh = fnv1a_bytes(rb[q_lo..q_hi])
+                }
+            }
+            let src_g = base_nd + r.from_local
+            let target_idx: u32 = std.u32.MAX
+            let allow_self = false
+            if has_qual && qh != 0u64 {
+                for pi in 0..pkg_dirs.len() {
+                    if pkg_dirs[pi].0 == qh {
+                        if scoped_first.lookup(mix_u64(pkg_dirs[pi].1 ^ dom_dir, nh)) is .Some(tid) {
+                            if cand_node_name.lookup(tid) is .Some(cnm) && str_eq_bytes(cnm, rb, nm_lo, nm_hi) { target_idx = tid; break }
+                        }
+                    }
+                }
+                if target_idx == std.u32.MAX {
+                    if scoped_first.lookup(mix_u64(fi_u ^ dom_file_owner, mix_u64(qh, nh))) is .Some(tid) {
+                        if cand_node_name.lookup(tid) is .Some(cnm) && str_eq_bytes(cnm, rb, nm_lo, nm_hi) { target_idx = tid; allow_self = true }
+                    }
+                }
+                if target_idx == std.u32.MAX {
+                    for ti in 0..imp_targets.len() {
+                        if scoped_first.lookup(mix_u64(imp_targets[ti].to_u64() ^ dom_file_owner, mix_u64(qh, nh))) is .Some(tid) {
+                            if cand_node_name.lookup(tid) is .Some(cnm) && str_eq_bytes(cnm, rb, nm_lo, nm_hi) { target_idx = tid; break }
+                        }
+                    }
+                }
+                if target_idx == std.u32.MAX {
+                    if scoped_uniq.lookup(mix_u64(qh ^ dom_owner, nh)) is .Some(v) && v != std.u32.MAX && v > 0u32 {
+                        let tid = v - 1u32
+                        if cand_node_name.lookup(tid) is .Some(cnm) && str_eq_bytes(cnm, rb, nm_lo, nm_hi) { target_idx = tid; allow_self = true }
+                    }
+                }
+                if target_idx == std.u32.MAX {
+                    if scoped_first.lookup(mix_u64(qh ^ dom_owner_any, nh)) is .Some(tid) {
+                        if cand_node_name.lookup(tid) is .Some(cnm) && str_eq_bytes(cnm, rb, nm_lo, nm_hi) { target_idx = tid; allow_self = true }
+                    }
+                }
+            }
+            if target_idx == std.u32.MAX {
+                if scoped_first.lookup(mix_u64(fi_u ^ dom_file, nh)) is .Some(tid) {
+                    if cand_node_name.lookup(tid) is .Some(cnm) && str_eq_bytes(cnm, rb, nm_lo, nm_hi) {
+                        if !has_qual || tid != src_g { target_idx = tid; if !has_qual { allow_self = true } }
+                        else {
+                            for ti in 0..imp_targets.len() {
+                                if scoped_first.lookup(mix_u64(imp_targets[ti].to_u64() ^ dom_file, nh)) is .Some(itid) {
+                                    if cand_node_name.lookup(itid) is .Some(icnm) && str_eq_bytes(icnm, rb, nm_lo, nm_hi) { target_idx = itid; break }
+                                }
+                            }
+                            if target_idx == std.u32.MAX { target_idx = tid }
+                        }
+                    }
+                }
+            }
+            if target_idx == std.u32.MAX {
+                for ti in 0..imp_targets.len() {
+                    if scoped_first.lookup(mix_u64(imp_targets[ti].to_u64() ^ dom_file, nh)) is .Some(tid) {
+                        if cand_node_name.lookup(tid) is .Some(cnm) && str_eq_bytes(cnm, rb, nm_lo, nm_hi) { target_idx = tid; break }
+                    }
+                }
+            }
+            if target_idx == std.u32.MAX {
+                if scoped_first.lookup(mix_u64(dh ^ dom_dir, nh)) is .Some(tid) {
+                    if cand_node_name.lookup(tid) is .Some(cnm) && str_eq_bytes(cnm, rb, nm_lo, nm_hi) { target_idx = tid }
+                }
+            }
+            if target_idx == std.u32.MAX && has_qual && qh != 0u64 {
+                if scoped_uniq.lookup(mix_u64(qh ^ dom_pkg, nh)) is .Some(v) && v != std.u32.MAX && v > 0u32 {
+                    let tid = v - 1u32
+                    if cand_node_name.lookup(tid) is .Some(cnm) && str_eq_bytes(cnm, rb, nm_lo, nm_hi) { target_idx = tid }
+                }
+            }
+            if target_idx == std.u32.MAX {
+                if scoped_uniq.lookup(nh ^ dom_glob) is .Some(v) && v != std.u32.MAX && v > 0u32 {
+                    let tid = v - 1u32
+                    if cand_node_name.lookup(tid) is .Some(cnm) && str_eq_bytes(cnm, rb, nm_lo, nm_hi) { target_idx = tid }
+                }
+            }
+            if target_idx != std.u32.MAX && (target_idx != src_g || allow_self) {
+                let e = CompactEdge {
+                    src_idx: src_g, dst_idx: target_idx,
+                    line: r.line.to_i32(), col: r.col, kind_code: r.reference_kind, prov_code: 2u8,
+                }
+                let ek = compact_edge_exact_key(e)
+                if !seen_edges.contains(ek) { seen_edges.insert(ek); new_edges.push(e); heur_edges_cnt += 1u32; added_for_file += 1u32 }
+            } else if src_g.to_u64() < new_nn {
+                delta_failed_ur.push((src_g, r.reference_name.clone(), r.reference_kind, r.line, r.col))
+            }
+        }
+        delta_edge_counts.push(added_for_file)
+    }
+
+    // 6. Zero-Decode Raw-Byte `EXT6` Stream + `#1240` Retry Queue!
+    let retry_active = !changed_sym_names.is_empty()
+    let retry_tail_hashes: Set<u64> = Set.new()
+    let retry_cand_slot: Map<str, u32> = Map.new()
+    let retry_cand_vecs: Vec<Vec<(u32, u32)>> = [] // (new_node_idx, new_file_idx)
+    if retry_active {
+        let sym_items = changed_sym_names.items_view()
+        for si in 0..sym_items.len() {
+            let nm = sym_items[si]
+            retry_tail_hashes.insert(fnv1a_str(nm))
+            let cands: Vec<(u32, u32)> = []
+            let th = fnv1a_lower_str(nm)
+            let lo: u64 = 0u64
+            let hi: u64 = old_nn
+            while lo < hi {
+                let mid = lo + ((hi - lo) / 2u64)
+                if peek_u64_le(d, h.off_sym_idx + (mid * 12u64)) < th { lo = mid + 1u64 } else { hi = mid }
+            }
+            let p = lo
+            while p < old_nn && peek_u64_le(d, h.off_sym_idx + (p * 12u64)) == th {
+                let oi = peek_u32_le(d, h.off_sym_idx + (p * 12u64) + 8u64)
+                if oi < h.n_nodes && old_to_new[oi.to_u64()] != std.u32.MAX {
+                    let nd = mmap_decode_node(d, h, oi)
+                    if nd.kind != "file" && nd.name == nm {
+                        let ofi = mmap_node_file_idx(d, h, oi)
+                        let nfi = if ofi < h.n_files { old_file_to_new[ofi.to_u64()] } else { std.u32.MAX }
+                        cands.push((old_to_new[oi.to_u64()], nfi))
+                    }
+                }
+                p += 1u64
+            }
+            for di in 0..delta_extracted.len() {
+                let ex = delta_extracted[di]
+                let base = delta_file_base[di]
+                let nfi = file_to_idx.lookup(ex.file.path) ?? std.u32.MAX
+                for ni in 1..ex.nodes.len() {
+                    if ex.nodes[ni].name == nm {
+                        cands.push((base + ni.to_u32(), nfi))
+                    }
+                }
+            }
+            if !cands.is_empty() {
+                retry_cand_slot.insert(nm.clone(), retry_cand_vecs.len().to_u32())
+                retry_cand_vecs.push(cands)
+            }
+        }
+    }
+
+    let ext6_buf = std.bytes.Bytes.with_capacity((d.len() - ext6_data_off) + (delta_failed_ur.len() * 32u64) + 64u64)
+    let ext6_out_cnt: u32 = 0u32
+    let ux = ext6_data_off
+    for _ in 0..old_n_ur {
+        if ux + 14u64 > d.len() { break }
+        let rec_start = ux
+        let old_src = read_u32_le(d, mut ux)
+        let rnm_len = peek_u16_le(d, ux).to_u64()
+        let rnm_lo = ux + 2u64
+        let rnm_hi = rnm_lo + rnm_len
+        if rnm_hi + 8u64 > d.len() { break }
+        let rec_end = rnm_hi + 8u64
+        ux = rec_end
+        if old_src.to_u64() >= old_nn { continue }
+        let new_src = old_to_new[old_src.to_u64()]
+        if new_src == std.u32.MAX { continue }
+        let resolved_now = false
+        if retry_active {
+            let (t_lo, t_hi) = raw_ref_tail_bounds(d, rnm_lo, rnm_hi)
+            if t_hi > t_lo && retry_tail_hashes.contains(fnv1a_bytes(d[t_lo..t_hi])) {
+                let tail_s = std.text.from_utf8_lossy(d[t_lo..t_hi])
+                if retry_cand_slot.lookup(tail_s) is .Some(sl) {
+                    let cands = retry_cand_vecs[sl.to_u64()]
+                    let best_dst: u32 = std.u32.MAX
+                    if cands.len() == 1u64 && cands[0].0 != new_src {
+                        best_dst = cands[0].0
+                    } else {
+                        let ofi = mmap_node_file_idx(d, h, old_src)
+                        let caller_nfi = if ofi < h.n_files { old_file_to_new[ofi.to_u64()] } else { std.u32.MAX }
+                        for ci in 0..cands.len() {
+                            if cands[ci].0 != new_src && cands[ci].1 == caller_nfi {
+                                best_dst = cands[ci].0; break
+                            }
+                        }
+                    }
+                    if best_dst != std.u32.MAX {
+                        let rk = d[rnm_hi]
+                        let uln = peek_u32_le(d, rnm_hi + 1u64)
+                        let ucl = peek_u16_le(d, rnm_hi + 5u64)
+                        let ce = CompactEdge {
+                            src_idx: new_src, dst_idx: best_dst,
+                            line: uln.to_i32(), col: ucl, kind_code: rk, prov_code: 2u8,
+                        }
+                        let ek = compact_edge_exact_key(ce)
+                        if !seen_edges.contains(ek) {
+                            seen_edges.insert(ek)
+                            new_edges.push(ce)
+                            heur_edges_cnt += 1u32
+                        }
+                        resolved_now = true
+                    }
+                }
+            }
+        }
+        if !resolved_now {
+            ext6_buf.push_u32_le(new_src)
+            ext6_buf.push_bytes(d[(rec_start + 4u64)..rec_end])
+            ext6_out_cnt += 1u32
+        }
+    }
+    for fi_u in 0..delta_failed_ur.len() {
+        let (sg, rnm, rk, uln, ucl) = delta_failed_ur[fi_u]
+        ext6_buf.push_u32_le(sg)
+        push_u16_str(mut ext6_buf, rnm)
+        ext6_buf.push_byte(rk)
+        ext6_buf.push_u32_le(uln)
+        ext6_buf.push_u16_le(ucl)
+        ext6_buf.push_byte(0u8)
+        ext6_out_cnt += 1u32
+    }
+
+    let mut_plan = plan_delta_mutations(
+        changed_paths_vec, changed_node_counts, delta_edge_counts, changed_seg_counts,
+        deleted_paths_aligned, deleted_node_counts, deleted_out_edges,
+        unchanged_count, new_nn.to_u32(), new_edges.len().to_u32(),
+        SPANNER_MAX_MUTATIONS_PER_GROUP, SPANNER_MAX_GROUPS_PER_RPC, SPANNER_DEFAULT_RPC_BYTES,
+    )
+    let t_splice = std.perf.now_ns()
+
+    // 7. Zero-Decode Binary Section Assembly & Atomic Write!
+    // 7a. `files` + `file_offsets` + `file_idx`
+    let b_files = std.bytes.Bytes.with_capacity(new_nf * 80u64 + 64u64)
+    let file_offs: Vec<u64> = Vec.with_capacity<u64>(new_nf)
+    let file_idx_entries: Vec<FileIdxEntry> = Vec.with_capacity<FileIdxEntry>(new_nf)
+    let f_cur_nd: u32 = 0u32
+    for fi in 0..new_nf {
+        file_offs.push(b_files.len())
+        let f = new_files[fi]
+        push_len_str(mut b_files, f.path)
+        push_len_str(mut b_files, f.content_hash)
+        push_len_str(mut b_files, f.language)
+        b_files.push_u64_le(f.size)
+        b_files.push_u64_le(f.mtime_ns)
+        b_files.push_u32_le(f.node_count)
+        push_len_str(mut b_files, f.scip_doc_hash)
+        file_idx_entries.push(FileIdxEntry {
+            path_hash: fnv1a_str(f.path),
+            file_idx: fi.to_u32(),
+            first_node: f_cur_nd,
+            node_count: f.node_count,
+        })
+        f_cur_nd += f.node_count
+    }
+    file_idx_entries.sort_by { a, b =>
+        match a.path_hash.cmp(b.path_hash) {
+            .Equal => a.file_idx.cmp(b.file_idx)
+            other => other
+        }
+    }
+
+    // 7b. Zero-copy `mmap` node streaming when `in_place_mode` (0 bytes allocated/copied for unchanged nodes!)
+    //     or 8-worker parallel raw-byte copy with `fidx` rewrite only when files were deleted!
+    let raw_node_chunks: Vec<(Vec<u8>, Vec<u64>)> = if in_place_mode {
+        []
+    } else {
+        let n_sf = surviving_file_spans.len()
+        let nw_n: u64 = if n_sf >= 256u64 { 8u64 } else if n_sf >= 32u64 { 4u64 } else { 1u64 }
+        let sf_rngs: Vec<(u64, u64)> = []
+        if n_sf > 0u64 {
+            let ch = (n_sf + nw_n - 1u64) / nw_n
+            let r0: u64 = 0u64
+            while r0 < n_sf {
+                let r1 = if r0 + ch < n_sf { r0 + ch } else { n_sf }
+                sf_rngs.push((r0, r1))
+                r0 = r1
+            }
+        }
+        if sf_rngs.len() > 1u64 {
+            std.tasks.par_map(sf_rngs) { rng =>
+                let (s0, s1) = rng
+                let est_n: u64 = 0u64
+                let exact_b: u64 = 0u64
+                for si in s0..s1 {
+                    let (ob, cnt, _) = surviving_file_spans[si]
+                    est_n += cnt.to_u64()
+                    if cnt > 0u32 && ob.to_u64() < old_nn {
+                        let r_a = peek_u64_le(d, h.off_node_offsets + (ob.to_u64() * 8u64))
+                        let end_oi = (ob + cnt).to_u64()
+                        let r_b = if end_oi < old_nn { peek_u64_le(d, h.off_node_offsets + (end_oi * 8u64)) } else { old_nodes_sec_len }
+                        if r_b > r_a { exact_b += r_b - r_a }
+                    }
+                }
+                let cb = std.bytes.Bytes.with_capacity(exact_b + 64u64)
+                let offs: Vec<u64> = Vec.with_capacity<u64>(est_n)
+                for si in s0..s1 {
+                    let (ob, cnt, nfi) = surviving_file_spans[si]
+                    if cnt == 0u32 || ob.to_u64() >= old_nn { continue }
+                    let first_rel = peek_u64_le(d, h.off_node_offsets + (ob.to_u64() * 8u64))
+                    let first_old_fi = if first_rel + 4u64 <= old_nodes_sec_len { peek_u32_le(d, h.off_nodes + first_rel) } else { std.u32.MAX }
+                    if first_old_fi == nfi {
+                        let end_oi = (ob + cnt).to_u64()
+                        let end_rel = if end_oi < old_nn { peek_u64_le(d, h.off_node_offsets + (end_oi * 8u64)) } else { old_nodes_sec_len }
+                        let base_out = cb.len()
+                        for k in 0..cnt {
+                            let oi = (ob + k).to_u64()
+                            if oi >= old_nn { break }
+                            let rel0 = peek_u64_le(d, h.off_node_offsets + (oi * 8u64))
+                            offs.push(base_out + (rel0 - first_rel))
+                        }
+                        if end_rel > first_rel && end_rel <= old_nodes_sec_len {
+                            cb.push_bytes(d[(h.off_nodes + first_rel)..(h.off_nodes + end_rel)])
+                        }
+                    } else {
+                        for k in 0..cnt {
+                            let oi = (ob + k).to_u64()
+                            if oi >= old_nn { break }
+                            let rel0 = peek_u64_le(d, h.off_node_offsets + (oi * 8u64))
+                            let rel1 = if oi + 1u64 < old_nn { peek_u64_le(d, h.off_node_offsets + ((oi + 1u64) * 8u64)) } else { old_nodes_sec_len }
+                            offs.push(cb.len())
+                            if rel1 >= rel0 + 4u64 && rel1 <= old_nodes_sec_len {
+                                let old_fidx = peek_u32_le(d, h.off_nodes + rel0)
+                                cb.push_u32_le(if old_fidx == std.u32.MAX { std.u32.MAX } else { nfi })
+                                cb.push_bytes(d[(h.off_nodes + rel0 + 4u64)..(h.off_nodes + rel1)])
+                            }
+                        }
+                    }
+                }
+                (std.bytes.Bytes.into_vec(move cb), offs)
+            }
+        } else if sf_rngs.len() == 1u64 {
+            let (s0, s1) = sf_rngs[0]
+            let est_n: u64 = 0u64
+            for si in s0..s1 { est_n += surviving_file_spans[si].1.to_u64() }
+            let cb = std.bytes.Bytes.with_capacity(est_n * 128u64 + 64u64)
+            let offs: Vec<u64> = Vec.with_capacity<u64>(est_n)
+            for si in s0..s1 {
+                let (ob, cnt, nfi) = surviving_file_spans[si]
+                for k in 0..cnt {
+                    let oi = (ob + k).to_u64()
+                    if oi >= old_nn { break }
+                    let rel0 = peek_u64_le(d, h.off_node_offsets + (oi * 8u64))
+                    let rel1 = if oi + 1u64 < old_nn { peek_u64_le(d, h.off_node_offsets + ((oi + 1u64) * 8u64)) } else { old_nodes_sec_len }
+                    offs.push(cb.len())
+                    if rel1 >= rel0 + 4u64 && rel1 <= old_nodes_sec_len {
+                        let old_fidx = peek_u32_le(d, h.off_nodes + rel0)
+                        cb.push_u32_le(if old_fidx == std.u32.MAX { std.u32.MAX } else { nfi })
+                        cb.push_bytes(d[(h.off_nodes + rel0 + 4u64)..(h.off_nodes + rel1)])
+                    }
+                }
+            }
+            [(std.bytes.Bytes.into_vec(move cb), offs)]
+        } else { [] }
+    }
+
+    // Compact-encode ONLY the ~20 delta nodes per delta file + collect `delta_syms` & `delta_segs`!
+    let delta_file_bytes: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(delta_extracted.len())
+    let delta_file_offs: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(delta_extracted.len())
+    let delta_syms: Vec<SymIdxEntry> = []
+    let delta_segs: Vec<(u64, u32)> = []
+    for di in 0..delta_extracted.len() {
+        let ex = delta_extracted[di]
+        let fidx = file_to_idx.lookup(ex.file.path) ?? std.u32.MAX
+        let base = delta_file_base[di]
+        let dcb = std.bytes.Bytes.with_capacity(ex.nodes.len() * 64u64 + 64u64)
+        let doffs: Vec<u64> = Vec.with_capacity<u64>(ex.nodes.len())
+        for ni in 0..ex.nodes.len() {
+            doffs.push(dcb.len())
+            let nd = ex.nodes[ni]
+            let kcode = node_kind_code(nd.kind)
+            let (o_lo, o_hi) = if kcode != 0u8 && nd.kind != "route" { owner_slice_bounds(nd.qualified_name, nd.name) } else { (0u64, 0u64) }
+            let has_owner = o_hi > o_lo
+            let has_ext = nd.is_static || nd.is_abstract
+                || (!nd.visibility.is_empty() && nd.visibility != (if nd.is_exported { "public" } else { "private" }))
+                || !nd.type_parameters.is_empty() || !nd.decorators.is_empty()
+            let flags: u8 = (if nd.is_exported { 1u8 } else { 0u8 })
+                | (if nd.is_async { 2u8 } else { 0u8 })
+                | (if has_owner { 4u8 } else { 0u8 })
+                | (if !nd.docstring.is_empty() { 8u8 } else { 0u8 })
+                | (if !nd.signature.is_empty() { 16u8 } else { 0u8 })
+                | (if fidx == std.u32.MAX { 32u8 } else { 0u8 })
+                | (if !nd.return_type.is_empty() { 64u8 } else { 0u8 })
+                | (if has_ext { 128u8 } else { 0u8 })
+            dcb.push_u32_le(fidx)
+            dcb.push_byte(kcode)
+            dcb.push_byte(flags)
+            dcb.push_u32_le(nd.start_line)
+            dcb.push_u32_le(nd.end_line)
+            dcb.push_u16_le(nd.start_col.to_u16())
+            dcb.push_u16_le(nd.end_col.to_u16())
+            push_u16_str(mut dcb, nd.id)
+            push_u16_str(mut dcb, nd.name)
+            if has_owner {
+                let qb: [u8] = nd.qualified_name
+                push_u16_bytes(mut dcb, qb[o_lo..o_hi])
+            }
+            if !nd.docstring.is_empty() { push_u16_str(mut dcb, nd.docstring) }
+            if !nd.signature.is_empty() { push_u16_str(mut dcb, nd.signature) }
+            if fidx == std.u32.MAX {
+                push_u16_str(mut dcb, nd.file_path)
+                push_u16_str(mut dcb, nd.language)
+            }
+            if !nd.return_type.is_empty() { push_u16_str(mut dcb, nd.return_type) }
+            if has_ext {
+                let eflags: u8 = (if nd.is_static { 1u8 } else { 0u8 }) | (if nd.is_abstract { 2u8 } else { 0u8 })
+                dcb.push_byte(eflags)
+                push_u16_str(mut dcb, nd.visibility)
+                push_u16_str(mut dcb, nd.type_parameters)
+                let dj = if nd.decorators.is_empty() { "" } else { std.text.join(nd.decorators, "\n") }
+                push_u16_str(mut dcb, dj)
+            }
+            let ni32 = base + ni.to_u32()
+            delta_syms.push(SymIdxEntry { lower_hash: fnv1a_lower_str(nd.name), node_idx: ni32 })
+            if nd.kind != "file" && nd.kind != "import" {
+                push_identifier_seg_hashes(nd.name, ni32, mut delta_segs)
+            }
+        }
+        delta_file_bytes.push(std.bytes.Bytes.into_vec(move dcb))
+        delta_file_offs.push(move doffs)
+    }
+    let total_nodes_bytes: u64 = 0u64
+    if in_place_mode {
+        for ri in 0..node_write_runs.len() {
+            let rn = node_write_runs[ri]
+            if rn.is_mmap { total_nodes_bytes += rn.mmap_hi - rn.mmap_lo }
+            else { total_nodes_bytes += delta_file_bytes[rn.delta_idx].len() }
+        }
+    } else {
+        for ci in 0..raw_node_chunks.len() { total_nodes_bytes += raw_node_chunks[ci].0.len() }
+        for di in 0..delta_file_bytes.len() { total_nodes_bytes += delta_file_bytes[di].len() }
+    }
+
+    // 7c+7d+7e. Run O(N) `sym_idx` merge, O(S) `seg_idx` merge, AND 1.8M-edge CSR wire build IN PARALLEL!
+    delta_syms.sort_by { a, b =>
+        match a.lower_hash.cmp(b.lower_hash) {
+            .Equal => a.node_idx.cmp(b.node_idx)
+            other => other
+        }
+    }
+    delta_segs.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => a.1.cmp(b.1)
+            other => other
+        }
+    }
+    let old_n_segs = peek_u32_le(d, h.off_segments).to_u64()
+    let old_segs_off = h.off_segments + 4u64
+
+    let sync_par: Vec<(Vec<u8>, u32, Vec<u8>, Vec<Vec<u8>>, Vec<u8>, Vec<Vec<u8>>, u64)> = std.tasks.par_map([0u8, 1u8, 2u8]) { sid =>
+        if sid == 0u8 {
+            let sym_buf = std.bytes.Bytes.with_capacity(new_nn * 12u64)
+            let oi_s: u64 = 0u64
+            let di_s: u64 = 0u64
+            let d_s_len = delta_syms.len()
+            let has_old_s = false
+            let cur_old_sh: u64 = 0u64
+            let cur_old_sni: u32 = 0u32
+            while oi_s < old_nn || di_s < d_s_len || has_old_s {
+                while !has_old_s && oi_s < old_nn {
+                    let off_s = h.off_sym_idx + (oi_s * 12u64)
+                    let old_ni = peek_u32_le(d, off_s + 8u64)
+                    oi_s += 1u64
+                    if old_ni.to_u64() < old_nn {
+                        let mapped_ni = old_to_new[old_ni.to_u64()]
+                        if mapped_ni != std.u32.MAX {
+                            cur_old_sh = peek_u64_le(d, off_s)
+                            cur_old_sni = mapped_ni
+                            has_old_s = true
+                        }
+                    }
+                }
+                if has_old_s && (di_s >= d_s_len || cur_old_sh < delta_syms[di_s].lower_hash || (cur_old_sh == delta_syms[di_s].lower_hash && cur_old_sni <= delta_syms[di_s].node_idx)) {
+                    sym_buf.push_u64_le(cur_old_sh)
+                    sym_buf.push_u32_le(cur_old_sni)
+                    has_old_s = false
+                } else if di_s < d_s_len {
+                    sym_buf.push_u64_le(delta_syms[di_s].lower_hash)
+                    sym_buf.push_u32_le(delta_syms[di_s].node_idx)
+                    di_s += 1u64
+                }
+            }
+            let e_u8a: Vec<u8> = []
+            let e_vv1: Vec<Vec<u8>> = []
+            let e_u8b: Vec<u8> = []
+            let e_vv2: Vec<Vec<u8>> = []
+            (std.bytes.Bytes.into_vec(move sym_buf), 0u32, move e_u8a, move e_vv1, move e_u8b, move e_vv2, 0u64)
+        } else if sid == 1u8 {
+            let seg_buf = std.bytes.Bytes.with_capacity((old_n_segs + delta_segs.len()) * 12u64 + 64u64)
+            let oi_g: u64 = 0u64
+            let di_g: u64 = 0u64
+            let d_g_len = delta_segs.len()
+            let has_old_g = false
+            let cur_old_gh: u64 = 0u64
+            let cur_old_gni: u32 = 0u32
+            let seg_cnt_out: u32 = 0u32
+            let last_gh: u64 = 0u64
+            let run_g: u32 = 0u32
+            while oi_g < old_n_segs || di_g < d_g_len || has_old_g {
+                while !has_old_g && oi_g < old_n_segs {
+                    let off_g = old_segs_off + (oi_g * 12u64)
+                    let old_ni = peek_u32_le(d, off_g + 8u64)
+                    oi_g += 1u64
+                    if old_ni.to_u64() < old_nn {
+                        let mapped_ni = old_to_new[old_ni.to_u64()]
+                        if mapped_ni != std.u32.MAX {
+                            cur_old_gh = peek_u64_le(d, off_g)
+                            cur_old_gni = mapped_ni
+                            has_old_g = true
+                        }
+                    }
+                }
+                let pick_h: u64 = 0u64
+                let pick_ni: u32 = 0u32
+                let picked = false
+                if has_old_g && (di_g >= d_g_len || cur_old_gh < delta_segs[di_g].0 || (cur_old_gh == delta_segs[di_g].0 && cur_old_gni <= delta_segs[di_g].1)) {
+                    pick_h = cur_old_gh
+                    pick_ni = cur_old_gni
+                    has_old_g = false
+                    picked = true
+                } else if di_g < d_g_len {
+                    pick_h = delta_segs[di_g].0
+                    pick_ni = delta_segs[di_g].1
+                    di_g += 1u64
+                    picked = true
+                }
+                if picked {
+                    if seg_cnt_out == 0u32 || pick_h != last_gh {
+                        last_gh = pick_h
+                        run_g = 1u32
+                        seg_buf.push_u64_le(pick_h)
+                        seg_buf.push_u32_le(pick_ni)
+                        seg_cnt_out += 1u32
+                    } else if run_g < 64u32 {
+                        run_g += 1u32
+                        seg_buf.push_u64_le(pick_h)
+                        seg_buf.push_u32_le(pick_ni)
+                        seg_cnt_out += 1u32
+                    }
+                }
+            }
+            let e_u8a: Vec<u8> = []
+            let e_vv1: Vec<Vec<u8>> = []
+            let e_u8b: Vec<u8> = []
+            let e_vv2: Vec<Vec<u8>> = []
+            (std.bytes.Bytes.into_vec(move seg_buf), seg_cnt_out, move e_u8a, move e_vv1, move e_u8b, move e_vv2, 0u64)
+        } else {
+            let (odeg_b, ochunks, ideg_b, ichunks, vedges) = build_csr_wire_sections(new_edges, new_nn)
+            let e_u80: Vec<u8> = []
+            (move e_u80, 0u32, move odeg_b, move ochunks, move ideg_b, move ichunks, vedges)
+        }
+    }
+    let sym_buf: Vec<u8> = []
+    let seg_buf: Vec<u8> = []
+    let seg_cnt_out: u32 = 0u32
+    let csr_out_deg_buf: Vec<u8> = []
+    let csr_out_chunks: Vec<Vec<u8>> = []
+    let csr_in_deg_buf: Vec<u8> = []
+    let csr_in_chunks: Vec<Vec<u8>> = []
+    let valid_edges: u64 = 0u64
+    let sp_idx: u64 = 0u64
+    for sp_item in move sync_par {
+        let (b0, sc0, odb, och, idb, ich, ve0) = sp_item
+        if sp_idx == 0u64 {
+            sym_buf = move b0
+        } else if sp_idx == 1u64 {
+            seg_buf = move b0
+            seg_cnt_out = sc0
+        } else {
+            csr_out_deg_buf = move odb
+            csr_out_chunks = move och
+            csr_in_deg_buf = move idb
+            csr_in_chunks = move ich
+            valid_edges = ve0
+        }
+        sp_idx += 1u64
+    }
+
+    let b_scip_hdr = std.bytes.Bytes.with_capacity(old_root.len() + 64u64)
+    push_len_str(mut b_scip_hdr, old_root)
+    push_len_str(mut b_scip_hdr, "")
+    b_scip_hdr.push_u32_le(0u32)
+    b_scip_hdr.push_u32_le(0u32)
+    b_scip_hdr.push_bytes(b"EXT6")
+    b_scip_hdr.push_u32_le(ext_ver)
+    b_scip_hdr.push_u32_le(sch_ver)
+    b_scip_hdr.push_u32_le(ext6_out_cnt)
+    b_scip_hdr.push_u32_le(ext6_out_cnt)
+
+    let off_file_offsets = BCG_HEADER_LEN
+    let off_files = off_file_offsets + (new_nf * 8u64)
+    let off_file_idx = off_files + b_files.len()
+    let off_node_offsets = off_file_idx + (new_nf * 20u64)
+    let off_nodes = off_node_offsets + (new_nn * 8u64)
+    let off_sym_idx = off_nodes + total_nodes_bytes
+    let off_csr_out = off_sym_idx + sym_buf.len()
+    let csr_out_bytes = ((new_nn + 1u64) * 4u64) + (valid_edges * 16u64)
+    let off_csr_in = off_csr_out + csr_out_bytes
+    let csr_in_bytes = ((new_nn + 1u64) * 4u64) + (valid_edges * 4u64)
+    let off_segments = off_csr_in + csr_in_bytes
+    let off_scip = off_segments + 4u64 + seg_buf.len()
+
+    let hdr_buf = std.bytes.Bytes.with_capacity(BCG_HEADER_LEN + (new_nf * 28u64) + b_files.len() + (new_nn * 8u64))
+    hdr_buf.push_bytes(BCG_MAGIC)
+    hdr_buf.push_u32_le(new_nf.to_u32())
+    hdr_buf.push_u32_le(new_nn.to_u32())
+    hdr_buf.push_u32_le(valid_edges.to_u32())
+    hdr_buf.push_u32_le(0u32)
+    hdr_buf.push_u32_le(0u32)
+    hdr_buf.push_u32_le(heur_edges_cnt)
+    hdr_buf.push_u64_le(off_file_offsets)
+    hdr_buf.push_u64_le(off_files)
+    hdr_buf.push_u64_le(off_file_idx)
+    hdr_buf.push_u64_le(off_node_offsets)
+    hdr_buf.push_u64_le(off_nodes)
+    hdr_buf.push_u64_le(off_sym_idx)
+    hdr_buf.push_u64_le(off_csr_out)
+    hdr_buf.push_u64_le(off_csr_in)
+    hdr_buf.push_u64_le(off_segments)
+    hdr_buf.push_u64_le(off_scip)
+    for fi in 0..new_nf { hdr_buf.push_u64_le(file_offs[fi]) }
+    hdr_buf.push_bytes(b_files.view_of())
+    for fi in 0..new_nf {
+        let e = file_idx_entries[fi]
+        hdr_buf.push_u64_le(e.path_hash)
+        hdr_buf.push_u32_le(e.file_idx)
+        hdr_buf.push_u32_le(e.first_node)
+        hdr_buf.push_u32_le(e.node_count)
+    }
+    let chunk_base: u64 = 0u64
+    if in_place_mode {
+        for ri in 0..node_write_runs.len() {
+            let rn = node_write_runs[ri]
+            if rn.is_mmap {
+                let first_rel = rn.mmap_lo - h.off_nodes
+                for k in 0..rn.cnt {
+                    let oi = (rn.old_base + k).to_u64()
+                    if oi >= old_nn { break }
+                    let rel0 = peek_u64_le(d, h.off_node_offsets + (oi * 8u64))
+                    hdr_buf.push_u64_le(chunk_base + (rel0 - first_rel))
+                }
+                chunk_base += rn.mmap_hi - rn.mmap_lo
+            } else {
+                let doffs = delta_file_offs[rn.delta_idx]
+                for oi in 0..doffs.len() { hdr_buf.push_u64_le(chunk_base + doffs[oi]) }
+                chunk_base += delta_file_bytes[rn.delta_idx].len()
+            }
+        }
+    } else {
+        for ci in 0..raw_node_chunks.len() {
+            let offs = raw_node_chunks[ci].1
+            for oi in 0..offs.len() { hdr_buf.push_u64_le(chunk_base + offs[oi]) }
+            chunk_base += raw_node_chunks[ci].0.len()
+        }
+        for di in 0..delta_file_offs.len() {
+            let doffs = delta_file_offs[di]
+            for oi in 0..doffs.len() { hdr_buf.push_u64_le(chunk_base + doffs[oi]) }
+            chunk_base += delta_file_bytes[di].len()
+        }
+    }
+
+    let seg_hdr_buf = std.bytes.Bytes.with_capacity(4u64)
+    seg_hdr_buf.push_u32_le(seg_cnt_out)
+
+    let nonce = std.perf.now_ns()
+    let tmp_path = "$bcg_path.tmp.$nonce"
+    let fd = try { std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)? } catch {
+        std.sys.IoError { .. } => {
+            tmp_path = "$bcg_path.tmp.${nonce + 1u64}"
+            try { std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)? } catch {
+                std.sys.IoError { .. } => { close_mmap_ro(move mapped); return .Err("failed to create temp binary graph at $tmp_path") }
+            }
+        }
+    }
+    let write_ok = try {
+        std.sys.Fs.write_all(fd, hdr_buf.view_of())?
+        if in_place_mode {
+            // Stream contiguous unchanged node bytes ZERO-COPY straight from kernel `mmap` page cache!
+            for ri in 0..node_write_runs.len() {
+                let rn = node_write_runs[ri]
+                if rn.is_mmap {
+                    if rn.mmap_hi > rn.mmap_lo { std.sys.Fs.write_all(fd, d[rn.mmap_lo..rn.mmap_hi])? }
+                } else {
+                    if !delta_file_bytes[rn.delta_idx].is_empty() {
+                        std.sys.Fs.write_all(fd, delta_file_bytes[rn.delta_idx].view_of())?
+                    }
+                }
+            }
+        } else {
+            for ci in 0..raw_node_chunks.len() { std.sys.Fs.write_all(fd, raw_node_chunks[ci].0.view_of())? }
+            for di in 0..delta_file_bytes.len() {
+                if !delta_file_bytes[di].is_empty() { std.sys.Fs.write_all(fd, delta_file_bytes[di].view_of())? }
+            }
+        }
+        std.sys.Fs.write_all(fd, sym_buf.view_of())?
+        std.sys.Fs.write_all(fd, csr_out_deg_buf.view_of())?
+        for ci in 0..csr_out_chunks.len() { std.sys.Fs.write_all(fd, csr_out_chunks[ci].view_of())? }
+        std.sys.Fs.write_all(fd, csr_in_deg_buf.view_of())?
+        for ci in 0..csr_in_chunks.len() { std.sys.Fs.write_all(fd, csr_in_chunks[ci].view_of())? }
+        std.sys.Fs.write_all(fd, seg_hdr_buf.view_of())?
+        std.sys.Fs.write_all(fd, seg_buf.view_of())?
+        std.sys.Fs.write_all(fd, b_scip_hdr.view_of())?
+        std.sys.Fs.write_all(fd, ext6_buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    close_mmap_ro(move mapped)
+    let _ = fs_close_quiet(move fd)
+    if !write_ok {
+        let _ = fs_remove_quiet(tmp_path)
+        return .Err("failed to stream zero-decode binary graph to $tmp_path")
+    }
+    try { std.sys.Fs.rename(tmp_path, bcg_path)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = fs_remove_quiet(tmp_path)
+            return .Err("failed to atomically rename zero-decode binary graph to $bcg_path")
+        }
+    }
+    let t_store = std.perf.now_ns()
+    let saved = if mut_plan.naive_row_groups > mut_plan.mutation_groups { mut_plan.naive_row_groups - mut_plan.mutation_groups } else { 0u32 }
+
+    .Ok(SyncStats {
+        mode: "delta",
+        total_files: new_nf.to_u32(),
+        changed_files: mod_cnt,
+        added_files: add_cnt,
+        deleted_files: deleted_paths_aligned.len().to_u32(),
+        unchanged_files: unchanged_count,
+        nodes_count: new_nn.to_u32(),
+        edges_count: valid_edges.to_u32(),
+        mutations_emitted: mut_plan.total_mutations,
+        mutation_groups: mut_plan.mutation_groups,
+        rpc_chunks: mut_plan.rpc_chunks,
+        cascaded_edge_deletes: mut_plan.cascaded_edge_deletes,
+        naive_groups_saved: saved,
+        walk_ms: (t_walk - t_start) / 1_000_000u64,
+        extract_ms: (t_extract - t_walk) / 1_000_000u64,
+        splice_ms: (t_splice - t_extract) / 1_000_000u64,
+        store_ms: (t_store - t_splice) / 1_000_000u64,
+        total_ms: (t_store - t_start) / 1_000_000u64,
+    })
+}

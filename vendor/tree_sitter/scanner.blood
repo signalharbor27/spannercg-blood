@@ -1,0 +1,1000 @@
+namespace tree_sitter
+
+@derive(Copy)
+pub struct Utf8Char {
+    pub cp: u32,
+    pub width: u32,
+    pub valid: bool,
+}
+
+/// Decodes a non-ASCII UTF-8 scalar at `src[pos]` via `std.bytes.decode_utf8_at`.
+/// On malformed or truncated input, returns `U+FFFD` (`valid: false`) and consumes one byte.
+@cold
+priv fn decode_utf8_non_ascii(src: [u8], pos: u64) -> Utf8Char {
+    let dec = std.bytes.decode_utf8_at(src, pos)
+        ?? return Utf8Char { cp: 65533, width: 1, valid: false }
+    Utf8Char { cp: dec.c, width: dec.len.to_u32(), valid: true }
+}
+
+@inline
+pub fn decode_utf8(src: [u8], pos: u64) -> Utf8Char {
+    let len = src.len()
+    if pos >= len {
+        return Utf8Char { cp: 65533, width: 0, valid: false }
+    }
+    let b0 = src[pos]
+    if b0 < 128 {
+        return Utf8Char { cp: b0.to_u32(), width: 1, valid: true }
+    }
+    decode_utf8_non_ascii(src, pos)
+}
+
+@derive(Copy)
+pub struct ExtLexer {
+    priv pos: u32,
+    priv start_pos: u32,
+    priv tok_start: u32,
+    priv tok_end: u32,
+    priv has_mark_end: bool,
+    priv lookahead: u32,
+    priv lookahead_width: u32,
+    priv lookahead_valid: bool,
+    priv at_eof: bool,
+    priv result_symbol: u16,
+    priv row: u32,
+    priv line_start: u32,
+    priv tok_start_row: u32,
+    priv tok_start_ls: u32,
+    priv tok_end_row: u32,
+    priv tok_end_ls: u32,
+}
+
+@derive(Copy)
+pub enum ScannerKind {
+    None,
+    JavaScript,
+    TypeScript,
+    Rust,
+    Python,
+    Cpp,
+    CSharp,
+    Php,
+    Kotlin,
+    Swift,
+    Ruby,
+}
+
+pub struct ExtScanner {
+    priv kind: ScannerKind,
+    priv rust_hashes: u8 = 0u8,
+    priv py_inside_f: bool = false,
+    priv py_indents: Vec<u16>,
+    priv py_delims: Vec<u8>,
+    priv cpp_delim: Vec<u32>,
+    priv cs_quote_count: u8 = 0u8,
+    priv cs_interps: Vec<u32>,
+    priv php_heredocs: Vec<(bool, Vec<u32>)>,
+    priv kt_stack: Vec<u8>,
+    priv swift_raw_hashes: u32 = 0u32,
+    priv rb_has_ws: bool = false,
+    priv rb_lits: Vec<(u8, u32, u32, u32, bool)>,
+    priv rb_heredocs: Vec<(Vec<u8>, bool, bool, bool)>,
+}
+
+pub fn ext_scanner_new() -> ExtScanner {
+    ExtScanner {
+        kind: .None,
+        rust_hashes: 0u8,
+        py_inside_f: false,
+        py_indents: Vec.new<u16>(),
+        py_delims: Vec.new<u8>(),
+        cpp_delim: Vec.new<u32>(),
+        cs_quote_count: 0u8,
+        cs_interps: Vec.new<u32>(),
+        php_heredocs: Vec.new<(bool, Vec<u32>)>(),
+        kt_stack: Vec.new<u8>(),
+        swift_raw_hashes: 0u32,
+        rb_has_ws: false,
+        rb_lits: Vec.new<(u8, u32, u32, u32, bool)>(),
+        rb_heredocs: Vec.new<(Vec<u8>, bool, bool, bool)>(),
+    }
+}
+
+priv fn scanner_kind_for_lang(lang: Language) -> ScannerKind {
+    if lang.external_token_count == 0 { return .None }
+    if lang_name_eq(lang, "javascript") { return .JavaScript }
+    if lang_name_eq(lang, "typescript") || lang_name_eq(lang, "tsx") { return .TypeScript }
+    if lang_name_eq(lang, "rust") { return .Rust }
+    if lang_name_eq(lang, "python") { return .Python }
+    if lang_name_eq(lang, "cpp") { return .Cpp }
+    if lang_name_eq(lang, "csharp") || lang_name_eq(lang, "c_sharp") { return .CSharp }
+    if lang_name_eq(lang, "php") { return .Php }
+    if lang_name_eq(lang, "kotlin") { return .Kotlin }
+    if lang_name_eq(lang, "swift") { return .Swift }
+    if lang_name_eq(lang, "ruby") { return .Ruby }
+    .None
+}
+
+pub fn ext_scanner_set_lang(mut s: ExtScanner, lang: Language) -> bool {
+    if !ext_scanner_is_supported(lang) {
+        s.kind = .None
+        ext_scanner_reset(mut s)
+        return false
+    }
+    s.kind = scanner_kind_for_lang(lang)
+    ext_scanner_reset(mut s)
+    true
+}
+
+pub fn ext_scanner_for_lang(lang: Language) -> ExtScanner {
+    let s = ext_scanner_new()
+    s.kind = scanner_kind_for_lang(lang)
+    ext_scanner_reset(mut s)
+    s
+}
+
+pub fn ext_scanner_is_supported(lang: Language) -> bool {
+    if lang.external_token_count == 0 {
+        return true
+    }
+    lang_name_eq(lang, "javascript")
+        || lang_name_eq(lang, "typescript")
+        || lang_name_eq(lang, "tsx")
+        || lang_name_eq(lang, "rust")
+        || lang_name_eq(lang, "python")
+        || lang_name_eq(lang, "cpp")
+        || lang_name_eq(lang, "csharp")
+        || lang_name_eq(lang, "c_sharp")
+        || lang_name_eq(lang, "php")
+        || lang_name_eq(lang, "kotlin")
+        || lang_name_eq(lang, "swift")
+        || lang_name_eq(lang, "ruby")
+}
+
+@inline
+pub fn ext_scanner_reset(mut s: ExtScanner) {
+    s.rust_hashes = 0u8
+    s.cs_quote_count = 0u8
+    s.swift_raw_hashes = 0u32
+    s.rb_has_ws = false
+    match s.kind {
+        .Python => py_reset(mut s),
+        .Cpp => s.cpp_delim.clear(),
+        .CSharp => s.cs_interps.clear(),
+        .Php => s.php_heredocs.clear(),
+        .Kotlin => s.kt_stack.clear(),
+        .Ruby => { s.rb_lits.clear(); s.rb_heredocs.clear() },
+        _ => { () },
+    }
+}
+
+@inline
+pub fn ext_scanner_serialize(s: ExtScanner, mut buf: Vec<u8>) {
+    buf.clear()
+    match s.kind {
+        .None => { () },
+        .JavaScript => { () },
+        .TypeScript => { () },
+        .Rust => { buf.push(s.rust_hashes) },
+        .Python => py_serialize(s, mut buf),
+        .Cpp => cpp_serialize(s, mut buf),
+        .CSharp => cs_serialize(s, mut buf),
+        .Php => php_serialize(s, mut buf),
+        .Kotlin => kt_serialize(s, mut buf),
+        .Swift => swift_serialize(s, mut buf),
+        .Ruby => rb_serialize(s, mut buf),
+    }
+}
+
+@inline
+pub fn ext_scanner_deserialize(mut s: ExtScanner, bytes: [u8]) {
+    s.rust_hashes = 0u8
+    match s.kind {
+        .Rust => { if bytes.len() == 1u64 { s.rust_hashes = bytes[0] } },
+        .Python => py_deserialize(mut s, bytes),
+        .Cpp => cpp_deserialize(mut s, bytes),
+        .CSharp => cs_deserialize(mut s, bytes),
+        .Php => php_deserialize(mut s, bytes),
+        .Kotlin => kt_deserialize(mut s, bytes),
+        .Swift => swift_deserialize(mut s, bytes),
+        .Ruby => rb_deserialize(mut s, bytes),
+        _ => { () },
+    }
+}
+
+@inline
+priv fn ext_lexer_load(mut lex: ExtLexer, src: [u8]) {
+    if lex.pos.to_u64() >= src.len() {
+        lex.lookahead = 0
+        lex.lookahead_width = 0
+        lex.lookahead_valid = true
+        lex.at_eof = true
+    } else {
+        let ch = decode_utf8(src, lex.pos.to_u64())
+        lex.lookahead = ch.cp
+        lex.lookahead_width = ch.width
+        lex.lookahead_valid = ch.valid
+        lex.at_eof = false
+    }
+}
+
+@inline
+pub fn ext_lexer_start(src: [u8], start_pos: u32) -> ExtLexer {
+    let lex = ExtLexer {
+        pos: start_pos,
+        start_pos: start_pos,
+        tok_start: start_pos,
+        tok_end: start_pos,
+        has_mark_end: false,
+        lookahead: 0,
+        lookahead_width: 0,
+        lookahead_valid: true,
+        at_eof: false,
+        result_symbol: 0,
+        row: 0,
+        line_start: start_pos,
+        tok_start_row: 0,
+        tok_start_ls: start_pos,
+        tok_end_row: 0,
+        tok_end_ls: start_pos,
+    }
+    ext_lexer_load(mut lex, src)
+    // Match ts_lexer_start: skip UTF-8 BOM (U+FEFF) at byte 0.
+    if lex.pos == 0 && !lex.at_eof && lex.lookahead == 65279 {
+        ext_advance(mut lex, src, true)
+    }
+    lex
+}
+
+@inline
+priv fn ext_advance(mut lex: ExtLexer, src: [u8], skip: bool) {
+    if lex.at_eof {
+        return
+    }
+    if lex.lookahead == 10 {
+        lex.row += 1
+        lex.pos += lex.lookahead_width
+        lex.line_start = lex.pos
+    } else {
+        lex.pos += lex.lookahead_width
+    }
+    if skip {
+        lex.tok_start = lex.pos
+        lex.tok_start_row = lex.row
+        lex.tok_start_ls = lex.line_start
+    }
+    ext_lexer_load(mut lex, src)
+}
+
+@inline
+priv fn ext_mark_end(mut lex: ExtLexer) {
+    lex.tok_end = lex.pos
+    lex.tok_end_row = lex.row
+    lex.tok_end_ls = lex.line_start
+    lex.has_mark_end = true
+}
+
+@inline
+priv fn ext_is_at_included_range_start(lex: ExtLexer) -> bool {
+    lex.pos == 0 && !lex.at_eof
+}
+
+// Match C default ("C" locale) iswspace / iswdigit / iswalpha.
+@inline
+priv fn is_c_wspace(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+@inline
+priv fn is_c_wdigit(c: u32) -> bool {
+    c >= 48 && c <= 57
+}
+
+@inline
+priv fn is_c_walpha(c: u32) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+@inline
+priv fn is_js_line_term(c: u32) -> bool {
+    c == 10 || c == 8232 || c == 8233
+}
+
+// ---- tree-sitter-javascript external scanner (1:1 port of upstream src/scanner.c) ----
+
+priv const JS_AUTOMATIC_SEMICOLON: u16 = 0
+priv const JS_TEMPLATE_CHARS: u16 = 1
+priv const JS_TERNARY_QMARK: u16 = 2
+priv const JS_HTML_COMMENT: u16 = 3
+priv const JS_JSX_TEXT: u16 = 7
+
+priv const WS_REJECT: u8 = 0
+priv const WS_NO_NEWLINE: u8 = 1
+priv const WS_ACCEPT: u8 = 2
+
+priv fn js_scan_template_chars(mut lex: ExtLexer, src: [u8]) -> bool {
+    lex.result_symbol = JS_TEMPLATE_CHARS
+    let has_content = false
+    loop {
+        ext_mark_end(mut lex)
+        let la = lex.lookahead
+        if la == 96 {
+            return has_content
+        }
+        if la == 0 {
+            return false
+        }
+        if la == 36 {
+            ext_advance(mut lex, src, false)
+            if lex.lookahead == 123 {
+                return has_content
+            }
+        } else if la == 92 {
+            return has_content
+        } else {
+            ext_advance(mut lex, src, false)
+        }
+        has_content = true
+    }
+}
+
+priv const JS_ASI_STOP_LO: u64 = 18158677937107238912u64
+priv const JS_ASI_STOP_HI: u64 = 1152921510109773824u64
+
+@inline
+priv fn ext_sync_skip(mut lex: ExtLexer, src: [u8], pos: u32, row: u32, ls: u32) {
+    lex.pos = pos
+    lex.row = row
+    lex.line_start = ls
+    lex.tok_start = pos
+    lex.tok_start_row = row
+    lex.tok_start_ls = ls
+    ext_lexer_load(mut lex, src)
+}
+
+priv fn js_scan_ws_and_comments(mut lex: ExtLexer, src: [u8], mut scanned_comment: bool, consume: bool) -> u8 {
+    let saw_block_newline = false
+    let len = src.len()
+    loop {
+        if !lex.at_eof && is_c_wspace(lex.lookahead) {
+            let pos = lex.pos.to_u64()
+            let row = lex.row
+            let ls = lex.line_start
+            while pos < len {
+                let b = src[pos]
+                if b == 32u8 || (b >= 9u8 && b <= 13u8) {
+                    pos += 1u64
+                    if b == 10u8 { row += 1u32; ls = pos.to_u32() }
+                } else {
+                    break
+                }
+            }
+            ext_sync_skip(mut lex, src, pos.to_u32(), row, ls)
+        }
+        if lex.lookahead == 47 {
+            ext_advance(mut lex, src, true)
+            if lex.lookahead == 47 {
+                ext_advance(mut lex, src, true)
+                let pos = lex.pos.to_u64()
+                while pos < len {
+                    let b = src[pos]
+                    if b == 0u8 || b == 10u8 || b >= 128u8 { break }
+                    pos += 1u64
+                }
+                if pos != lex.pos.to_u64() { ext_sync_skip(mut lex, src, pos.to_u32(), lex.row, lex.line_start) }
+                while lex.lookahead != 0 && !is_js_line_term(lex.lookahead) {
+                    ext_advance(mut lex, src, true)
+                }
+                scanned_comment = true
+            } else if lex.lookahead == 42 {
+                ext_advance(mut lex, src, true)
+                while lex.lookahead != 0 {
+                    let pos = lex.pos.to_u64()
+                    let row = lex.row
+                    let ls = lex.line_start
+                    while pos < len {
+                        let b = src[pos]
+                        if b == 42u8 || b == 0u8 || b >= 128u8 { break }
+                        pos += 1u64
+                        if b == 10u8 {
+                            row += 1u32
+                            ls = pos.to_u32()
+                            saw_block_newline = true
+                        }
+                    }
+                    if pos != lex.pos.to_u64() { ext_sync_skip(mut lex, src, pos.to_u32(), row, ls) }
+                    if lex.lookahead == 42 {
+                        ext_advance(mut lex, src, true)
+                        if lex.lookahead == 47 {
+                            ext_advance(mut lex, src, true)
+                            scanned_comment = true
+                            if lex.lookahead != 47 && !consume {
+                                return if saw_block_newline { WS_ACCEPT } else { WS_NO_NEWLINE }
+                            }
+                            break
+                        }
+                    } else if lex.lookahead != 0 {
+                        if is_js_line_term(lex.lookahead) { saw_block_newline = true }
+                        ext_advance(mut lex, src, true)
+                    }
+                }
+            } else {
+                return WS_REJECT
+            }
+        } else {
+            return WS_ACCEPT
+        }
+    }
+}
+
+priv fn js_match_keyword_tail(mut lex: ExtLexer, src: [u8], tail: str) -> bool {
+    let i: u64 = 0
+    while i < tail.len() {
+        if lex.lookahead != tail.byte(i).to_u32() {
+            return false
+        }
+        ext_advance(mut lex, src, true)
+        i += 1
+    }
+    true
+}
+
+priv fn js_scan_automatic_semicolon(
+    mut lex: ExtLexer,
+    src: [u8],
+    comment_condition: bool,
+    mut scanned_comment: bool,
+) -> bool {
+    lex.result_symbol = JS_AUTOMATIC_SEMICOLON
+    ext_mark_end(mut lex)
+    loop {
+        if lex.lookahead == 0 {
+            return true
+        }
+        if lex.lookahead == 47 {
+            let res = js_scan_ws_and_comments(mut lex, src, mut scanned_comment, false)
+            if res == WS_REJECT {
+                return false
+            }
+            if res == WS_ACCEPT && comment_condition && lex.lookahead != 44 && lex.lookahead != 61 {
+                return true
+            }
+        }
+        if lex.lookahead == 125 {
+            return true
+        }
+        if ext_is_at_included_range_start(lex) {
+            return true
+        }
+        if is_js_line_term(lex.lookahead) {
+            break
+        }
+        if !is_c_wspace(lex.lookahead) {
+            return false
+        }
+        ext_advance(mut lex, src, true)
+    }
+
+    ext_advance(mut lex, src, true)
+    if js_scan_ws_and_comments(mut lex, src, mut scanned_comment, true) == WS_REJECT {
+        return false
+    }
+
+    let la = lex.lookahead
+    if la < 64u32 {
+        if ((JS_ASI_STOP_LO >> la.to_u64()) & 1u64) != 0u64 { return false }
+    } else if la < 128u32 {
+        if ((JS_ASI_STOP_HI >> (la - 64u32).to_u64()) & 1u64) != 0u64 { return false }
+    }
+    if la == 46 {
+        ext_advance(mut lex, src, true)
+        return is_c_wdigit(lex.lookahead)
+    }
+    if la == 43 {
+        ext_advance(mut lex, src, true)
+        return lex.lookahead == 43
+    }
+    if la == 45 {
+        ext_advance(mut lex, src, true)
+        return lex.lookahead == 45
+    }
+    if la == 33 {
+        ext_advance(mut lex, src, true)
+        return lex.lookahead != 61
+    }
+    if la == 105 {
+        ext_advance(mut lex, src, true)
+        if lex.lookahead != 110 {
+            return true
+        }
+        ext_advance(mut lex, src, true)
+        if !is_c_walpha(lex.lookahead) {
+            return false
+        }
+        if !js_match_keyword_tail(mut lex, src, "stanceof") {
+            return true
+        }
+        if !is_c_walpha(lex.lookahead) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn js_scan_ternary_qmark(mut lex: ExtLexer, src: [u8]) -> bool {
+    while is_c_wspace(lex.lookahead) {
+        ext_advance(mut lex, src, true)
+    }
+    if lex.lookahead == 63 {
+        ext_advance(mut lex, src, false)
+        if lex.lookahead == 63 {
+            return false
+        }
+        ext_mark_end(mut lex)
+        lex.result_symbol = JS_TERNARY_QMARK
+        if lex.lookahead == 46 {
+            ext_advance(mut lex, src, false)
+            return is_c_wdigit(lex.lookahead)
+        }
+        return true
+    }
+    false
+}
+
+priv fn js_scan_html_comment(mut lex: ExtLexer, src: [u8]) -> bool {
+    while is_c_wspace(lex.lookahead) || lex.lookahead == 8232 || lex.lookahead == 8233 {
+        ext_advance(mut lex, src, true)
+    }
+    let pat = if lex.lookahead == 60 {
+        "<!--"
+    } else if lex.lookahead == 45 {
+        "-->"
+    } else {
+        return false
+    }
+    for i in 0..pat.len() {
+        if lex.lookahead != pat.byte(i).to_u32() {
+            return false
+        }
+        ext_advance(mut lex, src, false)
+    }
+    while lex.lookahead != 0 && !is_js_line_term(lex.lookahead) {
+        ext_advance(mut lex, src, false)
+    }
+    lex.result_symbol = JS_HTML_COMMENT
+    ext_mark_end(mut lex)
+    true
+}
+
+priv fn js_scan_jsx_text(mut lex: ExtLexer, src: [u8]) -> bool {
+    let saw_text = false
+    let at_newline = false
+    while lex.lookahead != 0
+        && lex.lookahead != 60
+        && lex.lookahead != 62
+        && lex.lookahead != 123
+        && lex.lookahead != 125
+        && lex.lookahead != 38
+    {
+        let ws = is_c_wspace(lex.lookahead)
+        if lex.lookahead == 10 {
+            at_newline = true
+        } else {
+            at_newline = at_newline && ws
+            if !at_newline {
+                saw_text = true
+            }
+        }
+        ext_advance(mut lex, src, false)
+    }
+    lex.result_symbol = JS_JSX_TEXT
+    saw_text
+}
+
+@inline
+priv fn js_ext_valid_mask(lang: Language, ext_lex_state: u16) -> u8 {
+    let etc = lang.external_token_count.to_u64()
+    if etc == 0u64 || ext_lex_state.to_u32() >= lang.external_lex_state_count {
+        return 0u8
+    }
+    let base = ext_lex_state.to_u64() * etc
+    let es = lang.ext_states.view_of()
+    if base + 8u64 <= es.len && etc >= 8u64 {
+        let m: u8 = if es[base] != 0u8 { 1u8 } else { 0u8 }
+        if es[base + 1u64] != 0u8 { m = m | 2u8 }
+        if es[base + 2u64] != 0u8 { m = m | 4u8 }
+        if es[base + 3u64] != 0u8 { m = m | 8u8 }
+        if es[base + 4u64] != 0u8 { m = m | 16u8 }
+        if es[base + 5u64] != 0u8 { m = m | 32u8 }
+        if es[base + 6u64] != 0u8 { m = m | 64u8 }
+        if es[base + 7u64] != 0u8 { m = m | 128u8 }
+        return m
+    }
+    let lim = if etc < 8u64 { etc } else { 8u64 }
+    let m: u8 = 0u8
+    for i in 0u64..lim {
+        if base + i < es.len && es[base + i] != 0u8 {
+            m = m | (1u8 << i.to_u8())
+        }
+    }
+    m
+}
+
+priv fn js_scan(lang: Language, ext_lex_state: u16, mut lex: ExtLexer, src: [u8]) -> bool {
+    let mask = js_ext_valid_mask(lang, ext_lex_state)
+    let v_asi = (mask & 1u8) != 0u8
+    if (mask & 2u8) != 0u8 {
+        if v_asi { return false }
+        return js_scan_template_chars(mut lex, src)
+    }
+    if (mask & 128u8) != 0u8 && js_scan_jsx_text(mut lex, src) {
+        return true
+    }
+    let v_or = (mask & 16u8) != 0u8
+    let v_qmark = (mask & 4u8) != 0u8
+    if v_asi {
+        let scanned_comment = false
+        let ret = js_scan_automatic_semicolon(mut lex, src, !v_or, mut scanned_comment)
+        if !ret && !scanned_comment && v_qmark && lex.lookahead == 63 {
+            return js_scan_ternary_qmark(mut lex, src)
+        }
+        return ret
+    }
+    if v_qmark {
+        return js_scan_ternary_qmark(mut lex, src)
+    }
+    if (mask & (8u8 | 16u8 | 32u8 | 64u8)) == 8u8 {
+        return js_scan_html_comment(mut lex, src)
+    }
+    false
+}
+
+// ---- tree-sitter-typescript / tsx external scanner (1:1 port of common/scanner.h) ----
+
+priv const TS_ASI_STOP_LO: u64 = 18158677937107238912u64 // , . / : ; < = > ? % & *
+priv const TS_ASI_STOP_HI: u64 = 1152921510109773824u64  // ^ ` |
+
+@inline
+priv fn ts_ext_valid_mask(lang: Language, ext_lex_state: u16) -> u16 {
+    let etc = lang.external_token_count.to_u64()
+    if etc == 0u64 || ext_lex_state.to_u32() >= lang.external_lex_state_count {
+        return 0u16
+    }
+    let base = ext_lex_state.to_u64() * etc
+    let es = lang.ext_states.view_of()
+    let lim = if etc < 10u64 { etc } else { 10u64 }
+    let m: u16 = 0u16
+    for i in 0u64..lim {
+        if base + i < es.len && es[base + i] != 0u8 {
+            m = m | (1u16 << i.to_u16())
+        }
+    }
+    m
+}
+
+priv fn ts_scan_automatic_semicolon(
+    mut lex: ExtLexer,
+    src: [u8],
+    v_or: bool,
+    v_fn_sig_asi: bool,
+    mut scanned_comment: bool,
+) -> bool {
+    lex.result_symbol = JS_AUTOMATIC_SEMICOLON
+    ext_mark_end(mut lex)
+    loop {
+        if lex.lookahead == 0 {
+            return true
+        }
+        if lex.lookahead == 125 {
+            ext_advance(mut lex, src, true)
+            while !lex.at_eof && is_c_wspace(lex.lookahead) {
+                ext_advance(mut lex, src, true)
+            }
+            if lex.lookahead == 58 {
+                return v_or
+            }
+            return true
+        }
+        if !is_c_wspace(lex.lookahead) {
+            return false
+        }
+        if lex.lookahead == 10 {
+            break
+        }
+        ext_advance(mut lex, src, true)
+    }
+
+    ext_advance(mut lex, src, true)
+    if js_scan_ws_and_comments(mut lex, src, mut scanned_comment, true) == WS_REJECT {
+        return false
+    }
+
+    let la = lex.lookahead
+    if la == 96 || la == 44 || la == 46 || la == 59 || la == 42 || la == 37 || la == 62
+        || la == 60 || la == 61 || la == 63 || la == 94 || la == 124 || la == 38 || la == 47 || la == 58
+    {
+        return false
+    }
+    if la == 123 {
+        if v_fn_sig_asi { return false }
+        return true
+    }
+    if la == 40 || la == 91 {
+        if v_or { return false }
+        return true
+    }
+    if la == 43 {
+        ext_advance(mut lex, src, true)
+        return lex.lookahead == 43
+    }
+    if la == 45 {
+        ext_advance(mut lex, src, true)
+        return lex.lookahead == 45
+    }
+    if la == 33 {
+        ext_advance(mut lex, src, true)
+        return lex.lookahead != 61
+    }
+    if la == 105 {
+        ext_advance(mut lex, src, true)
+        if lex.lookahead != 110 { return true }
+        ext_advance(mut lex, src, true)
+        if !is_c_walpha(lex.lookahead) { return false }
+        if !js_match_keyword_tail(mut lex, src, "stanceof") { return true }
+        if !is_c_walpha(lex.lookahead) { return false }
+    }
+    true
+}
+
+priv fn ts_scan_ternary_qmark(mut lex: ExtLexer, src: [u8]) -> bool {
+    while !lex.at_eof && is_c_wspace(lex.lookahead) {
+        ext_advance(mut lex, src, true)
+    }
+    if lex.lookahead == 63 {
+        ext_advance(mut lex, src, false)
+        if lex.lookahead == 63 || lex.lookahead == 46 {
+            return false
+        }
+        ext_mark_end(mut lex)
+        lex.result_symbol = JS_TERNARY_QMARK
+        while !lex.at_eof && is_c_wspace(lex.lookahead) {
+            ext_advance(mut lex, src, false)
+        }
+        if lex.lookahead == 58 || lex.lookahead == 41 || lex.lookahead == 44 {
+            return false
+        }
+        if lex.lookahead == 46 {
+            ext_advance(mut lex, src, false)
+            return is_c_wdigit(lex.lookahead)
+        }
+        return true
+    }
+    false
+}
+
+priv fn ts_scan(lang: Language, ext_lex_state: u16, mut lex: ExtLexer, src: [u8]) -> bool {
+    let mask = ts_ext_valid_mask(lang, ext_lex_state)
+    let v_asi = (mask & 1u16) != 0u16
+    if (mask & 2u16) != 0u16 {
+        if v_asi { return false }
+        return js_scan_template_chars(mut lex, src)
+    }
+    if (mask & 128u16) != 0u16 && js_scan_jsx_text(mut lex, src) {
+        return true
+    }
+    let v_or = (mask & 16u16) != 0u16
+    let v_qmark = (mask & 4u16) != 0u16
+    let v_fn_sig_asi = (mask & 256u16) != 0u16
+    if v_asi || v_fn_sig_asi {
+        let scanned_comment = false
+        let ret = ts_scan_automatic_semicolon(mut lex, src, v_or, v_fn_sig_asi, mut scanned_comment)
+        if !ret && !scanned_comment && v_qmark && lex.lookahead == 63 {
+            return ts_scan_ternary_qmark(mut lex, src)
+        }
+        return ret
+    }
+    if v_qmark {
+        return ts_scan_ternary_qmark(mut lex, src)
+    }
+    if (mask & (8u16 | 16u16 | 32u16 | 64u16)) == 8u16 {
+        return js_scan_html_comment(mut lex, src)
+    }
+    false
+}
+
+// ---- tree-sitter-rust external scanner (1:1 port of src/scanner.c) ----
+
+@inline
+priv fn rust_ext_valid_mask(lang: Language, ext_lex_state: u16) -> u16 {
+    let etc = lang.external_token_count.to_u64()
+    if etc == 0u64 || ext_lex_state.to_u32() >= lang.external_lex_state_count { return 0u16 }
+    let base = ext_lex_state.to_u64() * etc
+    let es = lang.ext_states.view_of()
+    let lim = if etc < 11u64 { etc } else { 11u64 }
+    let m: u16 = 0u16
+    for i in 0u64..lim {
+        if base + i < es.len && es[base + i] != 0u8 { m = m | (1u16 << i.to_u16()) }
+    }
+    m
+}
+
+priv fn rust_scan_block_comment(mut lex: ExtLexer, src: [u8], mask: u16) -> bool {
+    let first = lex.lookahead
+    if (mask & 128u16) != 0u16 && first == 33 { // '!' BLOCK_INNER_DOC_MARKER
+        lex.result_symbol = 7u16
+        ext_advance(mut lex, src, false)
+        return true
+    }
+    if (mask & 64u16) != 0u16 && first == 42 { // '*' BLOCK_OUTER_DOC_MARKER
+        ext_advance(mut lex, src, false)
+        ext_mark_end(mut lex)
+        if lex.lookahead == 47 { return false }
+        if lex.lookahead != 42 {
+            lex.result_symbol = 6u16
+            return true
+        }
+    } else {
+        ext_advance(mut lex, src, false)
+    }
+    if (mask & 256u16) != 0u16 { // BLOCK_COMMENT_CONTENT
+        let st: u8 = if first == 42 {
+            if lex.lookahead == 47 { return false }
+            1u8 // LeftAsterisk
+        } else if first == 47 {
+            0u8 // LeftForwardSlash
+        } else {
+            2u8 // Continuing
+        }
+        let depth: u32 = 1u32
+        while !lex.at_eof && depth != 0u32 {
+            let ch = lex.lookahead
+            if st == 0u8 {
+                if ch == 42 { depth += 1u32 }
+                st = 2u8
+            } else if st == 1u8 {
+                if ch == 42 { ext_mark_end(mut lex); st = 1u8 }
+                else {
+                    if ch == 47 { depth -= 1u32 }
+                    st = 2u8
+                }
+            } else {
+                ext_mark_end(mut lex)
+                if ch == 47 { st = 0u8 }
+                else if ch == 42 { st = 1u8 }
+            }
+            ext_advance(mut lex, src, false)
+            if ch == 47 && depth != 0u32 { ext_mark_end(mut lex) }
+        }
+        lex.result_symbol = 8u16
+        return true
+    }
+    false
+}
+
+priv fn rust_scan_float(mut lex: ExtLexer, src: [u8]) -> bool {
+    lex.result_symbol = 5u16
+    ext_advance(mut lex, src, false)
+    while lex.lookahead == 95 || is_c_wdigit(lex.lookahead) { ext_advance(mut lex, src, false) }
+    let has_frac = false
+    let has_exp = false
+    if lex.lookahead == 46 {
+        has_frac = true
+        ext_advance(mut lex, src, false)
+        if is_c_walpha(lex.lookahead) || lex.lookahead == 46 { return false }
+        while lex.lookahead == 95 || is_c_wdigit(lex.lookahead) { ext_advance(mut lex, src, false) }
+    }
+    ext_mark_end(mut lex)
+    if lex.lookahead == 101 || lex.lookahead == 69 {
+        has_exp = true
+        ext_advance(mut lex, src, false)
+        if lex.lookahead == 43 || lex.lookahead == 45 { ext_advance(mut lex, src, false) }
+        if !(lex.lookahead == 95 || is_c_wdigit(lex.lookahead)) { return true }
+        ext_advance(mut lex, src, false)
+        while lex.lookahead == 95 || is_c_wdigit(lex.lookahead) { ext_advance(mut lex, src, false) }
+        ext_mark_end(mut lex)
+    }
+    if !has_exp && !has_frac { return false }
+    if lex.lookahead != 117 && lex.lookahead != 105 && lex.lookahead != 102 { return true }
+    ext_advance(mut lex, src, false)
+    if !is_c_wdigit(lex.lookahead) { return true }
+    while is_c_wdigit(lex.lookahead) { ext_advance(mut lex, src, false) }
+    ext_mark_end(mut lex)
+    true
+}
+
+priv fn rust_scan(mut s: ExtScanner, lang: Language, ext_lex_state: u16, mut lex: ExtLexer, src: [u8]) -> bool {
+    let mask = rust_ext_valid_mask(lang, ext_lex_state)
+    if (mask & 1024u16) != 0u16 { return false } // ERROR_SENTINEL
+    if (mask & (64u16 | 128u16 | 256u16)) != 0u16 {
+        return rust_scan_block_comment(mut lex, src, mask)
+    }
+    if (mask & 1u16) != 0u16 && (mask & 32u16) == 0u16 { // STRING_CONTENT && !FLOAT_LITERAL
+        let has_c = false
+        loop {
+            if lex.lookahead == 34 || lex.lookahead == 92 { break }
+            if lex.at_eof { return false }
+            has_c = true
+            ext_advance(mut lex, src, false)
+        }
+        if has_c {
+            lex.result_symbol = 0u16
+            ext_mark_end(mut lex)
+            return true
+        }
+    }
+    if (mask & 2u16) != 0u16 && lex.lookahead == 34 { // STRING_CLOSE
+        ext_advance(mut lex, src, false)
+        lex.result_symbol = 1u16
+        ext_mark_end(mut lex)
+        return true
+    }
+    if (mask & 512u16) != 0u16 { // LINE_DOC_CONTENT
+        lex.result_symbol = 9u16
+        loop {
+            if lex.at_eof { return true }
+            if lex.lookahead == 10 { ext_advance(mut lex, src, false); return true }
+            ext_advance(mut lex, src, false)
+        }
+    }
+    while !lex.at_eof && is_c_wspace(lex.lookahead) { ext_advance(mut lex, src, true) }
+    if (mask & 4u16) != 0u16 && (lex.lookahead == 114 || lex.lookahead == 98 || lex.lookahead == 99) {
+        if lex.lookahead == 98 || lex.lookahead == 99 { ext_advance(mut lex, src, false) }
+        if lex.lookahead != 114 { return false }
+        ext_advance(mut lex, src, false)
+        let hc: u8 = 0u8
+        while lex.lookahead == 35 { ext_advance(mut lex, src, false); hc += 1u8 }
+        if lex.lookahead != 34 { return false }
+        ext_advance(mut lex, src, false)
+        s.rust_hashes = hc
+        lex.result_symbol = 2u16
+        return true
+    }
+    if (mask & 8u16) != 0u16 { // RAW_STRING_LITERAL_CONTENT
+        loop {
+            if lex.at_eof { return false }
+            if lex.lookahead == 34 {
+                ext_mark_end(mut lex)
+                ext_advance(mut lex, src, false)
+                let hc: u8 = 0u8
+                while lex.lookahead == 35 && hc < s.rust_hashes { ext_advance(mut lex, src, false); hc += 1u8 }
+                if hc == s.rust_hashes { lex.result_symbol = 3u16; return true }
+            } else {
+                ext_advance(mut lex, src, false)
+            }
+        }
+    }
+    if (mask & 16u16) != 0u16 && lex.lookahead == 34 { // RAW_STRING_LITERAL_END
+        ext_advance(mut lex, src, false)
+        let i: u8 = 0u8
+        while i < s.rust_hashes { ext_advance(mut lex, src, false); i += 1u8 }
+        lex.result_symbol = 4u16
+        return true
+    }
+    if (mask & 32u16) != 0u16 && is_c_wdigit(lex.lookahead) {
+        return rust_scan_float(mut lex, src)
+    }
+    false
+}
+
+@inline
+pub fn ext_scanner_scan(
+    mut s: ExtScanner,
+    lang: Language,
+    ext_lex_state: u16,
+    mut lex: ExtLexer,
+    src: [u8],
+) -> bool {
+    match s.kind {
+        .None => false,
+        .JavaScript => js_scan(lang, ext_lex_state, mut lex, src),
+        .TypeScript => ts_scan(lang, ext_lex_state, mut lex, src),
+        .Rust => rust_scan(mut s, lang, ext_lex_state, mut lex, src),
+        .Python => py_scan(mut s, lang, ext_lex_state, mut lex, src),
+        .Cpp => cpp_scan(mut s, lang, ext_lex_state, mut lex, src),
+        .CSharp => cs_scan(mut s, lang, ext_lex_state, mut lex, src),
+        .Php => php_scan(mut s, lang, ext_lex_state, mut lex, src),
+        .Kotlin => kt_scan(mut s, lang, ext_lex_state, mut lex, src),
+        .Swift => swift_scan(mut s, lang, ext_lex_state, mut lex, src),
+        .Ruby => rb_scan(mut s, lang, ext_lex_state, mut lex, src),
+    }
+}

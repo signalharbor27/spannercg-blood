@@ -1,0 +1,312 @@
+/// Additional 1:1 TDD ports of core upstream SpannerCG TypeScript test suites
+/// (strictly preserving all existing core tests untouched):
+/// - `symbol-lookup.test.ts` (#173: `stage_apply::run`, `configurator::stage_apply::run`,
+///   `crate::configurator::stage_apply::run`, `configurator/stage_apply/run`, `Session.request`,
+///   no bare collision with `run_due_tasks`, unknown qualified returns empty)
+/// - `scip-persistence.test.ts` (bound defs, aggregated ext_refs min first_line + occ_count,
+///   external `overrides` relationship, internal refs excluded, idempotent sync, delete cascade)
+/// - `scip-phonebook.test.ts` (UTF-8 non-ASCII + prefix collisions + empty/single + 10k book)
+/// - `batchwrite-idempotency.test.ts` (all emitted MutationGroups idempotent, replay & out-of-order PK convergence)
+/// - `resolution.test.ts` (exact-match, same-module preference over cross-module in polyglot repos)
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 1. `symbol-lookup.test.ts` 1:1 (#173 Module-Qualified & Dotted Lookups)
+// ---------------------------------------------------------------------------
+
+test "tdd/symbol-lookup: #173 Rust module-qualified (::, crate::, /) and bare exact lookups" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/sl/src/configurator")?
+        std.sys.Fs.write("/sl/src/lib.rs", b"pub mod configurator;\npub mod scheduler;\n")?
+        std.sys.Fs.write("/sl/src/configurator/mod.rs", b"pub mod stage_apply;\npub mod stage_detect;\n")?
+        std.sys.Fs.write("/sl/src/configurator/stage_apply.rs", b"pub async fn run() -> Result<(), ()> {\n    render_and_write();\n    Ok(())\n}\n\nfn render_and_write() {}\n")?
+        std.sys.Fs.write("/sl/src/configurator/stage_detect.rs", b"pub async fn run() -> Result<(), ()> { Ok(()) }\n")?
+        std.sys.Fs.write("/sl/src/scheduler.rs", b"pub fn run_due_tasks() -> Result<(), ()> { Ok(()) }\n")?
+
+        let st = match run_index("/sl", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        assert(st.files_indexed == 5u32)
+        let bcg = "/sl/.spannercg-blood/graph.bcg"
+
+        // `stage_apply::run` -> ONLY stage_apply.rs (never stage_detect.rs!)
+        let m1 = match query_exact_cold(bcg, "stage_apply::run", "", 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(!m1.is_empty())
+        assert(m1[0].name == "run")
+        for i in 0..m1.len() { assert(m1[i].file_path.ends_with("configurator/stage_apply.rs")) }
+
+        // Multi-level qualifier: `configurator::stage_apply::run`
+        let m2 = match query_exact_cold(bcg, "configurator::stage_apply::run", "", 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(!m2.is_empty() && m2[0].name == "run" && m2[0].file_path.ends_with("configurator/stage_apply.rs"))
+
+        // Rust path prefix stripped: `crate::configurator::stage_apply::run`
+        let m3 = match query_exact_cold(bcg, "crate::configurator::stage_apply::run", "", 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(!m3.is_empty() && m3[0].file_path.ends_with("configurator/stage_apply.rs"))
+
+        // Slash qualifier: `configurator/stage_apply/run`
+        let m4 = match query_exact_cold(bcg, "configurator/stage_apply/run", "", 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(!m4.is_empty() && m4[0].file_path.ends_with("configurator/stage_apply.rs"))
+
+        // Bare `run` matches BOTH stage_apply and stage_detect, NEVER collides with `run_due_tasks`!
+        let bare = match query_exact_cold(bcg, "run", "", 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(bare.len() >= 2u64)
+        for i in 0..bare.len() { assert(bare[i].name == "run") }
+
+        // Unknown qualified lookup returns empty!
+        let miss = match query_exact_cold(bcg, "stage_apply::nonexistent_fn", "", 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(miss.is_empty())
+
+        // Warm IndexedGraph `resolve_symbol_index` also honors `stage_apply::run`!
+        let loaded = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { assert(false); return } }
+        let ig = build_indexed_graph(move loaded)
+        let ridx = resolve_symbol_index(ig, "stage_apply::run")
+        assert(ridx is .Some(_))
+        if ridx is .Some(idx) {
+            assert(ig.data.nodes[idx].name == "run")
+            assert(ig.data.nodes[idx].file_path.ends_with("stage_apply.rs"))
+        }
+    }
+}
+
+test "tdd/symbol-lookup: #173 dotted lookup `Session.request` resolves to method, not bare function" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/sld/src")?
+        std.sys.Fs.write("/sld/src/session.ts", b"export class Session {\n  request(): void { fetch('x'); }\n}\nexport function request(): void {}\n")?
+        let _ = match run_index("/sld", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        let bcg = "/sld/.spannercg-blood/graph.bcg"
+
+        let m = match query_exact_cold(bcg, "Session.request", "", 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(!m.is_empty())
+        assert(m[0].kind == "method")
+        assert(m[0].qualified_name.contains("Session.request"))
+
+        // Bare `request` returns BOTH definitions (method + function)
+        let all = match query_exact_cold(bcg, "request", "", 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(all.len() >= 2u64)
+        let has_method = false
+        let has_fn = false
+        for i in 0..all.len() {
+            if all[i].kind == "method" { has_method = true }
+            if all[i].kind == "function" { has_fn = true }
+        }
+        assert(has_method && has_fn)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `scip-persistence.test.ts` 1:1 (Bound defs, Aggregated Ext Refs, External Overrides, Delete Cascade)
+// ---------------------------------------------------------------------------
+
+test "tdd/scip-persistence: bound defs, aggregated ext_refs (min line + external overrides), idempotence, and delete cascade" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/spers")?
+        std.sys.Fs.write("/spers/a.ts", b"export function greet(): string {\n  return 'hi';\n}\n")?
+        std.sys.Fs.write("/spers/b.ts", b"import { greet } from './a';\nexport function hello(): string {\n  return greet();\n}\n")?
+
+        let sym_greet = "scip-x npm t 1 `a.ts`/greet()."
+        let sym_hello = "scip-x npm t 1 `b.ts`/hello()."
+        let sym_ext_log = "scip-x npm extlib 2.0 `ext`/log()."
+        let sym_ext_base = "scip-x npm extlib 2.0 `ext`/base()."
+
+        let scip_blob = encode_scip_index([
+            ScipDocument {
+                relative_path: "a.ts",
+                occurrences: [ScipOccurrence { line: 0i32, symbol: sym_greet.clone(), roles: 1u32 }],
+                symbols: [],
+                doc_hash: "",
+            },
+            ScipDocument {
+                relative_path: "b.ts",
+                occurrences: [
+                    ScipOccurrence { line: 1i32, symbol: sym_hello.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 2i32, symbol: sym_greet.clone(), roles: 0u32 },   // internal ref!
+                    ScipOccurrence { line: 2i32, symbol: sym_ext_log.clone(), roles: 0u32 }, // ext ref line 2 -> 1-based 3
+                    ScipOccurrence { line: 1i32, symbol: sym_ext_log.clone(), roles: 0u32 }, // ext ref line 1 -> 1-based 2 (min!)
+                ],
+                symbols: [
+                    ScipSymbolInfo {
+                        symbol: sym_hello.clone(),
+                        relationships: [ScipRelationship { symbol: sym_ext_base.clone(), is_implementation: true }],
+                    },
+                ],
+                doc_hash: "",
+            },
+        ])
+        std.sys.Fs.write("/spers/index.scip", scip_blob)?
+
+        let st1 = match run_index("/spers", ["/spers/index.scip"], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        let bcg = "/spers/.spannercg-blood/graph.bcg"
+        let g1 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { assert(false); return } }
+
+        // Bound defs: a.ts -> greet (function), b.ts -> hello
+        let a_defs: u32 = 0u32
+        let b_defs: u32 = 0u32
+        for i in 0..g1.scip_defs.len() {
+            let d = g1.scip_defs[i]
+            if d.file_path == "a.ts" {
+                assert(d.symbol_full == sym_greet && d.kind == "function")
+                a_defs += 1u32
+            } else if d.file_path == "b.ts" {
+                assert(d.symbol_full == sym_hello)
+                b_defs += 1u32
+            }
+        }
+        assert(a_defs == 1u32 && b_defs == 1u32)
+
+        // Ext refs: extLog aggregated (`occ_count == 2`, `first_line == 2`), extBase (`edge_kind == "overrides"`),
+        // internal `greet` NOT in ext_refs, a.ts has 0 ext_refs!
+        let found_log = false
+        let found_base = false
+        for i in 0..g1.scip_ext_refs.len() {
+            let x = g1.scip_ext_refs[i]
+            assert(x.file_path != "a.ts")
+            assert(x.symbol_full != sym_greet) // internal stayed internal!
+            if x.file_path == "b.ts" && x.symbol_full == sym_ext_log {
+                assert(x.edge_kind == "calls" && x.occ_count == 2u32 && x.first_line == 2i32)
+                found_log = true
+            }
+            if x.file_path == "b.ts" && x.symbol_full == sym_ext_base {
+                assert(x.edge_kind == "overrides")
+                found_base = true
+            }
+        }
+        assert(found_log && found_base)
+
+        // Idempotent re-apply via `sync --scip`
+        let st2 = match run_sync_delta("/spers", ["/spers/index.scip"], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        assert(st2.nodes_count == st1.nodes_count && st2.edges_count == st1.edges_count)
+
+        // Delete cascade: removing b.ts removes its scip_defs and scip_ext_refs while keeping a.ts intact!
+        std.sys.Fs.remove("/spers/b.ts")?
+        let _ = match run_sync_delta("/spers", ["/spers/index.scip"], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        let g3 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { assert(false); return } }
+        let a_defs_after: u32 = 0u32
+        for i in 0..g3.scip_defs.len() {
+            assert(g3.scip_defs[i].file_path != "b.ts")
+            if g3.scip_defs[i].file_path == "a.ts" { a_defs_after += 1u32 }
+        }
+        assert(a_defs_after == 1u32)
+        for i in 0..g3.scip_ext_refs.len() {
+            assert(g3.scip_ext_refs[i].file_path != "b.ts")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `scip-phonebook.test.ts` 1:1 (UTF-8, Prefix Collisions, 10k Randomized)
+// ---------------------------------------------------------------------------
+
+test "tdd/scip-phonebook: UTF-8, prefix collisions, empty/single, and 10k randomized entries" {
+    let pb: Map<str, (u32, i32)> = Map.new()
+    let keys: Vec<(str, u32, i32)> = [
+        ("scip-java maven x 1 com/ex/Billing#charge().", 3u32, 40i32),
+        ("scip-java maven x 1 com/ex/Billing#charge(+1).", 3u32, 55i32),
+        ("scip-java maven x 1 com/ex/Billing#", 3u32, 10i32),
+        ("scip-python pip dj 1 `café/util`/helper().", 7u32, 0i32),
+        ("a", 0u32, 1i32),
+        ("é", 1u32, 2i32),
+    ]
+    for i in 0..keys.len() {
+        pb.insert(keys[i].0.clone(), (keys[i].1, keys[i].2))
+    }
+    for i in 0..keys.len() {
+        assert(pb.lookup(keys[i].0) == .Some((keys[i].1, keys[i].2)))
+    }
+    let misses: Vec<str> = [
+        "scip-java maven x 1 com/ex/Billing#charge",
+        "scip-java maven x 1 com/ex/Billing#charge().x",
+        "b",
+        "",
+    ]
+    for i in 0..misses.len() { assert(pb.lookup(misses[i]) is .None) }
+
+    // 10k randomized phonebook entries
+    let big: Map<str, (u32, i32)> = Map.with_capacity<str, (u32, i32)>(10_000u64)
+    for i in 0u32..10_000u32 {
+        let m = (i * 7919u32) % 104729u32
+        big.insert("scip-x n p 1 `m$m`/f$i().", (i % 4096u32, (i % 100_000u32).to_i32()))
+    }
+    let idx: u32 = 0u32
+    while idx < 10_000u32 {
+        let m = (idx * 7919u32) % 104729u32
+        assert(big.lookup("scip-x n p 1 `m$m`/f$idx().") == .Some((idx % 4096u32, (idx % 100_000u32).to_i32())))
+        idx += 137u32
+    }
+    assert(big.lookup("scip-x n p 1 `m1`/nope().") is .None)
+}
+
+// ---------------------------------------------------------------------------
+// 4. `batchwrite-idempotency.test.ts` 1:1 (Upsert/Delete-Only Replay & Out-of-Order Convergence)
+// ---------------------------------------------------------------------------
+
+test "tdd/batchwrite-idempotency: emitted MutationGroups are 100% idempotent and converge under replay & reverse order" {
+    let plan = plan_delta_mutations(
+        ["src/a.go", "src/b.go", "src/c.go"],
+        [10u32, 12u32, 8u32],
+        [20u32, 24u32, 16u32],
+        [15u32, 18u32, 12u32],
+        ["src/old.go"],
+        [6u32],
+        [14u32],
+        100u32, 1000u32, 3000u32,
+        SPANNER_MAX_MUTATIONS_PER_GROUP, SPANNER_MAX_GROUPS_PER_RPC, SPANNER_DEFAULT_RPC_BYTES,
+    )
+    assert(plan.groups.len() == 4u64)
+    for i in 0..plan.groups.len() {
+        let grp = plan.groups[i]
+        // NEVER non-idempotent `.insert()` — every group MUST be upsert/delete only!
+        assert(grp.idempotent)
+        assert(grp.op_kind == "upsert_file" || grp.op_kind == "delete_file")
+    }
+
+    // Simulate Spanner PK table applying forward + replaying group 0 + applying in reverse order:
+    // final PK state MUST be identical!
+    let pk_fwd: Map<str, str> = Map.new()
+    pk_fwd.insert("src/old.go", "stale")
+    for i in 0..plan.groups.len() {
+        let grp = plan.groups[i]
+        if grp.op_kind == "delete_file" { let _ = pk_fwd.remove(grp.group_key) }
+        else { pk_fwd.insert(grp.group_key.clone(), "live") }
+    }
+    // Tablet-split duplicate replay of already-committed group 0 & group 1 (idempotent!)
+    for ri in 0..2u64 {
+        let grp = plan.groups[ri]
+        if grp.op_kind == "delete_file" { let _ = pk_fwd.remove(grp.group_key) }
+        else { pk_fwd.insert(grp.group_key.clone(), "live") }
+    }
+
+    let pk_rev: Map<str, str> = Map.new()
+    pk_rev.insert("src/old.go", "stale")
+    let r = plan.groups.len()
+    while r > 0u64 {
+        r -= 1u64
+        let grp = plan.groups[r]
+        if grp.op_kind == "delete_file" { let _ = pk_rev.remove(grp.group_key) }
+        else { pk_rev.insert(grp.group_key.clone(), "live") }
+    }
+
+    assert(pk_fwd.len() == 3u64 && pk_rev.len() == 3u64)
+    assert(pk_fwd.lookup("src/old.go") is .None && pk_rev.lookup("src/old.go") is .None)
+    assert(pk_fwd.lookup("src/a.go") == .Some("live") && pk_rev.lookup("src/a.go") == .Some("live"))
+    assert(pk_fwd.lookup("src/b.go") == .Some("live") && pk_rev.lookup("src/b.go") == .Some("live"))
+    assert(pk_fwd.lookup("src/c.go") == .Some("live") && pk_rev.lookup("src/c.go") == .Some("live"))
+}
+
+// ---------------------------------------------------------------------------
+// 5. `resolution.test.ts` 1:1 (Same-Module Candidate Preference in Monorepos)
+// ---------------------------------------------------------------------------
+
+test "tdd/resolution: prefers same-module candidate over cross-module duplicate in Python monorepo" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/res/apps/app_a/src")?
+        std.sys.Fs.make_dir_all("/res/apps/app_b/src")?
+        std.sys.Fs.write("/res/apps/app_a/src/server.py", b"def navigate():\n    return 'a'\n")?
+        std.sys.Fs.write("/res/apps/app_b/src/server.py", b"def navigate():\n    return 'b'\n")?
+        std.sys.Fs.write("/res/apps/app_a/src/handler.py", b"def handle_req():\n    return navigate()\n")?
+
+        let _ = match run_index("/res", [], false) { .Ok(s) => s, .Err(_) => { assert(false); return } }
+        let bcg = "/res/.spannercg-blood/graph.bcg"
+        let out = match traverse_cold(bcg, "handle_req", "outgoing", 1u32, 10u64) { .Ok(h) => h, .Err(_) => [] }
+        assert(out.len() == 1u64)
+        assert(out[0].name == "navigate")
+        assert(out[0].file_path == "apps/app_a/src/server.py") // MUST pick app_a, NOT app_b!
+    }
+}
