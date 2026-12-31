@@ -2,7 +2,7 @@
 
 A holiday experiment rewriting SpannerCG in [Blood](https://github.com/anomalyco/blood) (`v0.0.26`) using native zero-GC code, 14-language pure-Blood Tree-Sitter parsing (zero C FFI, zero `unsafe`), and compact storage and wire layouts. This is a proof of concept and is not production-ready.
 
-Test parity: 193 of `spannercg-orig`'s 227 test suites are ported (492 tests passing uncached with `BLOOD_NO_VERDICT_CACHE=1`, 20 live-SUT `pkg/verify` formal models, `@budget(max_heap_allocs: 0)` checks on CSR decoding primitives, and 0 strict `blood lint` warnings). The remaining 34 upstream test files cover Node IPC/daemons, JS WASM grammar bundling, npm self-update, and Spanner JS SDK mocks.
+Test parity: 100% of applicable non-Node-runtime suites are ported (194 of `spannercg-orig`'s 227 test files; 492 tests passing uncached with `BLOOD_NO_VERDICT_CACHE=1`, 20 live-SUT `pkg/verify` formal models, `@budget(max_heap_allocs: 0)` checks on CSR decoding primitives, and 0 strict `blood lint` warnings). The remaining 33 upstream test files cover Node daemon/IPC watchdogs, worker-thread pools, `node:sqlite` WAL healing, JS WASM grammar bundling, npm/version checks, and live GCP/Omni setup scripts.
 
 Code size: 59,674 LOC production Blood, 32,441 LOC tests and formal models, and 14,940 LOC vendored pure-Blood `tree_sitter` runtime/scanners, compared to `spannercg-orig`'s 126,399 LOC production code (102,104 TS + 24,295 Rust kernel) and 70,731 LOC tests.
 
