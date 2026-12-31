@@ -239,7 +239,7 @@ pub fn apply_bsqlite_delta_sliced(
                     let e = g.edges[i]
                     if e.src_idx.to_u64() >= nn || e.dst_idx.to_u64() >= nn { continue }
                     let src_nd = g.nodes[e.src_idx.to_u64()]
-                    if !changed_set.contains(src_nd.file_path) { continue }
+                    if delta_edges_start == 0u64 && !changed_set.contains(src_nd.file_path) { continue }
                     st_ie.bind(1u32, str_val(src_nd.id))?
                     st_ie.bind(2u32, str_val(g.nodes[e.dst_idx.to_u64()].id))?
                     st_ie.bind(3u32, str_val(edge_kind_from_code(e.kind_code)))?

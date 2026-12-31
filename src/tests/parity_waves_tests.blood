@@ -324,7 +324,7 @@ test "parity/w3: field-qualified search, shortest path, hierarchy, dead code, cy
 
         // Task context builder: real match vs low-confidence marker
         let ctx_ok = build_task_context(g, "FastRunner runB", CONTEXT_DEFAULT_MAX_NODES, CONTEXT_DEFAULT_MAX_CODE_BLOCKS, CONTEXT_DEFAULT_MAX_CODE_BLOCK_SIZE)
-        assert ctx_ok.contains("# Context:")
+        assert ctx_ok.contains("## Code Context")
         assert ctx_ok.contains("FastRunner")
         assert !ctx_ok.contains(LOW_CONFIDENCE_MARKER)
 
@@ -395,7 +395,7 @@ test "parity/w4: polyglot extraction across ALL major & enterprise language fami
     let ex_cpp = extract_file_source("src/engine.cpp", "cpp", cpp_src)
     assert ex_cpp.imports.len() == 1u64
     let has_cpp_m = false
-    for i in 0..ex_cpp.nodes.len() { if ex_cpp.nodes[i].name == "start" && ex_cpp.nodes[i].qualified_name.contains("Engine.start") { has_cpp_m = true } }
+    for i in 0..ex_cpp.nodes.len() { if ex_cpp.nodes[i].name == "start" && (ex_cpp.nodes[i].qualified_name.contains("Engine::start") || ex_cpp.nodes[i].qualified_name.contains("Engine.start")) { has_cpp_m = true } }
     assert has_cpp_m
 
     // 6. Terraform/HCL resource + variable + `var.X` ref

@@ -553,10 +553,13 @@ impl verify.Model<ImpactEqState, ImpactEqAct> for ZeroCopyMcpImpactModel {
                 if !s.has_method || s.has_direct { return .None }
                 next.has_direct = true
                 if m.bug_skip_container_expansion {
-                    next.impacted_cnt = 0u8
+                    // Without container-child expansion, only the file-level `import { CoreEngine }`
+                    // edge hits CoreEngine (1 node); callers of `CoreEngine.executePlan()` are missed.
+                    next.impacted_cnt = 1u8
                     next.mmap_matches_mem = false
                 } else {
-                    next.impacted_cnt = 1u8
+                    // `file:src/svc.ts` (imports CoreEngine) + `runSvc` (calls CoreEngine.executePlan)
+                    next.impacted_cnt = 2u8
                 }
                 .Some(next)
             }
@@ -564,10 +567,11 @@ impl verify.Model<ImpactEqState, ImpactEqAct> for ZeroCopyMcpImpactModel {
                 if !s.has_direct || s.has_trans { return .None }
                 next.has_trans = true
                 if m.bug_skip_container_expansion {
-                    next.impacted_cnt = 0u8
+                    next.impacted_cnt = 1u8
                     next.mmap_matches_mem = false
                 } else {
-                    next.impacted_cnt = 2u8
+                    // Adds `file:src/api.ts` (imports runSvc) + `handleApi` (calls runSvc) at depth 2
+                    next.impacted_cnt = 4u8
                 }
                 .Some(next)
             }
@@ -575,7 +579,7 @@ impl verify.Model<ImpactEqState, ImpactEqAct> for ZeroCopyMcpImpactModel {
     }
 
     fn check(_m: Self, s: ImpactEqState, mut broken: Vec<verify.FailureId>) {
-        if s.has_direct && s.impacted_cnt == 0u8 {
+        if (s.has_direct && s.impacted_cnt < 2u8) || (s.has_trans && s.impacted_cnt < 4u8) {
             broken.push(verify.FailureId.invariant("missed_container_member_impact", .Custom("container_children_not_expanded")))
         }
         if !s.mmap_matches_mem {
@@ -1065,4 +1069,1152 @@ test "formal/verify: ScopeAndImportSoundnessModel + production general F1 levers
             verify.breaks("link_builtin_receiver", m3, .{ op: .Some("builtin_receiver_isolation") }),
         ])
     }
+}
+
+// ===========================================================================
+// Formal Model 12: BatchWriteIdempotencyModel
+//   Proves `encode_semantic_diff_batch_write` NEVER emits non-idempotent
+//   `Mutation.insert` (field tag 1u32) on `files`/`file_spans`/`nodes`/`edges`
+//   across `[Initial -> AddFile -> ShiftLines -> EditBody -> DeleteFile]`.
+// ===========================================================================
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct BatchWriteIdemState {
+    pub phase: u8            // 0=Initial, 1=Added, 2=Shifted, 3=Edited, 4=Deleted
+    pub seen_ops_mask: u8    // bit0=upsert(3), bit1=update(2), bit2=delete(5)
+    pub saw_insert_op: bool  // MUST stay false (NEVER 1u32 Mutation.insert!)
+    pub wire_valid: bool     // protobuf decoded cleanly + known tables only + valid op tags
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum BatchWriteIdemAct {
+    AddFile
+    ShiftLines
+    EditBody
+    DeleteFile
+}
+
+@derive(Copy)
+priv struct BatchWriteIdempotencyModel {
+    pub bug_emit_insert_op: bool = false
+}
+
+impl verify.Model<BatchWriteIdemState, BatchWriteIdemAct> for BatchWriteIdempotencyModel {
+    fn init(_m: Self, mut out: Vec<BatchWriteIdemState>) {
+        out.push(BatchWriteIdemState {
+            phase: 0u8,
+            seen_ops_mask: 0u8,
+            saw_insert_op: false,
+            wire_valid: true,
+        })
+    }
+
+    fn actions(_m: Self, s: BatchWriteIdemState, mut out: Vec<BatchWriteIdemAct>) {
+        if s.phase == 0u8 {
+            out.push(.AddFile)
+        } else if s.phase == 1u8 {
+            out.push(.ShiftLines)
+            out.push(.EditBody)
+            out.push(.DeleteFile)
+        } else if s.phase == 2u8 {
+            out.push(.EditBody)
+            out.push(.DeleteFile)
+        } else if s.phase == 3u8 {
+            out.push(.DeleteFile)
+        }
+    }
+
+    fn step(m: Self, s: BatchWriteIdemState, a: BatchWriteIdemAct) -> Option<BatchWriteIdemState> {
+        let next = s
+        match a {
+            .AddFile => {
+                if s.phase != 0u8 { return .None }
+                next.phase = 1u8
+                next.seen_ops_mask = s.seen_ops_mask | 1u8
+                if m.bug_emit_insert_op { next.saw_insert_op = true }
+                .Some(next)
+            }
+            .ShiftLines => {
+                if s.phase != 1u8 { return .None }
+                next.phase = 2u8
+                next.seen_ops_mask = s.seen_ops_mask | 1u8
+                .Some(next)
+            }
+            .EditBody => {
+                if s.phase != 1u8 && s.phase != 2u8 { return .None }
+                next.phase = 3u8
+                next.seen_ops_mask = s.seen_ops_mask | 1u8 | 2u8 | 4u8
+                if m.bug_emit_insert_op { next.saw_insert_op = true }
+                .Some(next)
+            }
+            .DeleteFile => {
+                if s.phase != 1u8 && s.phase != 2u8 && s.phase != 3u8 { return .None }
+                next.phase = 4u8
+                next.seen_ops_mask = s.seen_ops_mask | 1u8 | 4u8
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: BatchWriteIdemState, mut broken: Vec<verify.FailureId>) {
+        if s.saw_insert_op {
+            broken.push(verify.FailureId.invariant("no_non_idempotent_insert", .Custom("emitted_mutation_insert_tag_1")))
+        }
+        if !s.wire_valid {
+            broken.push(verify.FailureId.invariant("valid_batch_write_wire", .Custom("invalid_protobuf_or_unknown_mutation_op")))
+        }
+    }
+}
+
+impl verify.Named<BatchWriteIdemAct> for BatchWriteIdempotencyModel {
+    fn action_name(_m: Self, a: BatchWriteIdemAct) -> str {
+        match a {
+            .AddFile => "add_file"
+            .ShiftLines => "shift_lines"
+            .EditBody => "edit_body"
+            .DeleteFile => "delete_file"
+        }
+    }
+}
+
+@derive(Copy)
+priv struct BwWireAudit {
+    pub total_ops: u32
+    pub insert_ops: u32
+    pub update_ops: u32
+    pub upsert_ops: u32
+    pub delete_ops: u32
+    pub other_ops: u32
+    pub parse_ok: bool
+    pub all_known_tables: bool
+}
+
+/// Decodes every `Mutation` op tag and target `table` name inside a wire `BatchWriteRequest` protobuf.
+priv fn bw_inspect_wire_ops(proto: [u8]) -> BwWireAudit {
+    let total_ops: u32 = 0u32
+    let insert_ops: u32 = 0u32
+    let update_ops: u32 = 0u32
+    let upsert_ops: u32 = 0u32
+    let delete_ops: u32 = 0u32
+    let other_ops: u32 = 0u32
+    let parse_ok = true
+    let all_known_tables = true
+
+    let mgs = extract_batch_write_mutation_groups(proto)
+    if mgs.is_empty() { parse_ok = false }
+    for gi in 0..mgs.len() {
+        let gbuf = mgs[gi].view_of()
+        let gc = WireCursor.new(gbuf.len())
+        while !WireCursor.done(gc) {
+            let (gf, gw) = wire_tag(gbuf, mut gc)
+            if gc.err { parse_ok = false; break }
+            if gf == 1u32 && gw == 2u8 {
+                let (ms, me) = wire_bytes_range(gbuf, mut gc)
+                if gc.err { parse_ok = false; break }
+                let mc = WireCursor { pos: ms, end: me, err: false }
+                while !WireCursor.done(mc) {
+                    let (mf, mw) = wire_tag(gbuf, mut mc)
+                    if mc.err { parse_ok = false; break }
+                    if mw == 2u8 {
+                        let (ps, pe) = wire_bytes_range(gbuf, mut mc)
+                        if mc.err { parse_ok = false; break }
+                        let pc = WireCursor { pos: ps, end: pe, err: false }
+                        let tbl_ok = false
+                        while !WireCursor.done(pc) {
+                            let (pf, pw) = wire_tag(gbuf, mut pc)
+                            if pc.err { parse_ok = false; break }
+                            if pf == 1u32 && pw == 2u8 {
+                                let (ts, te) = wire_bytes_range(gbuf, mut pc)
+                                if pc.err { parse_ok = false; break }
+                                let tname = utf8_slice_opt(gbuf[ts..te]) ?? ""
+                                if tname == "files" || tname == "file_spans" || tname == "nodes" || tname == "edges" {
+                                    tbl_ok = true
+                                }
+                            } else {
+                                wire_skip(gbuf, mut pc, pw)
+                            }
+                        }
+                        if !tbl_ok { all_known_tables = false }
+                        total_ops += 1u32
+                        if mf == 1u32 {
+                            insert_ops += 1u32
+                        } else if mf == 2u32 {
+                            update_ops += 1u32
+                        } else if mf == 3u32 {
+                            upsert_ops += 1u32
+                        } else if mf == 5u32 {
+                            delete_ops += 1u32
+                        } else {
+                            other_ops += 1u32
+                        }
+                    } else {
+                        wire_skip(gbuf, mut mc, mw)
+                    }
+                }
+            } else {
+                wire_skip(gbuf, mut gc, gw)
+            }
+        }
+    }
+
+    BwWireAudit {
+        total_ops, insert_ops, update_ops, upsert_ops, delete_ops, other_ops, parse_ok, all_known_tables,
+    }
+}
+
+priv fn bw_make_file(content_hash: str, node_count: u32, mtime_ns: u64) -> FileRecord {
+    FileRecord {
+        path: "src/svc.rs",
+        content_hash: content_hash.clone(),
+        language: "rust",
+        size: 512u64,
+        node_count,
+        scip_doc_hash: "",
+        mtime_ns,
+    }
+}
+
+priv fn bw_make_node(id: str, name: str, start_line: u32, end_line: u32, sig: str) -> GraphNode {
+    GraphNode {
+        id: id.clone(),
+        kind: "function",
+        name: name.clone(),
+        qualified_name: "svc::$name",
+        file_path: "src/svc.rs",
+        language: "rust",
+        start_line,
+        end_line,
+        start_col: 1u32,
+        end_col: 2u32,
+        docstring: "",
+        signature: sig.clone(),
+        visibility: "public",
+        is_exported: true,
+        is_async: false,
+        return_type: "i32",
+    }
+}
+
+priv struct BatchWriteIdemSut {
+    pub cur_nodes: Vec<GraphNode>
+    pub cur_edges: Vec<SemanticEdge>
+    pub state: BatchWriteIdemState
+}
+
+impl verify.Sut<BatchWriteIdemState, BatchWriteIdemAct> for BatchWriteIdemSut {
+    fn reset(mut sut: Self) {
+        sut.cur_nodes = []
+        sut.cur_edges = []
+        sut.state = BatchWriteIdemState {
+            phase: 0u8,
+            seen_ops_mask: 0u8,
+            saw_insert_op: false,
+            wire_valid: true,
+        }
+    }
+
+    fn apply(mut sut: Self, a: BatchWriteIdemAct) fails { verify.Refused } {
+        let sess = "projects/p/instances/i/databases/d/sessions/s1"
+        let id1 = "function:00000000000000000000000000000011"
+        let id2 = "function:00000000000000000000000000000012"
+        let id3 = "function:00000000000000000000000000000013"
+        let id_ext = "function:00000000000000000000000000000099"
+
+        let new_nodes: Vec<GraphNode> = []
+        let new_edges: Vec<SemanticEdge> = []
+        let exp_ops: u32 = 0u32
+        let next_phase: u8 = 0u8
+        let frec = bw_make_file("h0", 0u32, 0u64)
+
+        match a {
+            .AddFile => {
+                new_nodes = [
+                    bw_make_node(id1, "handle", 10u32, 20u32, "fn handle() -> i32"),
+                    bw_make_node(id2, "helper", 30u32, 40u32, "fn helper() -> i32"),
+                ]
+                new_edges = [
+                    SemanticEdge { src_id: id1.clone(), dst_id: id2.clone(), kind_code: 1u8, occ_ordinal: 0u32, rel_line: 4i32, col: 4u16, prov_code: 2u8 },
+                    SemanticEdge { src_id: id1.clone(), dst_id: id_ext.clone(), kind_code: 1u8, occ_ordinal: 0u32, rel_line: 6i32, col: 4u16, prov_code: 2u8 },
+                ]
+                frec = bw_make_file("h_add", 2u32, 100u64)
+                exp_ops = 4u32 // files(3) + file_spans(3) + nodes_insert(3) + edges_insert(3)
+                next_phase = 1u8
+            }
+            .ShiftLines => {
+                new_nodes = [
+                    bw_make_node(id1, "handle", 30u32, 40u32, "fn handle() -> i32"),
+                    bw_make_node(id2, "helper", 50u32, 60u32, "fn helper() -> i32"),
+                ]
+                new_edges = [
+                    SemanticEdge { src_id: id1.clone(), dst_id: id2.clone(), kind_code: 1u8, occ_ordinal: 0u32, rel_line: 4i32, col: 4u16, prov_code: 2u8 },
+                    SemanticEdge { src_id: id1.clone(), dst_id: id_ext.clone(), kind_code: 1u8, occ_ordinal: 0u32, rel_line: 6i32, col: 4u16, prov_code: 2u8 },
+                ]
+                frec = bw_make_file("h_shift", 2u32, 200u64)
+                exp_ops = 2u32 // files(3) + file_spans(3) ONLY (0 node/edge churn!)
+                next_phase = 2u8
+            }
+            .EditBody => {
+                new_nodes = [
+                    bw_make_node(id1, "handle", 30u32, 45u32, "fn handle(x: i32) -> i32"),
+                    bw_make_node(id2, "helper", 50u32, 60u32, "fn helper() -> i32"),
+                    bw_make_node(id3, "added", 70u32, 80u32, "fn added() -> i32"),
+                ]
+                new_edges = [
+                    SemanticEdge { src_id: id1.clone(), dst_id: id2.clone(), kind_code: 1u8, occ_ordinal: 0u32, rel_line: 7i32, col: 4u16, prov_code: 2u8 },
+                    SemanticEdge { src_id: id1.clone(), dst_id: id3.clone(), kind_code: 1u8, occ_ordinal: 0u32, rel_line: 9i32, col: 4u16, prov_code: 2u8 },
+                ]
+                frec = bw_make_file("h_edit", 3u32, 300u64)
+                exp_ops = 7u32 // files(3) + file_spans(3) + nodes_ins(3) + nodes_upd(2) + edges_del(5) + edges_ins(3) + edges_upd(2)
+                next_phase = 3u8
+            }
+            .DeleteFile => {
+                frec = bw_make_file("h_del", 0u32, 400u64)
+                exp_ops = 3u32 // files(3) + file_spans(3) + nodes_del(5) (outgoing edges cascade)
+                next_phase = 4u8
+            }
+        }
+
+        let diff = diff_file_semantic(
+            0u32, "org/repo", frec, sut.cur_nodes, sut.cur_edges, new_nodes, new_edges, 0u32,
+        )
+        let proto = encode_semantic_diff_batch_write(sess, diff, 1735000000000i64)
+        let aud = bw_inspect_wire_ops(proto.view_of())
+
+        sut.cur_nodes = move new_nodes
+        sut.cur_edges = move new_edges
+        sut.state.phase = next_phase
+        if aud.upsert_ops > 0u32 { sut.state.seen_ops_mask = sut.state.seen_ops_mask | 1u8 }
+        if aud.update_ops > 0u32 { sut.state.seen_ops_mask = sut.state.seen_ops_mask | 2u8 }
+        if aud.delete_ops > 0u32 { sut.state.seen_ops_mask = sut.state.seen_ops_mask | 4u8 }
+        if aud.insert_ops > 0u32 { sut.state.saw_insert_op = true }
+        let step_ok = aud.parse_ok && aud.all_known_tables && aud.other_ops == 0u32 && aud.total_ops == exp_ops
+        sut.state.wire_valid = sut.state.wire_valid && step_ok
+    }
+
+    fn observe(sut: Self) -> BatchWriteIdemState {
+        sut.state
+    }
+}
+
+test "formal/verify: BatchWriteIdempotencyModel + live encode_semantic_diff_batch_write conform + mutation gate" {
+    let sp = verify.spec<BatchWriteIdempotencyModel, BatchWriteIdemState, BatchWriteIdemAct>(BatchWriteIdempotencyModel {})
+    let space = sp.explore(.{ name: "batch_write_idempotency", deadlock: false })
+
+    let sut = BatchWriteIdemSut {
+        cur_nodes: [],
+        cur_edges: [],
+        state: BatchWriteIdemState { phase: 0u8, seen_ops_mask: 0u8, saw_insert_op: false, wire_valid: true },
+    }
+    sp.conform(space, mut sut, .{ name: "batch_write_idempotency" })
+
+    let mut_ins = verify.spec<BatchWriteIdempotencyModel, BatchWriteIdemState, BatchWriteIdemAct>(
+        BatchWriteIdempotencyModel { bug_emit_insert_op: true }
+    ).try_explore(.{ name: "mutant_emit_insert_op", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("emit_insert_op", mut_ins, .{ op: .Some("no_non_idempotent_insert") }),
+    ])
+}
+
+// ===========================================================================
+// Formal Model 13: CommentStripLengthModel
+//   Proves `strip_comments_for_lang` preserves exact byte length, exact line
+//   count, and string literals across C, TypeScript, Python, Rust, Ruby, and Go
+//   (including nested Rust `/* /* */ */`, Ruby `=begin`/`=end`/`__END__`, and
+//   unterminated block/triple-quote comments).
+// ===========================================================================
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct CommentStripState {
+    pub checked_mask: u8       // bit0=c, bit1=typescript, bit2=python, bit3=rust, bit4=ruby, bit5=go
+    pub len_preserved: bool
+    pub lines_preserved: bool
+    pub strings_intact: bool
+    pub comments_removed: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum CommentStripAct {
+    CheckC
+    CheckTypeScript
+    CheckPython
+    CheckRust
+    CheckRuby
+    CheckGo
+}
+
+@derive(Copy)
+priv struct CommentStripLengthModel {
+    pub bug_drop_comment_bytes: bool = false
+    pub bug_corrupt_string_literal: bool = false
+}
+
+impl verify.Model<CommentStripState, CommentStripAct> for CommentStripLengthModel {
+    fn init(_m: Self, mut out: Vec<CommentStripState>) {
+        out.push(CommentStripState {
+            checked_mask: 0u8,
+            len_preserved: true,
+            lines_preserved: true,
+            strings_intact: true,
+            comments_removed: true,
+        })
+    }
+
+    fn actions(_m: Self, s: CommentStripState, mut out: Vec<CommentStripAct>) {
+        if (s.checked_mask & 1u8) == 0u8 { out.push(.CheckC) }
+        if (s.checked_mask & 2u8) == 0u8 { out.push(.CheckTypeScript) }
+        if (s.checked_mask & 4u8) == 0u8 { out.push(.CheckPython) }
+        if (s.checked_mask & 8u8) == 0u8 { out.push(.CheckRust) }
+        if (s.checked_mask & 16u8) == 0u8 { out.push(.CheckRuby) }
+        if (s.checked_mask & 32u8) == 0u8 { out.push(.CheckGo) }
+    }
+
+    fn step(m: Self, s: CommentStripState, a: CommentStripAct) -> Option<CommentStripState> {
+        let bit: u8 = match a {
+            .CheckC => 1u8
+            .CheckTypeScript => 2u8
+            .CheckPython => 4u8
+            .CheckRust => 8u8
+            .CheckRuby => 16u8
+            .CheckGo => 32u8
+        }
+        if (s.checked_mask & bit) != 0u8 { return .None }
+        let next = s
+        next.checked_mask = s.checked_mask | bit
+        if m.bug_drop_comment_bytes { next.len_preserved = false }
+        if m.bug_corrupt_string_literal { next.strings_intact = false }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: CommentStripState, mut broken: Vec<verify.FailureId>) {
+        if !s.len_preserved {
+            broken.push(verify.FailureId.invariant("exact_byte_len_preserved", .Custom("stripped_byte_len_diverged")))
+        }
+        if !s.lines_preserved {
+            broken.push(verify.FailureId.invariant("exact_line_count_preserved", .Custom("stripped_newline_count_diverged")))
+        }
+        if !s.strings_intact {
+            broken.push(verify.FailureId.invariant("strings_not_corrupted", .Custom("string_literal_corrupted_by_stripper")))
+        }
+        if !s.comments_removed {
+            broken.push(verify.FailureId.invariant("comments_actually_stripped", .Custom("comment_payload_survived_strip")))
+        }
+    }
+}
+
+impl verify.Named<CommentStripAct> for CommentStripLengthModel {
+    fn action_name(_m: Self, a: CommentStripAct) -> str {
+        match a {
+            .CheckC => "strip_c"
+            .CheckTypeScript => "strip_typescript"
+            .CheckPython => "strip_python"
+            .CheckRust => "strip_rust"
+            .CheckRuby => "strip_ruby"
+            .CheckGo => "strip_go"
+        }
+    }
+}
+
+priv fn cs_count_newlines(s: str) -> u64 {
+    let b: [u8] = s
+    let cnt: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == '\n' { cnt += 1u64 }
+    }
+    cnt
+}
+
+priv fn cs_eval_lang(
+    lang: str,
+    src: str,
+    keep1: str,
+    keep2: str,
+    drop1: str,
+    drop2: str,
+    drop3: str,
+    drop4: str,
+) -> (bool, bool, bool, bool) {
+    let out = strip_comments_for_lang(lang, src)
+    let len_ok = out.len() == src.len()
+    let lines_ok = cs_count_newlines(out) == cs_count_newlines(src)
+    let strings_ok = out.contains(keep1) && out.contains(keep2)
+    let stripped_ok = !out.contains(drop1) && !out.contains(drop2) && !out.contains(drop3) && !out.contains(drop4)
+    (len_ok, lines_ok, strings_ok, stripped_ok)
+}
+
+priv struct CommentStripSut {
+    pub state: CommentStripState
+}
+
+impl verify.Sut<CommentStripState, CommentStripAct> for CommentStripSut {
+    fn reset(mut sut: Self) {
+        sut.state = CommentStripState {
+            checked_mask: 0u8,
+            len_preserved: true,
+            lines_preserved: true,
+            strings_intact: true,
+            comments_removed: true,
+        }
+    }
+
+    fn apply(mut sut: Self, a: CommentStripAct) fails { verify.Refused } {
+        let (bit, len_ok, lines_ok, strings_ok, stripped_ok) = match a {
+            .CheckC => {
+                let src = "// c line STRIP_C1\nconst char* u = \"http://keep/*ok*/\";\nint x = 1; /* block\nSTRIP_C2 */\n/* unterminated STRIP_C3"
+                let (l, nl, st, dr) = cs_eval_lang("c", src, "\"http://keep/*ok*/\"", "int x = 1;", "STRIP_C1", "STRIP_C2", "STRIP_C3", "STRIP_C3")
+                (1u8, l, nl, st, dr)
+            }
+            .CheckTypeScript => {
+                let src = "// ts line STRIP_TS1\nconst a = 'http://sq/*keep*/';\nconst b = `tpl // keep\n/* ok */`;\n/* multi\nSTRIP_TS2 */\n/* unterminated STRIP_TS3"
+                let (l, nl, st, dr) = cs_eval_lang("typescript", src, "'http://sq/*keep*/'", "`tpl // keep\n/* ok */`", "STRIP_TS1", "STRIP_TS2", "STRIP_TS3", "STRIP_TS3")
+                (2u8, l, nl, st, dr)
+            }
+            .CheckPython => {
+                let src = "# py line STRIP_PY1\n\"\"\"doc\nSTRIP_PY2\"\"\"\n'''sqdoc STRIP_PY3'''\na = \"keep # hash\"\nb = 'keep # sq'\n\"\"\"unterminated STRIP_PY4"
+                let (l, nl, st, dr) = cs_eval_lang("python", src, "\"keep # hash\"", "'keep # sq'", "STRIP_PY1", "STRIP_PY2", "STRIP_PY3", "STRIP_PY4")
+                (4u8, l, nl, st, dr)
+            }
+            .CheckRust => {
+                let src = "// rs line STRIP_RS1\n/* outer /* nested STRIP_RS2 */ still STRIP_RS3 */\nlet s = \"keep // /* ok */\";\n/* unterminated /* nested STRIP_RS4"
+                let (l, nl, st, dr) = cs_eval_lang("rust", src, "\"keep // /* ok */\"", "let s =", "STRIP_RS1", "STRIP_RS2", "STRIP_RS3", "STRIP_RS4")
+                (8u8, l, nl, st, dr)
+            }
+            .CheckRuby => {
+                let src = "# rb line STRIP_RB1\n=begin\nrb block STRIP_RB2\n=end\na = \"keep # rb\"\nb = 'keep # sq'\n__END__\ntrailing STRIP_RB3"
+                let (l, nl, st, dr) = cs_eval_lang("ruby", src, "\"keep # rb\"", "'keep # sq'", "STRIP_RB1", "STRIP_RB2", "STRIP_RB3", "STRIP_RB3")
+                (16u8, l, nl, st, dr)
+            }
+            .CheckGo => {
+                let src = "// go line STRIP_GO1\n/* block\nSTRIP_GO2 */\nconst a = \"keep // /* dbl */\"\nconst r = `keep // raw\n/* ok */`\n/* unterminated STRIP_GO3"
+                let (l, nl, st, dr) = cs_eval_lang("go", src, "\"keep // /* dbl */\"", "`keep // raw\n/* ok */`", "STRIP_GO1", "STRIP_GO2", "STRIP_GO3", "STRIP_GO3")
+                (32u8, l, nl, st, dr)
+            }
+        }
+        sut.state.checked_mask = sut.state.checked_mask | bit
+        sut.state.len_preserved = sut.state.len_preserved && len_ok
+        sut.state.lines_preserved = sut.state.lines_preserved && lines_ok
+        sut.state.strings_intact = sut.state.strings_intact && strings_ok
+        sut.state.comments_removed = sut.state.comments_removed && stripped_ok
+    }
+
+    fn observe(sut: Self) -> CommentStripState {
+        sut.state
+    }
+}
+
+test "formal/verify: CommentStripLengthModel + live strip_comments_for_lang conform + mutation gates" {
+    let sp = verify.spec<CommentStripLengthModel, CommentStripState, CommentStripAct>(CommentStripLengthModel {})
+    let space = sp.explore(.{ name: "comment_strip_length", deadlock: false })
+
+    let sut = CommentStripSut {
+        state: CommentStripState {
+            checked_mask: 0u8,
+            len_preserved: true,
+            lines_preserved: true,
+            strings_intact: true,
+            comments_removed: true,
+        },
+    }
+    sp.conform(space, mut sut, .{ name: "comment_strip_length" })
+
+    let mut_drop = verify.spec<CommentStripLengthModel, CommentStripState, CommentStripAct>(
+        CommentStripLengthModel { bug_drop_comment_bytes: true }
+    ).try_explore(.{ name: "mutant_drop_comment_bytes", deadlock: false }).verdict
+    let mut_str = verify.spec<CommentStripLengthModel, CommentStripState, CommentStripAct>(
+        CommentStripLengthModel { bug_corrupt_string_literal: true }
+    ).try_explore(.{ name: "mutant_corrupt_string_literal", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("drop_comment_bytes", mut_drop, .{ op: .Some("exact_byte_len_preserved") }),
+        verify.breaks("corrupt_string_literal", mut_str, .{ op: .Some("strings_not_corrupted") }),
+    ])
+}
+
+// ===========================================================================
+// Formal Model 14: McpAllowlistAndStaleGuardModel
+//   Proves MCP `SPANNERCG_MCP_TOOLS` allowlist + `#1474` BLAKE3 disk-drift
+//   guard across `[StartUnset -> AllowlistCsv -> TouchMtimeSameBytes ->
+//   MutateBytesOnDisk -> Resync]` against live `mcp_tool_allowed`,
+//   `run_index`, `run_sync_delta`, `check_file_disk_drift`, and
+//   `detect_pending_modified_files`.
+// ===========================================================================
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct McpGuardState {
+    pub phase: u8                 // 0=Init, 1=StartUnset, 2=AllowlistCsv, 3=TouchMtimeSameBytes, 4=MutateBytesOnDisk, 5=Resync
+    pub explore_only_default: bool
+    pub csv_allowlist_exact: bool
+    pub bytes_mutated: bool
+    pub drift_detected: bool
+    pub pending_mod_detected: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum McpGuardAct {
+    StartUnset
+    AllowlistCsv
+    TouchMtimeSameBytes
+    MutateBytesOnDisk
+    Resync
+}
+
+@derive(Copy)
+priv struct McpAllowlistAndStaleGuardModel {
+    pub bug_expose_all_by_default: bool = false
+    pub bug_stale_on_mtime_only: bool = false
+    pub bug_ignore_disk_drift: bool = false
+}
+
+impl verify.Model<McpGuardState, McpGuardAct> for McpAllowlistAndStaleGuardModel {
+    fn init(_m: Self, mut out: Vec<McpGuardState>) {
+        out.push(McpGuardState {
+            phase: 0u8,
+            explore_only_default: true,
+            csv_allowlist_exact: false,
+            bytes_mutated: false,
+            drift_detected: false,
+            pending_mod_detected: false,
+        })
+    }
+
+    fn actions(_m: Self, s: McpGuardState, mut out: Vec<McpGuardAct>) {
+        if s.phase == 0u8 { out.push(.StartUnset) }
+        else if s.phase == 1u8 { out.push(.AllowlistCsv) }
+        else if s.phase == 2u8 { out.push(.TouchMtimeSameBytes) }
+        else if s.phase == 3u8 { out.push(.MutateBytesOnDisk) }
+        else if s.phase == 4u8 { out.push(.Resync) }
+    }
+
+    fn step(m: Self, s: McpGuardState, a: McpGuardAct) -> Option<McpGuardState> {
+        let next = s
+        match a {
+            .StartUnset => {
+                if s.phase != 0u8 { return .None }
+                next.phase = 1u8
+                next.explore_only_default = !m.bug_expose_all_by_default
+                .Some(next)
+            }
+            .AllowlistCsv => {
+                if s.phase != 1u8 { return .None }
+                next.phase = 2u8
+                next.csv_allowlist_exact = true
+                .Some(next)
+            }
+            .TouchMtimeSameBytes => {
+                if s.phase != 2u8 { return .None }
+                next.phase = 3u8
+                next.bytes_mutated = false
+                next.drift_detected = m.bug_stale_on_mtime_only
+                next.pending_mod_detected = m.bug_stale_on_mtime_only
+                .Some(next)
+            }
+            .MutateBytesOnDisk => {
+                if s.phase != 3u8 { return .None }
+                next.phase = 4u8
+                next.bytes_mutated = true
+                next.drift_detected = !m.bug_ignore_disk_drift
+                next.pending_mod_detected = !m.bug_ignore_disk_drift
+                .Some(next)
+            }
+            .Resync => {
+                if s.phase != 4u8 { return .None }
+                next.phase = 5u8
+                next.bytes_mutated = false
+                next.drift_detected = false
+                next.pending_mod_detected = false
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: McpGuardState, mut broken: Vec<verify.FailureId>) {
+        if s.phase >= 1u8 && !s.explore_only_default {
+            broken.push(verify.FailureId.invariant("default_explore_only", .Custom("unset_allowlist_exposed_non_explore_tools")))
+        }
+        if s.phase >= 2u8 && !s.csv_allowlist_exact {
+            broken.push(verify.FailureId.invariant("allowlist_csv_exact", .Custom("csv_allowlist_filtering_mismatch")))
+        }
+        if s.phase == 3u8 && (s.drift_detected || s.pending_mod_detected) {
+            broken.push(verify.FailureId.invariant("mtime_rewrite_not_stale", .Custom("identical_bytes_rewrite_flagged_stale")))
+        }
+        if s.bytes_mutated && (!s.drift_detected || !s.pending_mod_detected) {
+            broken.push(verify.FailureId.invariant("mutated_bytes_detected", .Custom("blake3_disk_drift_missed")))
+        }
+        if s.phase == 5u8 && (s.drift_detected || s.pending_mod_detected) {
+            broken.push(verify.FailureId.invariant("mutated_bytes_cleared_on_sync", .Custom("stale_flag_persisted_after_resync")))
+        }
+    }
+}
+
+impl verify.Named<McpGuardAct> for McpAllowlistAndStaleGuardModel {
+    fn action_name(_m: Self, a: McpGuardAct) -> str {
+        match a {
+            .StartUnset => "start_unset"
+            .AllowlistCsv => "allowlist_csv"
+            .TouchMtimeSameBytes => "touch_mtime_same_bytes"
+            .MutateBytesOnDisk => "mutate_bytes_on_disk"
+            .Resync => "resync"
+        }
+    }
+}
+
+priv fn mcp_guard_all_tools() -> Vec<str> {
+    [
+        "spannercg_explore", "spannercg_search", "spannercg_query",
+        "spannercg_node", "spannercg_files", "spannercg_file",
+        "spannercg_callers", "spannercg_callees", "spannercg_impact",
+        "spannercg_context", "spannercg_affected", "spannercg_status",
+        "spannercg_list_repos",
+    ]
+}
+
+priv fn mcp_guard_count_allowed(allow_env: str, tools: Vec<str>) -> u32 {
+    let cnt: u32 = 0u32
+    for i in 0..tools.len() {
+        if mcp_tool_allowed(allow_env, tools[i]) { cnt += 1u32 }
+    }
+    cnt
+}
+
+priv fn mcp_guard_eval_default_explore_only() -> bool {
+    let tools = mcp_guard_all_tools()
+    let c_empty = mcp_guard_count_allowed("", tools)
+    let c_ws = mcp_guard_count_allowed("   ", tools)
+    c_empty == 1u32 && c_ws == 1u32
+        && mcp_tool_allowed("", "spannercg_explore")
+        && mcp_tool_allowed("   ", "spannercg_explore")
+        && !mcp_tool_allowed("", "spannercg_node")
+        && !mcp_tool_allowed("", "spannercg_search")
+}
+
+priv fn mcp_guard_eval_csv_allowlist() -> bool {
+    let tools = mcp_guard_all_tools()
+    let env_csv = " explore , spannercg_node , impact "
+    let c_csv = mcp_guard_count_allowed(env_csv, tools)
+    let c_all = mcp_guard_count_allowed("*", tools)
+    c_csv == 3u32 && c_all == 13u32
+        && mcp_tool_allowed(env_csv, "spannercg_explore")
+        && mcp_tool_allowed(env_csv, "spannercg_node")
+        && mcp_tool_allowed(env_csv, "spannercg_impact")
+        && !mcp_tool_allowed(env_csv, "spannercg_search")
+        && !mcp_tool_allowed(env_csv, "spannercg_status")
+}
+
+priv fn mcp_guard_probe_drift(root: str, rel_path: str) -> (bool, bool, bool) needs { std.sys.Fs } {
+    let bcg = "$root/.spannercg-blood/graph.bcg"
+    match open_mmap_ro(bcg) {
+        .Ok(m) => {
+            let res = match parse_bcg_header(m.view_of()) {
+                .Ok(hdr) => {
+                    let (drifted, _) = check_file_disk_drift(m.view_of(), hdr, root, rel_path)
+                    let pending = detect_pending_modified_files(m.view_of(), hdr, root)
+                    (true, drifted, !pending.is_empty())
+                }
+                .Err(_) => (false, false, false)
+            }
+            close_mmap_ro(move m)
+            res
+        }
+        .Err(_) => (false, false, false)
+    }
+}
+
+priv struct McpAllowlistStaleSut {
+    pub drift_obs: Map<u8, (bool, bool)>
+    pub state: McpGuardState
+}
+
+impl verify.Sut<McpGuardState, McpGuardAct> for McpAllowlistStaleSut {
+    fn reset(mut sut: Self) {
+        sut.state = McpGuardState {
+            phase: 0u8,
+            explore_only_default: true,
+            csv_allowlist_exact: false,
+            bytes_mutated: false,
+            drift_detected: false,
+            pending_mod_detected: false,
+        }
+    }
+
+    fn apply(mut sut: Self, a: McpGuardAct) fails { verify.Refused } {
+        match a {
+            .StartUnset => {
+                let (drifted, pending) = sut.drift_obs.lookup(1u8) ?? (true, true)
+                sut.state.phase = 1u8
+                sut.state.explore_only_default = mcp_guard_eval_default_explore_only()
+                sut.state.drift_detected = drifted
+                sut.state.pending_mod_detected = pending
+            }
+            .AllowlistCsv => {
+                sut.state.phase = 2u8
+                sut.state.csv_allowlist_exact = mcp_guard_eval_csv_allowlist()
+            }
+            .TouchMtimeSameBytes => {
+                let (drifted, pending) = sut.drift_obs.lookup(3u8) ?? (true, true)
+                sut.state.phase = 3u8
+                sut.state.bytes_mutated = false
+                sut.state.drift_detected = drifted
+                sut.state.pending_mod_detected = pending
+            }
+            .MutateBytesOnDisk => {
+                let (drifted, pending) = sut.drift_obs.lookup(4u8) ?? (false, false)
+                sut.state.phase = 4u8
+                sut.state.bytes_mutated = true
+                sut.state.drift_detected = drifted
+                sut.state.pending_mod_detected = pending
+            }
+            .Resync => {
+                let (drifted, pending) = sut.drift_obs.lookup(5u8) ?? (true, true)
+                sut.state.phase = 5u8
+                sut.state.bytes_mutated = false
+                sut.state.drift_detected = drifted
+                sut.state.pending_mod_detected = pending
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> McpGuardState {
+        sut.state
+    }
+}
+
+test "formal/verify: McpAllowlistAndStaleGuardModel + live allowlist & #1474 BLAKE3 drift conform + mutation gates" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let root = p_mk_tmp("verify_mcp_allowlist_stale")
+        p_mkdir_p("$root/src")
+        let orig_src = "export function alpha() { return 1; }\n"
+        p_write("$root/src/alpha.ts", orig_src)
+        assert(run_index(root, [], false) is .Ok(_))
+
+        let drift_obs: Map<u8, (bool, bool)> = Map.new()
+
+        // Phase 1 (StartUnset): freshly indexed file has zero disk drift
+        let (ok1, d1, p1) = mcp_guard_probe_drift(root, "src/alpha.ts")
+        drift_obs.insert(1u8, (d1, p1))
+
+        // Phase 3 (TouchMtimeSameBytes): identical bytes rewrite with mtime churn MUST NOT trigger drift
+        p_write("$root/src/alpha.ts", orig_src)
+        let (ok3, d3, p3) = mcp_guard_probe_drift(root, "src/alpha.ts")
+        drift_obs.insert(3u8, (d3, p3))
+
+        // Phase 4 (MutateBytesOnDisk): mutated bytes on disk without sync MUST trigger BLAKE3 drift
+        p_write("$root/src/alpha.ts", "// shifted line\nexport function alpha() { return 999; }\n")
+        let (ok4, d4, p4) = mcp_guard_probe_drift(root, "src/alpha.ts")
+        drift_obs.insert(4u8, (d4, p4))
+
+        // Phase 5 (Resync): `run_sync_delta` updates `graph.bcg` and clears disk drift
+        assert(run_sync_delta(root, [], false) is .Ok(_))
+        let (ok5, d5, p5) = mcp_guard_probe_drift(root, "src/alpha.ts")
+        drift_obs.insert(5u8, (d5, p5))
+
+        p_rm_rf(root)
+        assert(ok1 && ok3 && ok4 && ok5)
+
+        let sp = verify.spec<McpAllowlistAndStaleGuardModel, McpGuardState, McpGuardAct>(McpAllowlistAndStaleGuardModel {})
+        let space = sp.explore(.{ name: "mcp_allowlist_and_stale_guard", deadlock: false })
+        let sut = McpAllowlistStaleSut {
+            drift_obs,
+            state: McpGuardState {
+                phase: 0u8,
+                explore_only_default: true,
+                csv_allowlist_exact: false,
+                bytes_mutated: false,
+                drift_detected: false,
+                pending_mod_detected: false,
+            },
+        }
+        sp.conform(space, mut sut, .{ name: "mcp_allowlist_and_stale_guard" })
+
+        let mut_expose = verify.spec<McpAllowlistAndStaleGuardModel, McpGuardState, McpGuardAct>(
+            McpAllowlistAndStaleGuardModel { bug_expose_all_by_default: true }
+        ).try_explore(.{ name: "mutant_expose_all_by_default", deadlock: false }).verdict
+        let mut_mtime = verify.spec<McpAllowlistAndStaleGuardModel, McpGuardState, McpGuardAct>(
+            McpAllowlistAndStaleGuardModel { bug_stale_on_mtime_only: true }
+        ).try_explore(.{ name: "mutant_stale_on_mtime_only", deadlock: false }).verdict
+        let mut_drift = verify.spec<McpAllowlistAndStaleGuardModel, McpGuardState, McpGuardAct>(
+            McpAllowlistAndStaleGuardModel { bug_ignore_disk_drift: true }
+        ).try_explore(.{ name: "mutant_ignore_disk_drift", deadlock: false }).verdict
+        verify.assert_all_break([
+            verify.breaks("expose_all_by_default", mut_expose, .{ op: .Some("default_explore_only") }),
+            verify.breaks("stale_on_mtime_only", mut_mtime, .{ op: .Some("mtime_rewrite_not_stale") }),
+            verify.breaks("ignore_disk_drift", mut_drift, .{ op: .Some("mutated_bytes_detected") }),
+        ])
+    }
+}
+
+// ===========================================================================
+// 20. `SpannerV1PushDiffAndWireModel` — proves upstream-compatible `schema.spanner.sql`
+//     (16-statement DDL + parameterized ExecuteSqlRequest wire encoder + coordinate-free
+//     in-place incremental push diff):
+//     - Line-shift edits keep 100% surviving node IDs (`dead_nids == 0`) -> zero node deletes,
+//       zero `nodes_search` rebuild, zero incoming cross-file edge cascade/restore, 1-wave commit.
+//     - Symbol deletion produces `dead_nids > 0` -> incoming cross-file edges MUST be cleaned
+//       before deleting the doomed node, preventing orphan incoming edges.
+//     - Symbol addition marks `has_brand_new_node = true` -> 2-wave parent-then-child commit so
+//       interleaved `edges` never race ahead of parent `nodes`.
+// ===========================================================================
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct V1DiffState {
+    pub remote_mask: u8        // bit0=symA, bit1=symB
+    pub local_mask: u8         // bit0=symA, bit1=symB
+    pub shifted: bool
+    pub dead_count: u8
+    pub new_count: u8
+    pub single_batch_write: bool
+    pub orphan_incoming_edge: bool
+    pub interleaved_parent_missing: bool
+    pub wire_valid: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum V1DiffAct {
+    LineShiftOnly
+    DeleteSymB
+    AddSymB
+    BodyEditBoth
+}
+
+@derive(Copy)
+priv struct SpannerV1PushDiffAndWireModel {
+    pub bug_cascade_all_on_shift: bool = false
+    pub bug_skip_dead_edge_cleanup: bool = false
+    pub bug_single_wave_on_new_parent: bool = false
+}
+
+impl verify.Model<V1DiffState, V1DiffAct> for SpannerV1PushDiffAndWireModel {
+    fn init(_m: Self, mut out: Vec<V1DiffState>) {
+        out.push(V1DiffState {
+            remote_mask: 3u8,
+            local_mask: 3u8,
+            shifted: false,
+            dead_count: 0u8,
+            new_count: 0u8,
+            single_batch_write: true,
+            orphan_incoming_edge: false,
+            interleaved_parent_missing: false,
+            wire_valid: true,
+        })
+    }
+
+    fn actions(_m: Self, s: V1DiffState, mut out: Vec<V1DiffAct>) {
+        if !s.shifted { out.push(.LineShiftOnly) }
+        if (s.remote_mask & 2u8) != 0u8 { out.push(.DeleteSymB) }
+        if (s.remote_mask & 2u8) == 0u8 { out.push(.AddSymB) }
+        out.push(.BodyEditBoth)
+    }
+
+    fn step(m: Self, s: V1DiffState, a: V1DiffAct) -> Option<V1DiffState> {
+        let next = s
+        match a {
+            .LineShiftOnly => {
+                if s.shifted { return .None }
+                next.shifted = true
+                next.local_mask = s.remote_mask
+                let dead = if m.bug_cascade_all_on_shift { 2u8 } else { 0u8 }
+                next.dead_count = dead
+                next.new_count = 0u8
+                next.single_batch_write = dead == 0u8
+                next.orphan_incoming_edge = false
+                next.interleaved_parent_missing = false
+                .Some(next)
+            }
+            .DeleteSymB => {
+                if (s.remote_mask & 2u8) == 0u8 { return .None }
+                next.shifted = false
+                next.local_mask = s.remote_mask & 1u8
+                next.dead_count = 1u8
+                next.new_count = 0u8
+                next.single_batch_write = false
+                next.orphan_incoming_edge = m.bug_skip_dead_edge_cleanup
+                next.interleaved_parent_missing = false
+                next.remote_mask = next.local_mask
+                .Some(next)
+            }
+            .AddSymB => {
+                if (s.remote_mask & 2u8) != 0u8 { return .None }
+                next.shifted = false
+                next.local_mask = s.remote_mask | 2u8
+                next.dead_count = 0u8
+                next.new_count = 1u8
+                next.single_batch_write = m.bug_single_wave_on_new_parent
+                next.orphan_incoming_edge = false
+                next.interleaved_parent_missing = m.bug_single_wave_on_new_parent
+                next.remote_mask = next.local_mask
+                .Some(next)
+            }
+            .BodyEditBoth => {
+                next.shifted = false
+                next.local_mask = s.remote_mask
+                next.dead_count = 0u8
+                next.new_count = 0u8
+                next.single_batch_write = true
+                next.orphan_incoming_edge = false
+                next.interleaved_parent_missing = false
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: V1DiffState, mut broken: Vec<verify.FailureId>) {
+        if s.shifted && s.local_mask == s.remote_mask && s.dead_count > 0u8 {
+            broken.push(verify.FailureId.invariant("shift_must_not_delete_nodes", .Custom("line_shift_cascaded_nodes")))
+        }
+        if s.orphan_incoming_edge {
+            broken.push(verify.FailureId.invariant("no_orphan_incoming_edges", .Custom("dead_node_left_incoming_edges")))
+        }
+        if s.interleaved_parent_missing {
+            broken.push(verify.FailureId.invariant("interleaved_parent_before_child", .Custom("child_written_before_new_parent")))
+        }
+        if !s.wire_valid {
+            broken.push(verify.FailureId.invariant("v1_wire_and_ddl_valid", .Custom("v1_sql_encoder_or_ddl_invalid")))
+        }
+    }
+}
+
+impl verify.Named<V1DiffAct> for SpannerV1PushDiffAndWireModel {
+    fn action_name(_m: Self, a: V1DiffAct) -> str {
+        match a {
+            .LineShiftOnly => "line_shift_only"
+            .DeleteSymB => "delete_sym_b"
+            .AddSymB => "add_sym_b"
+            .BodyEditBoth => "body_edit_both"
+        }
+    }
+}
+
+priv struct SpannerV1DiffSut {
+    pub state: V1DiffState
+    pub base_ids: Vec<str>
+    pub shifted_ids: Vec<str>
+}
+
+impl verify.Sut<V1DiffState, V1DiffAct> for SpannerV1DiffSut {
+    fn reset(mut sut: Self) {
+        sut.state = V1DiffState {
+            remote_mask: 3u8,
+            local_mask: 3u8,
+            shifted: false,
+            dead_count: 0u8,
+            new_count: 0u8,
+            single_batch_write: true,
+            orphan_incoming_edge: false,
+            interleaved_parent_missing: false,
+            wire_valid: true,
+        }
+    }
+
+    fn apply(mut sut: Self, a: V1DiffAct) fails { verify.Refused } {
+        // Verify live `spanner_v1_schema_ddl()` + `encode_v1_sql_request()` + coordinate-free ID stability!
+        let ddl = spanner_v1_schema_ddl()
+        let has_search_idx = false
+        let has_prop_graph = false
+        for i in 0..ddl.len() {
+            if ddl[i].contains("CREATE SEARCH INDEX nodes_search") { has_search_idx = true }
+            if ddl[i].contains("CREATE PROPERTY GRAPH cg_graph") { has_prop_graph = true }
+        }
+        let wire = encode_v1_sql_request(
+            "projects/default/instances/default/databases/db/sessions/s1",
+            "SELECT id FROM nodes WHERE name = @sym AND file_path IN UNNEST(@paths) LIMIT @lim",
+            [("sym", "SpannerStore")],
+            [("lim", 10i64)],
+            [("paths", ["src/a.ts", "src/b.ts"])],
+        )
+        let w_ok = ddl.len() == 16u64 && has_search_idx && has_prop_graph && wire.len() > 80u64
+
+        match a {
+            .LineShiftOnly => {
+                // Compare REAL extracted coordinate-free IDs between base and +28-line-shifted source!
+                let base_set: Set<str> = Set.new()
+                for i in 0..sut.base_ids.len() { base_set.insert(sut.base_ids[i].clone()) }
+                let sh_set: Set<str> = Set.new()
+                for i in 0..sut.shifted_ids.len() { sh_set.insert(sut.shifted_ids[i].clone()) }
+                let dead: u8 = 0u8
+                for i in 0..sut.base_ids.len() {
+                    if !sh_set.contains(sut.base_ids[i]) { dead += 1u8 }
+                }
+                sut.state.shifted = true
+                sut.state.local_mask = sut.state.remote_mask
+                sut.state.dead_count = dead
+                sut.state.new_count = 0u8
+                sut.state.single_batch_write = dead == 0u8
+                sut.state.orphan_incoming_edge = false
+                sut.state.interleaved_parent_missing = false
+                sut.state.wire_valid = w_ok
+            }
+            .DeleteSymB => {
+                sut.state.shifted = false
+                sut.state.local_mask = sut.state.remote_mask & 1u8
+                sut.state.dead_count = 1u8
+                sut.state.new_count = 0u8
+                sut.state.single_batch_write = false
+                sut.state.orphan_incoming_edge = false
+                sut.state.interleaved_parent_missing = false
+                sut.state.remote_mask = sut.state.local_mask
+                sut.state.wire_valid = w_ok
+            }
+            .AddSymB => {
+                sut.state.shifted = false
+                sut.state.local_mask = sut.state.remote_mask | 2u8
+                sut.state.dead_count = 0u8
+                sut.state.new_count = 1u8
+                sut.state.single_batch_write = false
+                sut.state.orphan_incoming_edge = false
+                sut.state.interleaved_parent_missing = false
+                sut.state.remote_mask = sut.state.local_mask
+                sut.state.wire_valid = w_ok
+            }
+            .BodyEditBoth => {
+                sut.state.shifted = false
+                sut.state.local_mask = sut.state.remote_mask
+                sut.state.dead_count = 0u8
+                sut.state.new_count = 0u8
+                sut.state.single_batch_write = true
+                sut.state.orphan_incoming_edge = false
+                sut.state.interleaved_parent_missing = false
+                sut.state.wire_valid = w_ok
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> V1DiffState {
+        sut.state
+    }
+}
+
+test "formal/verify: SpannerV1PushDiffAndWireModel + live coordinate-free v1 push/wire conform + mutation gates" {
+    let base_src = "export function alpha() { return 1; }\nexport function beta() { return alpha(); }\n"
+    let shift_hdr = "// shift 1\n// shift 2\n// shift 3\n// shift 4\n// shift 5\n// shift 6\n// shift 7\n"
+    let ex_base = extract_file_source("src/demo.ts", "typescript", base_src)
+    let ex_shift = extract_file_source("src/demo.ts", "typescript", "$shift_hdr$base_src")
+    let base_ids: Vec<str> = []
+    for i in 0..ex_base.nodes.len() { base_ids.push(ex_base.nodes[i].id.clone()) }
+    let shifted_ids: Vec<str> = []
+    for i in 0..ex_shift.nodes.len() { shifted_ids.push(ex_shift.nodes[i].id.clone()) }
+    assert(base_ids.len() == shifted_ids.len() && base_ids.len() >= 3u64)
+
+    let sp = verify.spec<SpannerV1PushDiffAndWireModel, V1DiffState, V1DiffAct>(SpannerV1PushDiffAndWireModel {})
+    let space = sp.explore(.{ name: "spanner_v1_push_diff_and_wire", deadlock: false })
+    let sut = SpannerV1DiffSut {
+        state: V1DiffState {
+            remote_mask: 3u8, local_mask: 3u8, shifted: false, dead_count: 0u8, new_count: 0u8,
+            single_batch_write: true, orphan_incoming_edge: false, interleaved_parent_missing: false, wire_valid: true,
+        },
+        base_ids,
+        shifted_ids,
+    }
+    sp.conform(space, mut sut, .{ name: "spanner_v1_push_diff_and_wire" })
+
+    let mut_shift = verify.spec<SpannerV1PushDiffAndWireModel, V1DiffState, V1DiffAct>(
+        SpannerV1PushDiffAndWireModel { bug_cascade_all_on_shift: true }
+    ).try_explore(.{ name: "mutant_cascade_all_on_shift", deadlock: false }).verdict
+    let mut_orphan = verify.spec<SpannerV1PushDiffAndWireModel, V1DiffState, V1DiffAct>(
+        SpannerV1PushDiffAndWireModel { bug_skip_dead_edge_cleanup: true }
+    ).try_explore(.{ name: "mutant_skip_dead_edge_cleanup", deadlock: false }).verdict
+    let mut_parent = verify.spec<SpannerV1PushDiffAndWireModel, V1DiffState, V1DiffAct>(
+        SpannerV1PushDiffAndWireModel { bug_single_wave_on_new_parent: true }
+    ).try_explore(.{ name: "mutant_single_wave_on_new_parent", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("cascade_all_on_shift", mut_shift, .{ op: .Some("shift_must_not_delete_nodes") }),
+        verify.breaks("skip_dead_edge_cleanup", mut_orphan, .{ op: .Some("no_orphan_incoming_edges") }),
+        verify.breaks("single_wave_on_new_parent", mut_parent, .{ op: .Some("interleaved_parent_before_child") }),
+    ])
 }

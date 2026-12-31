@@ -215,7 +215,7 @@ def main() -> int:
     try:
         wait_port("127.0.0.1", port, timeout_s=15.0)
         benv = os.environ.copy()
-        benv["SPANNER_EMULATOR_HOST"] = f"127.0.0.1:{port}"
+        benv["SPANNERCG_OMNI_ENDPOINT"] = f"127.0.0.1:{port}"
 
         # Phase 1: Pure-Blood gRPC spanner-init (create + idempotent re-init) + preflight
         out1, ms_init1 = run_blood(args.bin, ["spanner-init"], benv)
@@ -245,7 +245,7 @@ def main() -> int:
 
         idx_out, ms_idx = run_blood(args.bin, ["index", poly_src, "--sqlite", "--json"], benv)
         idx_meta = json.loads(idx_out)
-        push_out, ms_push = run_blood(args.bin, ["push", poly_src, "--repo", "poly14", "--shard", "0"], benv)
+        push_out, ms_push = run_blood(args.bin, ["push", poly_src, "--repo", "poly14", "--shard", "0", "--channels", "1"], benv)
         push_meta = json.loads(push_out)
         hyd_out, ms_hyd = run_blood(args.bin, ["hydrate", poly_hyd, "--repo", "poly14", "--shard", "0", "--sqlite"], benv)
         hyd_meta = json.loads(hyd_out)
@@ -290,7 +290,7 @@ def main() -> int:
             )
             s_idx_out, ms_s_idx = run_blood(args.bin, ["index", scale_work, "--sqlite", "--json"], benv)
             s_idx = json.loads(s_idx_out)
-            s_push_out, ms_s_push = run_blood(args.bin, ["push", scale_work, "--repo", "spannercg-orig-soak", "--shard", "1"], benv)
+            s_push_out, ms_s_push = run_blood(args.bin, ["push", scale_work, "--repo", "spannercg-orig-soak", "--shard", "1", "--channels", "1"], benv)
             s_push = json.loads(s_push_out)
             s_hyd_out, ms_s_hyd = run_blood(args.bin, ["hydrate", scale_hyd, "--repo", "spannercg-orig-soak", "--shard", "1", "--sqlite"], benv)
             s_hyd = json.loads(s_hyd_out)
@@ -411,14 +411,14 @@ def main() -> int:
                     f"export function entry_{idx}(): number {{ return helper_{idx}(42); }}\n"
                 )
             run_blood(args.bin, ["index", rdir, "--json"], benv)
-            p_out, p_ms = run_blood(args.bin, ["push", rdir, "--repo", rname, "--shard", str(sh)], benv)
+            p_out, p_ms = run_blood(args.bin, ["push", rdir, "--repo", rname, "--shard", str(sh), "--channels", "1"], benv)
             pm = json.loads(p_out)
             # Idempotent re-push of soak-repo-0 with modified code
             if idx == 0:
                 with open(os.path.join(rdir, "src", "mod_0.ts"), "a") as f:
                     f.write("export function added_after_repush(): number { return helper_0(99); }\n")
                 run_blood(args.bin, ["sync", rdir, "--json"], benv)
-                p2_out, p2_ms = run_blood(args.bin, ["push", rdir, "--repo", rname, "--shard", str(sh)], benv)
+                p2_out, p2_ms = run_blood(args.bin, ["push", rdir, "--repo", rname, "--shard", str(sh), "--channels", "1"], benv)
                 pm2 = json.loads(p2_out)
                 assert pm2["pushed"]
             multi_stats.append({"repo": rname, "shard": sh, "push_ms": round(p_ms, 2), "rpcs": pm["rpcs"]})

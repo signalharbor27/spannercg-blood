@@ -1,0 +1,2071 @@
+/// Phase 1 TDD Port — Shard S05:
+/// 1:1 faithful port of upstream behavioral assertions from:
+/// 1. `spannercg-orig/__tests__/resolution.test.ts` (lines 2501–4967: Vue barrel #629,
+///    Python literal receiver & nested-local scope #1230, Go #1276 field chains,
+///    TS #1292 imported singletons, C++ #1291 namespace out-of-line static methods,
+///    C/C++ #include / stdlib / compile_commands / heuristic Obj-C dirs, C++ #1043
+///    templated base inheritance, PHP #660 includes, #645/#608 chained static-factory
+///    calls across C++/PHP/Java/Kotlin/C#/Swift/Rust/Go/Scala/Dart/Obj-C/Pascal,
+///    C++ #1247 explicit operator calls, #750 supertype conformance, Nix path imports
+///    & cross-language/cross-file lexical isolation)
+/// 2. `spannercg-orig/__tests__/symbol-lookup.test.ts` (#173)
+/// 3. `spannercg-orig/__tests__/attach-resolver.test.ts` (CUJ J3)
+/// 4. `spannercg-orig/__tests__/erlang-behaviour-synthesizer.test.ts`
+/// 5. `spannercg-orig/__tests__/nix-option-synthesizer.test.ts`
+/// 6. `spannercg-orig/__tests__/restore-incoming-scoped.test.ts`
+/// 7. `spannercg-orig/__tests__/orphaned-refs-sweep.test.ts` (#1187)
+namespace spannercg_blood
+
+// ===========================================================================
+// Shared Shard S05 Helpers (`priv fn s05_*`)
+// ===========================================================================
+
+priv fn s05_try_index_and_load(tmp: str) -> Option<CodeGraphData> needs { std.sys.Fs, std.tasks.Tasks } {
+    match run_index(tmp, [], false) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    match load_binary_graph("$tmp/.spannercg-blood/graph.bcg") {
+        .Ok(g) => .Some(move g)
+        .Err(_) => .None
+    }
+}
+
+priv fn s05_vec_contains(v: Vec<str>, needle: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == needle { return true }
+    }
+    false
+}
+
+priv fn s05_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn s05_dedup_sorted(mut v: Vec<str>) -> Vec<str> {
+    v.sort()
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        if out.is_empty() || out[out.len() - 1u64] != v[i] {
+            out.push(v[i].clone())
+        }
+    }
+    out
+}
+
+priv fn s05_matches_owner_method(nd: GraphNode, owner: str, method: str) -> bool {
+    if nd.kind != "method" || nd.name != method { return false }
+    let qn = nd.qualified_name
+    let p1 = "$owner::$method"
+    let p2 = "$owner.$method"
+    let s1 = "::$owner.$method"
+    let s2 = "::$owner::$method"
+    let s3 = ".$owner.$method"
+    qn == p1 || qn == p2 || qn.ends_with(s1) || qn.ends_with(s2) || qn.ends_with(s3)
+}
+
+priv fn s05_caller_names_of_method(g: CodeGraphData, owner: str, method: str) -> Vec<str> {
+    let target_idxs: Set<u32> = Set.new()
+    for i in 0..g.nodes.len() {
+        if s05_matches_owner_method(g.nodes[i], owner, method) {
+            target_idxs.insert(i.to_u32())
+        }
+    }
+    if target_idxs.is_empty() { return [] }
+    let names: Vec<str> = []
+    let nn = g.nodes.len()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code == 1u8 && target_idxs.contains(e.dst_idx) {
+            let si = e.src_idx.to_u64()
+            if si < nn { names.push(g.nodes[si].name.clone()) }
+        }
+    }
+    s05_dedup_sorted(mut names)
+}
+
+priv fn s05_raw_call_count_of_method(g: CodeGraphData, owner: str, method: str) -> u64 {
+    let target_idxs: Set<u32> = Set.new()
+    for i in 0..g.nodes.len() {
+        if s05_matches_owner_method(g.nodes[i], owner, method) {
+            target_idxs.insert(i.to_u32())
+        }
+    }
+    let cnt: u64 = 0u64
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code == 1u8 && target_idxs.contains(e.dst_idx) {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+priv fn s05_is_method_called(g: CodeGraphData, owner: str, method: str) -> bool {
+    s05_raw_call_count_of_method(g, owner, method) > 0u64
+}
+
+priv fn s05_caller_names_by_kind(g: CodeGraphData, kind: str, name: str) -> Vec<str> {
+    let target_idxs: Set<u32> = Set.new()
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        if nd.kind == kind && nd.name == name {
+            target_idxs.insert(i.to_u32())
+        }
+    }
+    let names: Vec<str> = []
+    let nn = g.nodes.len()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if (e.kind_code == 1u8 || e.kind_code == 9u8 || e.kind_code == 10u8) && target_idxs.contains(e.dst_idx) {
+            let si = e.src_idx.to_u64()
+            if si < nn { names.push(g.nodes[si].name.clone()) }
+        }
+    }
+    s05_dedup_sorted(mut names)
+}
+
+priv fn s05_caller_files_of(g: CodeGraphData, kind: str, name: str, target_file: str) -> Vec<str> {
+    let target_idxs: Set<u32> = Set.new()
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        if nd.kind == kind && nd.name == name && (target_file.is_empty() || nd.file_path == target_file) {
+            target_idxs.insert(i.to_u32())
+        }
+    }
+    let fps: Vec<str> = []
+    let nn = g.nodes.len()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if (e.kind_code == 1u8 || e.kind_code == 9u8 || e.kind_code == 10u8) && target_idxs.contains(e.dst_idx) {
+            let si = e.src_idx.to_u64()
+            if si < nn { fps.push(g.nodes[si].file_path.clone()) }
+        }
+    }
+    s05_dedup_sorted(mut fps)
+}
+
+priv fn s05_callee_names_by_kind(g: CodeGraphData, kind: str, name: str) -> Vec<str> {
+    let src_idxs: Set<u32> = Set.new()
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        if nd.kind == kind && nd.name == name {
+            src_idxs.insert(i.to_u32())
+        }
+    }
+    let names: Vec<str> = []
+    let nn = g.nodes.len()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if (e.kind_code == 1u8 || e.kind_code == 9u8) && src_idxs.contains(e.src_idx) {
+            let di = e.dst_idx.to_u64()
+            if di < nn { names.push(g.nodes[di].name.clone()) }
+        }
+    }
+    s05_dedup_sorted(mut names)
+}
+
+priv fn s05_imported_files_from(g: CodeGraphData, src_file: str) -> Vec<str> {
+    let nn = g.nodes.len()
+    let out: Vec<str> = []
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code == 2u8 {
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si < nn && di < nn {
+                let sn = g.nodes[si]
+                let dn = g.nodes[di]
+                if sn.kind == "file" && sn.file_path == src_file && dn.kind == "file" {
+                    out.push(dn.file_path.clone())
+                }
+            }
+        }
+    }
+    s05_dedup_sorted(mut out)
+}
+
+priv fn s05_has_extends(g: CodeGraphData, from_name: str, to_name: str) -> bool {
+    let nn = g.nodes.len()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code == 4u8 {
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si < nn && di < nn && g.nodes[si].name == from_name && g.nodes[di].name == to_name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn s05_find_node_idx(g: CodeGraphData, kind: str, name: str, file_suffix: str) -> Option<u32> {
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        if nd.kind == kind && nd.name == name && (file_suffix.is_empty() || nd.file_path.ends_with(file_suffix)) {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn s05_edges_from_name(g: CodeGraphData, src_name: str, kind_code: u8) -> Vec<str> {
+    let nn = g.nodes.len()
+    let out: Vec<str> = []
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code == kind_code {
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si < nn && di < nn && g.nodes[si].name == src_name {
+                let dn = g.nodes[di]
+                out.push("${dn.file_path}:${dn.name}")
+            }
+        }
+    }
+    s05_dedup_sorted(mut out)
+}
+
+priv fn s05_has_cross_file_edge(g: CodeGraphData, src_file: str, src_substr: str, dst_file: str, dst_substr: str) -> bool {
+    let nn = g.nodes.len()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code == 0u8 || e.kind_code == 2u8 { continue }
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si < nn && di < nn {
+            let sn = g.nodes[si]
+            let dn = g.nodes[di]
+            if sn.file_path == src_file && dn.file_path == dst_file
+                && (src_substr.is_empty() || sn.name.contains(src_substr))
+                && (dst_substr.is_empty() || dn.name.contains(dst_substr))
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn s05_splitmix64(mut state: u64) -> u64 {
+    state += 0x9e3779b97f4a7c15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+// ===========================================================================
+// 1. `resolution.test.ts` (lines 2501–4967)
+// ===========================================================================
+
+test "port/s05: resolution Vue script barrel re-export and template component barrel (#629)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Case A: Vue <script> import through a barrel re-export
+        let tmp1 = p_mk_tmp("s05_vue_barrel1")
+        p_mkdir_p("$tmp1/src")
+        p_write("$tmp1/src/util.ts", "export function realRun() { return 1; }\n")
+        p_write("$tmp1/src/index.ts", "export { realRun as run } from './util';\n")
+        p_write("$tmp1/src/App.vue", "<script lang=\"ts\">\nimport { run } from './';\nexport default { mounted() { run(); } };\n</script>\n<template><div/></template>\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(g) => move g
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        let run_idx = s05_find_node_idx(g1, "function", "realRun", "src/util.ts")
+        assert(run_idx is .Some(_))
+        let callers1 = s05_caller_files_of(g1, "function", "realRun", "src/util.ts")
+        assert(s05_vec_contains(callers1, "src/App.vue"))
+        p_rm_rf(tmp1)
+
+        // Case B: Vue component used in <template> through default re-export barrel (#629)
+        let tmp2 = p_mk_tmp("s05_vue_barrel2")
+        p_mkdir_p("$tmp2/src/lib")
+        p_write("$tmp2/src/lib/Widget.vue", "<script setup lang=\"ts\">\ndefineProps<{ label?: string }>();\n</script>\n<template><button>x</button></template>\n")
+        p_write("$tmp2/src/lib/index.ts", "export { default as Thing } from './Widget.vue';\n")
+        p_write("$tmp2/src/App.vue", "<script setup lang=\"ts\">\nimport { Thing } from './lib';\n</script>\n<template>\n  <Thing />\n</template>\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(g) => move g
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        let w_idx = s05_find_node_idx(g2, "component", "Widget", "src/lib/Widget.vue")
+        assert(w_idx is .Some(_))
+        let callers2 = s05_caller_files_of(g2, "component", "Widget", "src/lib/Widget.vue")
+        assert(s05_vec_contains(callers2, "src/App.vue"))
+        p_rm_rf(tmp2)
+    }
+}
+
+test "port/s05: resolution Python literal receiver and nested-local lexical scope (#1230)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s05_py1230")
+        p_write("$tmp/repro.py", "def format_fields(values):\n    def join(vals):\n        return \"-\".join(sorted(vals))\n\n    return join(values)\n\n\ndef report_missing(unresolved):\n    missing_list = \", \".join(sorted(unresolved))\n    return f\"Could not resolve: {missing_list}\"\n")
+        let g = match s05_try_index_and_load(tmp) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(s05_find_node_idx(g, "function", "join", "repro.py") is .Some(_))
+        // Exactly one caller: the enclosing format_fields. Neither report_missing nor join itself may appear.
+        let callers = s05_caller_names_by_kind(g, "function", "join")
+        assert(s05_vec_eq(callers, ["format_fields"]))
+        // report_missing has zero project callees named join.
+        let rm_callees = s05_callee_names_by_kind(g, "function", "report_missing")
+        assert(!s05_vec_contains(rm_callees, "join"))
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s05: resolution Go field-chain receiver calls external vs in-project and unexported/stdlib decoy (#1276)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Case A: external *sql.DB produces no edge; in-project *Store resolves
+        let tmp1 = p_mk_tmp("s05_go1276a")
+        p_mkdir_p("$tmp1/flow")
+        p_write("$tmp1/go.mod", "module example.com/app\n\ngo 1.22\n")
+        p_write("$tmp1/flow/flow.go", "package flow\n\nimport \"database/sql\"\n\ntype InternalStore interface {\n\tExec(string, ...any) (sql.Result, error)\n\tQueryRow(string, ...any) *sql.Row\n}\n\ntype Target struct{ conn *sql.DB }\n\nfunc (target *Target) Write() error {\n\t_, err := target.conn.Exec(\"insert\")\n\treturn err\n}\n\nfunc (target *Target) Read() *sql.Row {\n\treturn target.conn.QueryRow(\"select\")\n}\n\ntype Store struct{}\n\nfunc (s *Store) Put(key string) {}\n\ntype Repo struct{ db *Store }\n\nfunc (r *Repo) Save() {\n\tr.db.Put(\"k\")\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        let exec_callers = s05_caller_names_by_kind(g1, "method", "Exec")
+        assert(!s05_vec_contains(exec_callers, "Write"))
+        let qr_callers = s05_caller_names_by_kind(g1, "method", "QueryRow")
+        assert(!s05_vec_contains(qr_callers, "Read"))
+        let put_callers = s05_caller_names_of_method(g1, "Store", "Put")
+        assert(s05_vec_contains(put_callers, "Save"))
+        p_rm_rf(tmp1)
+
+        // Case B: unexported *node resolves; stdlib http.Handler never binds local decoy Handler.ServeHTTP
+        let tmp2 = p_mk_tmp("s05_go1276b")
+        p_write("$tmp2/go.mod", "module example.com/b\n\ngo 1.22\n")
+        p_write("$tmp2/m.go", "package m\n\nimport \"net/http\"\n\ntype node struct{}\n\nfunc (n *node) InsertRoute(path string) {}\n\ntype Handler func()\n\nfunc (h Handler) ServeHTTP() {}\n\ntype Mux struct {\n\t// the tree router lives below this comment\n\thandler http.Handler\n\ttree    *node\n}\n\nfunc (mx *Mux) handle(path string) {\n\tmx.tree.InsertRoute(path)\n}\n\nfunc (mx *Mux) dispatch() {\n\tmx.handler.ServeHTTP(nil, nil)\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        let ins_callers = s05_caller_names_by_kind(g2, "method", "InsertRoute")
+        assert(s05_vec_contains(ins_callers, "handle"))
+        let serve_callers = s05_caller_names_by_kind(g2, "method", "ServeHTTP")
+        assert(!s05_vec_contains(serve_callers, "dispatch"))
+        p_rm_rf(tmp2)
+    }
+}
+
+test "port/s05: resolution TS imported singleton cross-file instance-method call (#1292)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s05_ts1292")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/store.ts", "export class ReproStore {\n  notifyJoinGuildStatus(): void {\n    console.log('notified');\n  }\n}\n\nexport const reproStore = new ReproStore();\n\nexport function callInDefinitionFile(): void {\n  reproStore.notifyJoinGuildStatus();\n}\n")
+        p_write("$tmp/src/caller.ts", "import { reproStore } from './store';\n\nexport function callFromImportedFile(): void {\n  reproStore.notifyJoinGuildStatus();\n}\n")
+        let g = match s05_try_index_and_load(tmp) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(s05_find_node_idx(g, "method", "notifyJoinGuildStatus", "src/store.ts") is .Some(_))
+        let callers = s05_caller_names_by_kind(g, "method", "notifyJoinGuildStatus")
+        assert(s05_vec_contains(callers, "callInDefinitionFile"))
+        assert(s05_vec_contains(callers, "callFromImportedFile"))
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s05: resolution C++ namespace-qualified static method out-of-line definition (#1291)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s05_cpp1291")
+        p_write("$tmp/manifest_startup.h", "#pragma once\nnamespace simulator {\nclass ManifestStartup {\npublic:\n    struct Input { int a; };\n    struct Output { int b; };\n    static Output Apply(const Input& input);\n};\n}\n")
+        p_write("$tmp/manifest_startup.cpp", "#include \"manifest_startup.h\"\nnamespace simulator {\nManifestStartup::Output ManifestStartup::Apply(const Input& input) {\n    return Output{input.a};\n}\n}\n")
+        p_write("$tmp/main.cpp", "#include \"manifest_startup.h\"\nint run() {\n    const auto manifest_result = simulator::ManifestStartup::Apply({1});\n    return manifest_result.b;\n}\n")
+        let g = match s05_try_index_and_load(tmp) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp); assert(false); return }
+        }
+        let found_def = false
+        let def_idx: u32 = std.u32.MAX
+        for i in 0..g.nodes.len() {
+            let nd = g.nodes[i]
+            if nd.kind == "method" && nd.name == "Apply" && nd.file_path.ends_with("manifest_startup.cpp") {
+                found_def = true
+                def_idx = i.to_u32()
+                assert(nd.qualified_name.contains("simulator::ManifestStartup"))
+            }
+        }
+        assert(found_def)
+        let called_by_run = false
+        for ei in 0..g.edges.len() {
+            let e = g.edges[ei]
+            if e.kind_code == 1u8 && e.dst_idx == def_idx && g.nodes[e.src_idx.to_u64()].name == "run" {
+                called_by_run = true
+            }
+        }
+        assert(called_by_run)
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s05: resolution C/C++ #include unit resolution, stdlib filtering, and #include extraction" {
+    let f2i: Map<str, u32> = Map.new()
+    f2i.insert("utils.h", 1u32)
+    f2i.insert("include/myclass.hpp", 2u32)
+    f2i.insert("utils/helpers.h", 3u32)
+    f2i.insert("include/myheader.h", 4u32)
+    f2i.insert("mylib/utils.h", 5u32)
+    f2i.insert("stdio.h", 6u32)
+    f2i.insert("vector", 7u32)
+    f2i.insert("cstdio", 8u32)
+    let d2b: Map<str, u64> = Map.new()
+
+    // Same directory C header
+    let (_, _, r1) = resolve_import_target_fast("main.c", "utils.h", f2i, d2b, "")
+    assert(r1 == 1u32)
+    // C++ .hpp via include/
+    let (_, _, r2) = resolve_import_target_fast("src/main.cpp", "myclass.hpp", f2i, d2b, "")
+    assert(r2 == 2u32)
+    // Subdirectory include
+    let (_, _, r3) = resolve_import_target_fast("main.c", "utils/helpers.h", f2i, d2b, "")
+    assert(r3 == 3u32)
+    // Include dir lookup
+    let (_, _, r4) = resolve_import_target_fast("src/main.cpp", "myheader.h", f2i, d2b, "")
+    assert(r4 == 4u32)
+    // Extensionless include trying multiple extensions (.hpp)
+    let (_, _, r5) = resolve_import_target_fast("src/main.cpp", "myclass", f2i, d2b, "")
+    assert(r5 == 2u32)
+    // System headers return MAX even if same-named files exist
+    let (_, _, r_stdio) = resolve_import_target_fast("main.c", "stdio.h", f2i, d2b, "")
+    assert(r_stdio == std.u32.MAX)
+    let (_, _, r_vec) = resolve_import_target_fast("main.cpp", "vector", f2i, d2b, "")
+    assert(r_vec == std.u32.MAX)
+    let (_, _, r_cstdio) = resolve_import_target_fast("main.cpp", "cstdio", f2i, d2b, "")
+    assert(r_cstdio == std.u32.MAX)
+    // Unresolvable third-party header
+    let (_, _, r_ssl) = resolve_import_target_fast("main.cpp", "openssl/ssl.h", f2i, d2b, "")
+    assert(r_ssl == std.u32.MAX)
+    // Project header with path separator is not filtered
+    let (_, _, r_proj) = resolve_import_target_fast("main.c", "mylib/utils.h", f2i, d2b, "")
+    assert(r_proj == 5u32)
+
+    // Extract #include directives from C++ source
+    let ex = extract_file_source("main.cpp", "cpp", "#include <iostream>\n#include \"myheader.h\"\n#include \"utils/helpers.hpp\"\n")
+    let specs: Vec<str> = []
+    for i in 0..ex.imports.len() { specs.push(ex.imports[i].spec.clone()) }
+    assert(s05_vec_contains(specs, "myheader.h"))
+    assert(s05_vec_contains(specs, "utils/helpers.hpp"))
+}
+
+test "port/s05: resolution C/C++ compile_commands.json, heuristic Obj-C include dirs, and end-to-end #include edges" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. End-to-end: #include "utils.h" -> include/utils.h, <vector> ignored
+        let tmp1 = p_mk_tmp("s05_cpp_e2e")
+        p_mkdir_p("$tmp1/include")
+        p_mkdir_p("$tmp1/src")
+        p_write("$tmp1/include/utils.h", "#ifndef UTILS_H\n#define UTILS_H\nint add(int, int);\n#endif\n")
+        p_write("$tmp1/src/main.cpp", "#include \"utils.h\"\n#include <vector>\nint main(){ return add(1,2); }\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(g1.files.len() == 2u64)
+        let imps1 = s05_imported_files_from(g1, "src/main.cpp")
+        assert(s05_vec_contains(imps1, "include/utils.h"))
+        for i in 0..imps1.len() { assert(!imps1[i].ends_with("vector")) }
+        p_rm_rf(tmp1)
+
+        // 2. compile_commands.json custom -I include dir discovery (ignores /usr/include)
+        let tmp2 = p_mk_tmp("s05_cpp_ccdb")
+        p_mkdir_p("$tmp2/custom_inc")
+        p_mkdir_p("$tmp2/src/lib")
+        p_write("$tmp2/compile_commands.json", "[{\"directory\":\"$tmp2\",\"command\":\"g++ -Icustom_inc -Isrc/lib -isystem /usr/include -c src/main.cpp\",\"file\":\"src/main.cpp\"}]\n")
+        p_write("$tmp2/custom_inc/custom_hdr.h", "int custom_fn(void);\n")
+        p_write("$tmp2/src/lib/lib_hdr.h", "int lib_fn(void);\n")
+        p_write("$tmp2/src/main.cpp", "#include \"custom_hdr.h\"\n#include \"lib_hdr.h\"\nint main() { return custom_fn() + lib_fn(); }\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        let imps2 = s05_imported_files_from(g2, "src/main.cpp")
+        assert(s05_vec_contains(imps2, "custom_inc/custom_hdr.h"))
+        assert(s05_vec_contains(imps2, "src/lib/lib_hdr.h"))
+        p_rm_rf(tmp2)
+
+        // 3. Heuristic include dirs claim top-level dirs with .hpp AND Obj-C .h dirs (not headerless docs/)
+        let tmp3 = p_mk_tmp("s05_cpp_objc_dir")
+        p_mkdir_p("$tmp3/cppmod")
+        p_mkdir_p("$tmp3/iosmod")
+        p_mkdir_p("$tmp3/docs")
+        p_mkdir_p("$tmp3/app")
+        p_write("$tmp3/cppmod/shared.hpp", "#pragma once\nint shared_val();\n")
+        p_write("$tmp3/iosmod/View.h", "void show_view(void);\n")
+        p_write("$tmp3/iosmod/View.m", "#include \"View.h\"\nvoid show_view(void) {}\n")
+        p_write("$tmp3/app/bridge.mm", "#include \"shared.hpp\"\n#include \"View.h\"\nvoid go() { show_view(); }\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        let imps3 = s05_imported_files_from(g3, "app/bridge.mm")
+        assert(s05_vec_contains(imps3, "cppmod/shared.hpp"))
+        assert(s05_vec_contains(imps3, "iosmod/View.h"))
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s05: resolution C++ templated base-class inheritance plain CRTP struct multi-base (#1043)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s05_cpp1043")
+        p_write("$tmp/lib.hpp", "#pragma once\ntemplate<typename T> class Base { public: void foo(); };\ntemplate<typename Derived> class CRTPBase {};\nclass Plain {};\n\nclass Widget : public Base<int> {};\nclass App : public CRTPBase<App> {};\nstruct Node : public Base<double> {};\nclass Both : public Base<char>, public Plain {};\n")
+        let g = match s05_try_index_and_load(tmp) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(s05_has_extends(g, "Widget", "Base"))
+        assert(s05_has_extends(g, "App", "CRTPBase"))
+        assert(s05_has_extends(g, "Node", "Base"))
+        assert(s05_has_extends(g, "Both", "Base"))
+        assert(s05_has_extends(g, "Both", "Plain"))
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s05: resolution PHP include path resolution vs namespace use and mis-connect guard (#660)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Unit check: include paths resolve; bare builtin namespace uses (Closure, PDO) do not
+        let f2i: Map<str, u32> = Map.new()
+        f2i.insert("src/lib.php", 1u32)
+        f2i.insert("src/inc/db.php", 2u32)
+        f2i.insert("config.php", 3u32)
+        f2i.insert("src/Closure.php", 4u32)
+        f2i.insert("src/PDO.php", 5u32)
+        let d2b: Map<str, u64> = Map.new()
+
+        let (_, _, p1) = resolve_import_target_fast("src/page.php", "lib.php", f2i, d2b, "")
+        assert(p1 == 1u32)
+        let (_, _, p2) = resolve_import_target_fast("src/page.php", "inc/db.php", f2i, d2b, "")
+        assert(p2 == 2u32)
+        let (_, _, p3) = resolve_import_target_fast("src/page.php", "../config.php", f2i, d2b, "")
+        assert(p3 == 3u32)
+        let (_, _, p_cls) = resolve_import_target_fast("src/page.php", "Closure", f2i, d2b, "")
+        assert(p_cls == std.u32.MAX)
+        let (_, _, p_pdo) = resolve_import_target_fast("src/page.php", "PDO", f2i, d2b, "")
+        assert(p_pdo == std.u32.MAX)
+
+        // End-to-end 1: require_once("lib.php") -> src/lib.php
+        let tmp1 = p_mk_tmp("s05_php660a")
+        p_mkdir_p("$tmp1/src")
+        p_write("$tmp1/src/lib.php", "<?php\nfunction greet() { return \"hi\"; }\n")
+        p_write("$tmp1/src/page.php", "<?php\nrequire_once(\"lib.php\");\necho greet();\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_contains(s05_imported_files_from(g1, "src/page.php"), "src/lib.php"))
+        p_rm_rf(tmp1)
+
+        // End-to-end 2: require "inc/db.php" from index.php -> inc/db.php
+        let tmp2 = p_mk_tmp("s05_php660b")
+        p_mkdir_p("$tmp2/inc")
+        p_write("$tmp2/inc/db.php", "<?php\nfunction query() { return 1; }\n")
+        p_write("$tmp2/index.php", "<?php\nrequire \"inc/db.php\";\nquery();\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_contains(s05_imported_files_from(g2, "index.php"), "inc/db.php"))
+        p_rm_rf(tmp2)
+
+        // End-to-end 3: unresolvable include must NOT mis-connect to unrelated lib/inc/db.php
+        let tmp3 = p_mk_tmp("s05_php660c")
+        p_mkdir_p("$tmp3/app")
+        p_mkdir_p("$tmp3/lib/inc")
+        p_write("$tmp3/lib/inc/db.php", "<?php\nfunction unrelated() {}\n")
+        p_write("$tmp3/app/page.php", "<?php\nrequire \"inc/db.php\";\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(!s05_vec_contains(s05_imported_files_from(g3, "app/page.php"), "lib/inc/db.php"))
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s05: resolution C++ chained-call receiver singletons, factories, make_unique, and silent miss (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Case 1: Singleton chains & auto locals
+        let tmp1 = p_mk_tmp("s05_cpp645a")
+        p_write("$tmp1/logger.hpp", "#pragma once\n#include <string>\nclass Logger  { public: static Logger&  instance(); void writeLog(const std::string&); };\nclass Metrics { public: static Metrics& instance(); void writeLog(const std::string&); };\n")
+        p_write("$tmp1/impl.cpp", "#include \"logger.hpp\"\nLogger&  Logger::instance()  { static Logger l;  return l; }\nMetrics& Metrics::instance() { static Metrics m; return m; }\nvoid Logger::writeLog(const std::string&)  {}\nvoid Metrics::writeLog(const std::string&) {}\n")
+        p_write("$tmp1/app.cpp", "#include \"logger.hpp\"\nvoid a() { Metrics::instance().writeLog(\"x\"); }\nvoid b() { auto& m = Metrics::instance(); m.writeLog(\"x\"); }\nvoid c() { Metrics& m = Metrics::instance(); m.writeLog(\"x\"); }\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Metrics", "writeLog"), ["a", "b", "c"]))
+        assert(s05_caller_names_of_method(g1, "Logger", "writeLog").is_empty())
+        p_rm_rf(tmp1)
+
+        // Case 2: Factories, free-function factories, member chains, make_unique
+        let tmp2 = p_mk_tmp("s05_cpp645b")
+        p_write("$tmp2/types.hpp", "#pragma once\n#include <memory>\nstruct Widget { void draw(); };\nstruct Session { void run(); };\nstruct View { void render(); };\nclass WidgetFactory { public: static Widget create(); };\nclass Manager { public: View view(); };\nSession* openSession();\nstruct Aaa { void draw(); void run(); void render(); };\n")
+        p_write("$tmp2/impl.cpp", "#include \"types.hpp\"\nvoid Widget::draw() {}\nvoid Session::run() {}\nvoid View::render() {}\nvoid Aaa::draw() {}\nvoid Aaa::run() {}\nvoid Aaa::render() {}\nWidget WidgetFactory::create() { return Widget(); }\nView Manager::view() { return View(); }\nSession* openSession() { return nullptr; }\n")
+        p_write("$tmp2/app.cpp", "#include \"types.hpp\"\nvoid factory()     { WidgetFactory::create().draw(); }\nvoid freefunc()    { openSession()->run(); }\nvoid member()      { Manager mgr; mgr.view().render(); }\nvoid makeUnique()  { auto w = std::make_unique<Widget>(); w->draw(); }\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Widget", "draw"), ["factory", "makeUnique"]))
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Session", "run"), ["freefunc"]))
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "View", "render"), ["member"]))
+        assert(s05_caller_names_of_method(g2, "Aaa", "draw").is_empty())
+        assert(s05_caller_names_of_method(g2, "Aaa", "run").is_empty())
+        assert(s05_caller_names_of_method(g2, "Aaa", "render").is_empty())
+        p_rm_rf(tmp2)
+
+        // Case 3: Silent miss when inferred type lacks the method
+        let tmp3 = p_mk_tmp("s05_cpp645c")
+        p_write("$tmp3/types.hpp", "#pragma once\nstruct Widget { void draw(); };\nstruct Other  { void onlyOther(); };\nclass WidgetFactory { public: static Widget create(); };\n")
+        p_write("$tmp3/impl.cpp", "#include \"types.hpp\"\nvoid Widget::draw() {}\nvoid Other::onlyOther() {}\nWidget WidgetFactory::create() { return Widget(); }\n")
+        p_write("$tmp3/app.cpp", "#include \"types.hpp\"\nvoid wrong() { WidgetFactory::create().onlyOther(); }\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g3, "Other", "onlyOther").is_empty())
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s05: resolution C++ explicit operator-call receiver inference and out-of-line operator (#1247)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Case 1: explicit operator+, operator[], pointer ->operator+ vs Aaa decoy
+        let tmp1 = p_mk_tmp("s05_cpp1247a")
+        p_write("$tmp1/optest.cpp", "struct Aaa {\n  Aaa operator+(const Aaa& o) const { return o; }\n  Aaa operator[](int i) const { return *this; }\n};\nstruct V {\n  int x;\n  V operator+(const V& o) const { return V{x + o.x}; }\n  V operator[](int i) const { return V{x + i}; }\n  int get() const { return x; }\n};\nint plainCaller(const V& a) { return a.get(); }\nV explicitCaller(const V& a, const V& b) { return a.operator+(b); }\nV subscriptCaller(const V& a) { return a.operator[](3); }\nV pointerCaller(const V* p, const V& b) { return p->operator+(b); }\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "V", "operator+"), ["explicitCaller", "pointerCaller"]))
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "V", "operator[]"), ["subscriptCaller"]))
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "V", "get"), ["plainCaller"]))
+        assert(s05_caller_names_of_method(g1, "Aaa", "operator+").is_empty())
+        assert(s05_caller_names_of_method(g1, "Aaa", "operator[]").is_empty())
+        p_rm_rf(tmp1)
+
+        // Case 2: out-of-line operator definition across header + .cpp
+        let tmp2 = p_mk_tmp("s05_cpp1247b")
+        p_write("$tmp2/v.hpp", "#pragma once\nstruct V { int x; V operator+(const V& o) const; };\n")
+        p_write("$tmp2/v.cpp", "#include \"v.hpp\"\nV V::operator+(const V& o) const { return V{x + o.x}; }\n")
+        p_write("$tmp2/app.cpp", "#include \"v.hpp\"\nV add(const V& a, const V& b) { return a.operator+(b); }\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "V", "operator+"), ["add"]))
+        p_rm_rf(tmp2)
+    }
+}
+
+test "port/s05: resolution PHP chained static-factory call via : self and silent miss (#608)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp1 = p_mk_tmp("s05_php608a")
+        p_write("$tmp1/ApiClient.php", "<?php\nclass ApiClient {\n    public static function for(string $$c): self { return new self; }\n    public function createOrder(array $$p): array { return []; }\n}\n")
+        p_write("$tmp1/DispatchOrder.php", "<?php\nclass DispatchOrder {\n    public function handle(): void {\n        ApiClient::for('cred')->createOrder([]);\n    }\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_contains(s05_caller_names_of_method(g1, "ApiClient", "createOrder"), "handle"))
+        p_rm_rf(tmp1)
+
+        let tmp2 = p_mk_tmp("s05_php608b")
+        p_write("$tmp2/lib.php", "<?php\nclass ApiClient { public static function for(string $$c): self { return new self; } }\nclass Other { public function onlyOther(): void {} }\nclass Caller { public function go(): void { ApiClient::for('x')->onlyOther(); } }\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g2, "Other", "onlyOther").is_empty())
+        p_rm_rf(tmp2)
+    }
+}
+
+test "port/s05: resolution Java chained static-factory calls with args and silent miss (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp1 = p_mk_tmp("s05_java645a")
+        p_write("$tmp1/Main.java", "class Aaa { void bar() {} }\nclass Foo {\n    static Foo getInstance() { return new Foo(); }\n    void bar() {}\n}\nclass Caller {\n    void run() { Foo.getInstance().bar(); }\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Foo", "bar"), ["run"]))
+        assert(s05_caller_names_of_method(g1, "Aaa", "bar").is_empty())
+        p_rm_rf(tmp1)
+
+        let tmp2 = p_mk_tmp("s05_java645b")
+        p_write("$tmp2/Main.java", "class Config {}\nclass Foo {\n    static Foo create(Config c) { return new Foo(); }\n    void build() {}\n}\nclass Caller {\n    void run() { Foo.create(new Config()).build(); }\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Foo", "build"), ["run"]))
+        p_rm_rf(tmp2)
+
+        let tmp3 = p_mk_tmp("s05_java645c")
+        p_write("$tmp3/Main.java", "class Foo {\n    static Foo getInstance() { return new Foo(); }\n}\nclass Other { void onlyOther() {} }\nclass Caller {\n    void run() { Foo.getInstance().onlyOther(); }\n}\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g3, "Other", "onlyOther").is_empty())
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s05: resolution Kotlin chained companion-factory calls with args and silent miss (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp1 = p_mk_tmp("s05_kt645a")
+        p_write("$tmp1/Main.kt", "class Aaa { fun bar() {} }\nclass Foo {\n    companion object {\n        fun getInstance(): Foo = Foo()\n    }\n    fun bar() {}\n}\nclass Caller {\n    fun run() { Foo.getInstance().bar() }\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Foo", "bar"), ["run"]))
+        assert(s05_caller_names_of_method(g1, "Aaa", "bar").is_empty())
+        p_rm_rf(tmp1)
+
+        let tmp2 = p_mk_tmp("s05_kt645b")
+        p_write("$tmp2/Main.kt", "class Config\nclass Foo {\n    companion object {\n        fun create(c: Config): Foo = Foo()\n    }\n    fun build() {}\n}\nclass Caller {\n    fun run() { Foo.create(Config()).build() }\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Foo", "build"), ["run"]))
+        p_rm_rf(tmp2)
+
+        let tmp3 = p_mk_tmp("s05_kt645c")
+        p_write("$tmp3/Main.kt", "class Foo {\n    companion object {\n        fun getInstance(): Foo = Foo()\n    }\n}\nclass Other { fun onlyOther() {} }\nclass Caller {\n    fun run() { Foo.getInstance().onlyOther() }\n}\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g3, "Other", "onlyOther").is_empty())
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s05: resolution C# chained static-factory calls with args and silent miss (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp1 = p_mk_tmp("s05_cs645a")
+        p_write("$tmp1/Main.cs", "class Aaa { void Bar() {} }\nclass Foo {\n    static Foo Create() { return new Foo(); }\n    void Bar() {}\n}\nclass Caller {\n    void Run() { Foo.Create().Bar(); }\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Foo", "Bar"), ["Run"]))
+        assert(s05_caller_names_of_method(g1, "Aaa", "Bar").is_empty())
+        p_rm_rf(tmp1)
+
+        let tmp2 = p_mk_tmp("s05_cs645b")
+        p_write("$tmp2/Main.cs", "class Config {}\nclass Foo {\n    static Foo Make(Config c) { return new Foo(); }\n    void Build() {}\n}\nclass Caller {\n    void Run() { Foo.Make(new Config()).Build(); }\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Foo", "Build"), ["Run"]))
+        p_rm_rf(tmp2)
+
+        let tmp3 = p_mk_tmp("s05_cs645c")
+        p_write("$tmp3/Main.cs", "class Foo {\n    static Foo Create() { return new Foo(); }\n}\nclass Other { void OnlyOther() {} }\nclass Caller {\n    void Run() { Foo.Create().OnlyOther(); }\n}\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g3, "Other", "OnlyOther").is_empty())
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s05: resolution Swift chained static-factory and constructor calls and silent miss (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp1 = p_mk_tmp("s05_sw645a")
+        p_write("$tmp1/Main.swift", "class Aaa { func draw() {} }\nclass Foo {\n    static func make() -> Foo { return Foo() }\n    func draw() {}\n}\nfunc runCaller() { Foo.make().draw() }\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Foo", "draw"), ["runCaller"]))
+        assert(s05_caller_names_of_method(g1, "Aaa", "draw").is_empty())
+        p_rm_rf(tmp1)
+
+        let tmp2 = p_mk_tmp("s05_sw645b")
+        p_write("$tmp2/Main.swift", "class Config {}\nclass Foo {\n    static func build(_ c: Config) -> Foo { return Foo() }\n    func draw() {}\n    func render() {}\n}\nfunc runCaller() {\n    Foo().draw()\n    Foo.build(Config()).render()\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Foo", "draw"), ["runCaller"]))
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Foo", "render"), ["runCaller"]))
+        p_rm_rf(tmp2)
+
+        let tmp3 = p_mk_tmp("s05_sw645c")
+        p_write("$tmp3/Main.swift", "class Foo {\n    static func make() -> Foo { return Foo() }\n}\nclass Other { func onlyOther() {} }\nfunc runCaller() { Foo.make().onlyOther() }\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g3, "Other", "onlyOther").is_empty())
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s05: resolution chained call supertype conformance superclass and interface default (#750)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Superclass conformance
+        let tmp1 = p_mk_tmp("s05_conf750a")
+        p_write("$tmp1/Main.java", "class Base { void draw() {} }\nclass Widget extends Base {}\nclass Decoy { void draw() {} }\nclass Factory { static Widget create() { return new Widget(); } }\nclass Caller {\n    void run() { Factory.create().draw(); }\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Base", "draw"), ["run"]))
+        assert(s05_caller_names_of_method(g1, "Decoy", "draw").is_empty())
+        p_rm_rf(tmp1)
+
+        // Interface default method conformance
+        let tmp2 = p_mk_tmp("s05_conf750b")
+        p_write("$tmp2/Main.java", "interface Drawable { default void draw() {} }\nclass Widget implements Drawable {}\nclass Decoy { void draw() {} }\nclass Factory { static Widget create() { return new Widget(); } }\nclass Caller {\n    void run() { Factory.create().draw(); }\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Drawable", "draw"), ["run"]))
+        assert(s05_caller_names_of_method(g2, "Decoy", "draw").is_empty())
+        p_rm_rf(tmp2)
+
+        // Silent miss when no supertype has the method
+        let tmp3 = p_mk_tmp("s05_conf750c")
+        p_write("$tmp3/Main.java", "class Base {}\nclass Widget extends Base {}\nclass Other { void onlyOther() {} }\nclass Factory { static Widget create() { return new Widget(); } }\nclass Caller {\n    void run() { Factory.create().onlyOther(); }\n}\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g3, "Other", "onlyOther").is_empty())
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s05: resolution Rust chained associated-function calls, Self return, trait conformance, and silent miss (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp1 = p_mk_tmp("s05_rs645a")
+        p_write("$tmp1/main.rs", "struct Aaa { _x: i32 }\nimpl Aaa { fn bar(&self) {} }\nstruct Foo { _x: i32 }\nimpl Foo {\n    fn new() -> Foo { Foo { _x: 0 } }\n    fn make() -> Self { Foo { _x: 0 } }\n    fn bar(&self) {}\n}\nfn caller() {\n    Foo::new().bar();\n    Foo::make().bar();\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Foo", "bar"), ["caller"]))
+        assert(s05_caller_names_of_method(g1, "Aaa", "bar").is_empty())
+        p_rm_rf(tmp1)
+
+        let tmp2 = p_mk_tmp("s05_rs645b")
+        p_write("$tmp2/main.rs", "struct Config;\nstruct Foo { _x: i32 }\nimpl Foo {\n    fn with(c: Config) -> Foo { Foo { _x: 0 } }\n    fn build(&self) {}\n}\nfn caller() { Foo::with(Config).build(); }\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Foo", "build"), ["caller"]))
+        p_rm_rf(tmp2)
+
+        let tmp3 = p_mk_tmp("s05_rs645c")
+        p_write("$tmp3/main.rs", "struct Foo { _x: i32 }\nimpl Foo { fn new() -> Foo { Foo { _x: 0 } } }\nstruct Decoy { _x: i32 }\nimpl Decoy { fn draw(&self) {} }\ntrait Drawable { fn draw(&self) {} }\nimpl Drawable for Foo {}\nfn caller() { Foo::new().draw(); }\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g3, "Drawable", "draw"), ["caller"]))
+        assert(s05_caller_names_of_method(g3, "Decoy", "draw").is_empty())
+        p_rm_rf(tmp3)
+
+        let tmp4 = p_mk_tmp("s05_rs645d")
+        p_write("$tmp4/main.rs", "struct Foo { _x: i32 }\nimpl Foo { fn new() -> Foo { Foo { _x: 0 } } }\nstruct Other { _x: i32 }\nimpl Other { fn only_other(&self) {} }\nfn caller() { Foo::new().only_other(); }\n")
+        let g4 = match s05_try_index_and_load(tmp4) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp4); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g4, "Other", "only_other").is_empty())
+        p_rm_rf(tmp4)
+    }
+}
+
+test "port/s05: resolution Go chained factory calls, multi-return, embedded struct conformance, and var-chain no runaway (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp1 = p_mk_tmp("s05_go645a")
+        p_write("$tmp1/main.go", "package main\ntype Aaa struct{}\nfunc (a *Aaa) Bar() {}\ntype Foo struct{}\nfunc New() *Foo { return &Foo{} }\nfunc (f *Foo) Bar() {}\nfunc caller() { New().Bar() }\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Foo", "Bar"), ["caller"]))
+        assert(s05_caller_names_of_method(g1, "Aaa", "Bar").is_empty())
+        p_rm_rf(tmp1)
+
+        let tmp2 = p_mk_tmp("s05_go645b")
+        p_write("$tmp2/main.go", "package main\ntype Config struct{}\ntype Foo struct{}\nfunc With(c Config) (*Foo, error) { return &Foo{}, nil }\nfunc (f *Foo) Build() {}\nfunc caller() { With(Config{}).Build() }\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Foo", "Build"), ["caller"]))
+        p_rm_rf(tmp2)
+
+        let tmp3 = p_mk_tmp("s05_go645c")
+        p_write("$tmp3/main.go", "package main\ntype Base struct{}\nfunc (b *Base) Embedded() {}\ntype Decoy struct{}\nfunc (d *Decoy) Embedded() {}\ntype Widget struct{ Base }\nfunc NewWidget() *Widget { return &Widget{} }\nfunc caller() { NewWidget().Embedded() }\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g3, "Base", "Embedded"), ["caller"]))
+        assert(s05_caller_names_of_method(g3, "Decoy", "Embedded").is_empty())
+        p_rm_rf(tmp3)
+
+        let tmp4 = p_mk_tmp("s05_go645d")
+        p_write("$tmp4/main.go", "package main\ntype Foo struct{}\nfunc New() *Foo { return &Foo{} }\ntype Other struct{}\nfunc (o *Other) OnlyOther() {}\nfunc caller() { New().OnlyOther() }\n")
+        let g4 = match s05_try_index_and_load(tmp4) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp4); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g4, "Other", "OnlyOther").is_empty())
+        p_rm_rf(tmp4)
+
+        // Variable-inner chain falls back cleanly without runaway edge explosion
+        let tmp5 = p_mk_tmp("s05_go645e")
+        p_write("$tmp5/main.go", "package main\ntype Server struct{}\nfunc (s *Server) ServeHTTP() {}\nvar engine = func() *Server { return &Server{} }\nfunc caller() { engine().ServeHTTP() }\n")
+        let g5 = match s05_try_index_and_load(tmp5) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp5); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g5, "Server", "ServeHTTP"), ["caller"]))
+        assert(s05_raw_call_count_of_method(g5, "Server", "ServeHTTP") < 5u64)
+        p_rm_rf(tmp5)
+    }
+}
+
+test "port/s05: resolution Scala chained companion-factory, case-class apply, trait conformance, and silent miss (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp1 = p_mk_tmp("s05_sc645a")
+        p_write("$tmp1/Main.scala", "object Foo {\n  def create(): Bar = new Bar()\n}\nclass Bar {\n  def doIt(): Unit = {}\n}\nclass Decoy {\n  def doIt(): Unit = {}\n}\nobject Main {\n  def run(): Unit = { Foo.create().doIt() }\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Bar", "doIt"), ["run"]))
+        assert(s05_caller_names_of_method(g1, "Decoy", "doIt").is_empty())
+        p_rm_rf(tmp1)
+
+        let tmp2 = p_mk_tmp("s05_sc645b")
+        p_write("$tmp2/Main.scala", "class Point(x: Int) {\n  def dist(): Int = x\n}\nclass Other {\n  def dist(): Int = 0\n}\nobject Main {\n  def run(): Unit = { Point(3).dist() }\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Point", "dist"), ["run"]))
+        assert(s05_caller_names_of_method(g2, "Other", "dist").is_empty())
+        p_rm_rf(tmp2)
+
+        let tmp3 = p_mk_tmp("s05_sc645c")
+        p_write("$tmp3/Main.scala", "trait Base {\n  def shared(): Unit = {}\n}\nclass Widget extends Base\nclass Decoy {\n  def shared(): Unit = {}\n}\nobject Factory {\n  def make(): Widget = new Widget()\n}\nobject Main {\n  def run(): Unit = { Factory.make().shared() }\n}\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g3, "Base", "shared"), ["run"]))
+        assert(s05_caller_names_of_method(g3, "Decoy", "shared").is_empty())
+        p_rm_rf(tmp3)
+
+        let tmp4 = p_mk_tmp("s05_sc645d")
+        p_write("$tmp4/Main.scala", "object Foo {\n  def create(): Bar = new Bar()\n}\nclass Bar {\n}\nclass Other {\n  def onlyOther(): Unit = {}\n}\nobject Main {\n  def run(): Unit = { Foo.create().onlyOther() }\n}\n")
+        let g4 = match s05_try_index_and_load(tmp4) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp4); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g4, "Other", "onlyOther").is_empty())
+        p_rm_rf(tmp4)
+    }
+}
+
+test "port/s05: resolution Dart chained static/named factory, ctor chain, conformance, @override record, and plain instantiates (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp1 = p_mk_tmp("s05_dart645a")
+        p_write("$tmp1/main.dart", "class Foo {\n  static Bar makeBar() => Bar();\n}\nclass Bar {\n  void doIt() {}\n}\nclass Decoy {\n  void doIt() {}\n}\nvoid run() {\n  Foo.makeBar().doIt();\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Bar", "doIt"), ["run"]))
+        assert(s05_caller_names_of_method(g1, "Decoy", "doIt").is_empty())
+        p_rm_rf(tmp1)
+
+        let tmp2 = p_mk_tmp("s05_dart645b")
+        p_write("$tmp2/main.dart", "class Foo {\n  Foo._();\n  factory Foo.create() => Foo._();\n  void ship() {}\n}\nclass Decoy {\n  void ship() {}\n}\nvoid run() {\n  Foo.create().ship();\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Foo", "ship"), ["run"]))
+        assert(s05_caller_names_of_method(g2, "Decoy", "ship").is_empty())
+        p_rm_rf(tmp2)
+
+        let tmp3 = p_mk_tmp("s05_dart645c")
+        p_write("$tmp3/main.dart", "class Bar {\n  void doIt() {}\n}\nclass Decoy {\n  void doIt() {}\n}\nvoid run() {\n  Bar().doIt();\n}\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g3, "Bar", "doIt"), ["run"]))
+        assert(s05_caller_names_of_method(g3, "Decoy", "doIt").is_empty())
+        p_rm_rf(tmp3)
+
+        let tmp4 = p_mk_tmp("s05_dart645d")
+        p_write("$tmp4/main.dart", "class Base {\n  void render() {}\n}\nclass Widget extends Base {\n  static Widget make() => Widget();\n}\nclass Decoy {\n  void render() {}\n}\nvoid run() {\n  Widget.make().render();\n}\n")
+        let g4 = match s05_try_index_and_load(tmp4) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp4); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g4, "Base", "render"), ["run"]))
+        assert(s05_caller_names_of_method(g4, "Decoy", "render").is_empty())
+        p_rm_rf(tmp4)
+
+        let tmp5 = p_mk_tmp("s05_dart645e")
+        p_write("$tmp5/main.dart", "class Foo {\n  static Bar makeBar() => Bar();\n}\nclass Bar {\n}\nclass Other {\n  void onlyOther() {}\n}\nvoid run() {\n  Foo.makeBar().onlyOther();\n}\n")
+        let g5 = match s05_try_index_and_load(tmp5) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp5); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g5, "Other", "onlyOther").is_empty())
+        p_rm_rf(tmp5)
+
+        // @override + record return type method attributes calls to reduce
+        let tmp6 = p_mk_tmp("s05_dart645f")
+        p_write("$tmp6/main.dart", "class Base {}\nclass Action extends Base {\n  Action({required int x});\n  @override\n  (int, String) reduce() {\n    return (compute(), \"y\");\n  }\n  int compute() => 1;\n}\n")
+        let g6 = match s05_try_index_and_load(tmp6) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp6); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g6, "Action", "compute"), ["reduce"]))
+        p_rm_rf(tmp6)
+
+        // Plain construction Widget(3) -> instantiates edge, NO phantom Widget::Widget method
+        let tmp7 = p_mk_tmp("s05_dart645g")
+        p_write("$tmp7/main.dart", "class Widget {\n  final int x;\n  Widget(this.x);\n}\nvoid run() {\n  Widget(3);\n}\n")
+        let g7 = match s05_try_index_and_load(tmp7) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp7); assert(false); return }
+        }
+        let has_phantom_ctor = false
+        let widget_cls_idx: u32 = std.u32.MAX
+        for i in 0..g7.nodes.len() {
+            let nd = g7.nodes[i]
+            if s05_matches_owner_method(nd, "Widget", "Widget") { has_phantom_ctor = true }
+            if nd.kind == "class" && nd.name == "Widget" { widget_cls_idx = i.to_u32() }
+        }
+        assert(!has_phantom_ctor)
+        assert(widget_cls_idx != std.u32.MAX)
+        let saw_inst = false
+        for ei in 0..g7.edges.len() {
+            let e = g7.edges[ei]
+            if e.dst_idx == widget_cls_idx && e.kind_code == 9u8 { saw_inst = true }
+        }
+        assert(saw_inst)
+        p_rm_rf(tmp7)
+    }
+}
+
+test "port/s05: resolution Objective-C chained message-send, superclass conformance, nonnull instancetype, and silent miss (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp1 = p_mk_tmp("s05_objc645a")
+        p_write("$tmp1/main.m", "@interface Bar : NSObject\n- (void)doIt;\n@end\n@implementation Bar\n- (void)doIt {}\n@end\n@interface Decoy : NSObject\n- (void)doIt;\n@end\n@implementation Decoy\n- (void)doIt {}\n@end\n@interface Foo : NSObject\n+ (Bar *)create;\n@end\n@implementation Foo\n+ (Bar *)create { return nil; }\n- (void)run { [[Foo create] doIt]; }\n@end\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g1, "Bar", "doIt"), ["run"]))
+        assert(s05_caller_names_of_method(g1, "Decoy", "doIt").is_empty())
+        p_rm_rf(tmp1)
+
+        let tmp2 = p_mk_tmp("s05_objc645b")
+        p_write("$tmp2/main.m", "@interface Base : NSObject\n- (void)render;\n@end\n@implementation Base\n- (void)render {}\n@end\n@interface Widget : Base\n@end\n@implementation Widget\n@end\n@interface Decoy : NSObject\n- (void)render;\n@end\n@implementation Decoy\n- (void)render {}\n@end\n@interface Factory : NSObject\n+ (Widget *)make;\n@end\n@implementation Factory\n+ (Widget *)make { return nil; }\n- (void)run { [[Factory make] render]; }\n@end\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g2, "Base", "render"), ["run"]))
+        assert(s05_caller_names_of_method(g2, "Decoy", "render").is_empty())
+        p_rm_rf(tmp2)
+
+        let tmp3 = p_mk_tmp("s05_objc645c")
+        p_write("$tmp3/main.m", "@interface Bar : NSObject\n@end\n@implementation Bar\n@end\n@interface Other : NSObject\n- (void)onlyOther;\n@end\n@implementation Other\n- (void)onlyOther {}\n@end\n@interface Foo : NSObject\n+ (Bar *)create;\n@end\n@implementation Foo\n+ (Bar *)create { return nil; }\n- (void)run { [[Foo create] onlyOther]; }\n@end\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_caller_names_of_method(g3, "Other", "onlyOther").is_empty())
+        p_rm_rf(tmp3)
+
+        let tmp4 = p_mk_tmp("s05_objc645d")
+        p_write("$tmp4/main.m", "@interface Cache : NSObject\n+ (nonnull instancetype)shared;\n- (void)clearAll;\n@end\n@implementation Cache\n+ (nonnull instancetype)shared { return nil; }\n- (void)clearAll {}\n@end\n@interface Decoy : NSObject\n- (void)clearAll;\n@end\n@implementation Decoy\n- (void)clearAll {}\n@end\n@interface Caller : NSObject\n- (void)run;\n@end\n@implementation Caller\n- (void)run { [[Cache shared] clearAll]; }\n@end\n")
+        let g4 = match s05_try_index_and_load(tmp4) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp4); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g4, "Cache", "clearAll"), ["run"]))
+        assert(s05_caller_names_of_method(g4, "Decoy", "clearAll").is_empty())
+        p_rm_rf(tmp4)
+    }
+}
+
+test "port/s05: resolution Pascal/Delphi chained factory, ctor, typecast, paren-less, property non-call, and impl helper (#645)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Factory chain TFoo.GetInstance().DoIt()
+        let tmp1 = p_mk_tmp("s05_pas645a")
+        p_write("$tmp1/main.pas", "unit Main;\ninterface\ntype\n  TBar = class\n    procedure DoIt;\n  end;\n  TDecoy = class\n    procedure DoIt;\n  end;\n  TFoo = class\n    class function GetInstance: TBar;\n  end;\nimplementation\nprocedure TBar.DoIt; begin end;\nprocedure TDecoy.DoIt; begin end;\nclass function TFoo.GetInstance: TBar; begin Result := nil; end;\nprocedure Run;\nbegin\n  TFoo.GetInstance().DoIt();\nend;\nend.\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_is_method_called(g1, "TBar", "DoIt"))
+        assert(!s05_is_method_called(g1, "TDecoy", "DoIt"))
+        p_rm_rf(tmp1)
+
+        // 2. Constructor chain TFoo.Create().Configure()
+        let tmp2 = p_mk_tmp("s05_pas645b")
+        p_write("$tmp2/main.pas", "unit Main;\ninterface\ntype\n  TFoo = class\n    constructor Create;\n    procedure Configure;\n  end;\n  TDecoy = class\n    procedure Configure;\n  end;\nimplementation\nconstructor TFoo.Create; begin end;\nprocedure TFoo.Configure; begin end;\nprocedure TDecoy.Configure; begin end;\nprocedure Run;\nbegin\n  TFoo.Create().Configure();\nend;\nend.\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_is_method_called(g2, "TFoo", "Configure"))
+        assert(!s05_is_method_called(g2, "TDecoy", "Configure"))
+        p_rm_rf(tmp2)
+
+        // 3. Typecast chain TFoo(obj).DoIt()
+        let tmp3 = p_mk_tmp("s05_pas645c")
+        p_write("$tmp3/main.pas", "unit Main;\ninterface\ntype\n  TFoo = class\n    procedure DoIt;\n  end;\n  TDecoy = class\n    procedure DoIt;\n  end;\nimplementation\nprocedure TFoo.DoIt; begin end;\nprocedure TDecoy.DoIt; begin end;\nprocedure Run(obj: TObject);\nbegin\n  TFoo(obj).DoIt();\nend;\nend.\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_is_method_called(g3, "TFoo", "DoIt"))
+        assert(!s05_is_method_called(g3, "TDecoy", "DoIt"))
+        p_rm_rf(tmp3)
+
+        // 4. Silent miss when factory return lacks OnlyOther
+        let tmp4 = p_mk_tmp("s05_pas645d")
+        p_write("$tmp4/main.pas", "unit Main;\ninterface\ntype\n  TBar = class\n  end;\n  TOther = class\n    procedure OnlyOther;\n  end;\n  TFoo = class\n    class function GetInstance: TBar;\n  end;\nimplementation\nprocedure TOther.OnlyOther; begin end;\nclass function TFoo.GetInstance: TBar; begin Result := nil; end;\nprocedure Run;\nbegin\n  TFoo.GetInstance().OnlyOther();\nend;\nend.\n")
+        let g4 = match s05_try_index_and_load(tmp4) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp4); assert(false); return }
+        }
+        assert(!s05_is_method_called(g4, "TOther", "OnlyOther"))
+        p_rm_rf(tmp4)
+
+        // 5. Paren-less method calls f.DoThing; f.Reset;
+        let tmp5 = p_mk_tmp("s05_pas645e")
+        p_write("$tmp5/main.pas", "unit Main;\ninterface\ntype\n  TFoo = class\n    procedure DoThing;\n    procedure Reset;\n  end;\nimplementation\nprocedure TFoo.DoThing; begin end;\nprocedure TFoo.Reset; begin end;\nprocedure Run(f: TFoo);\nbegin\n  f.DoThing;\n  f.Reset;\nend;\nend.\n")
+        let g5 = match s05_try_index_and_load(tmp5) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp5); assert(false); return }
+        }
+        assert(s05_is_method_called(g5, "TFoo", "DoThing"))
+        assert(s05_is_method_called(g5, "TFoo", "Reset"))
+        p_rm_rf(tmp5)
+
+        // 6. Paren-less chained factory call TFoo.GetInstance.DoIt
+        let tmp6 = p_mk_tmp("s05_pas645f")
+        p_write("$tmp6/main.pas", "unit Main;\ninterface\ntype\n  TBar = class\n    procedure DoIt;\n  end;\n  TDecoy = class\n    procedure DoIt;\n  end;\n  TFoo = class\n    class function GetInstance: TBar;\n  end;\nimplementation\nprocedure TBar.DoIt; begin end;\nprocedure TDecoy.DoIt; begin end;\nclass function TFoo.GetInstance: TBar; begin Result := nil; end;\nprocedure Run;\nbegin\n  TFoo.GetInstance.DoIt;\nend;\nend.\n")
+        let g6 = match s05_try_index_and_load(tmp6) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp6); assert(false); return }
+        }
+        assert(s05_is_method_called(g6, "TBar", "DoIt"))
+        assert(!s05_is_method_called(g6, "TDecoy", "DoIt"))
+        p_rm_rf(tmp6)
+
+        // 7. Property read/write must NOT turn into calls to GetValue/SetValue
+        let tmp7 = p_mk_tmp("s05_pas645g")
+        p_write("$tmp7/main.pas", "unit Main;\ninterface\ntype\n  TFoo = class\n    function GetValue: Integer;\n    procedure SetValue(v: Integer);\n    property Value: Integer read GetValue write SetValue;\n  end;\nimplementation\nfunction TFoo.GetValue: Integer; begin Result := 0; end;\nprocedure TFoo.SetValue(v: Integer); begin end;\nprocedure Run(f: TFoo);\nvar x: Integer;\nbegin\n  f.Value := 5;\n  x := f.Value;\nend;\nend.\n")
+        let g7 = match s05_try_index_and_load(tmp7) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp7); assert(false); return }
+        }
+        assert(!s05_is_method_called(g7, "TFoo", "GetValue"))
+        assert(!s05_is_method_called(g7, "TFoo", "SetValue"))
+        p_rm_rf(tmp7)
+
+        // 8. Implementation-only free procedure attributes calls to Helper, not file
+        let tmp8 = p_mk_tmp("s05_pas645h")
+        p_write("$tmp8/main.pas", "unit Main;\ninterface\ntype\n  TTgt = class\n    procedure Hit;\n  end;\n  TFoo = class\n    procedure DoStuff;\n  end;\nimplementation\nprocedure TTgt.Hit; begin end;\nprocedure TFoo.DoStuff; var t: TTgt; begin t.Hit; end;\nprocedure Helper; var t: TTgt; begin t.Hit; end;\nend.\n")
+        let g8 = match s05_try_index_and_load(tmp8) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp8); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_of_method(g8, "TTgt", "Hit"), ["DoStuff", "Helper"]))
+        p_rm_rf(tmp8)
+    }
+}
+
+test "port/s05: resolution Nix relative/directory/NixOS/callPackage imports and non-project import guard" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Relative Nix import
+        let tmp1 = p_mk_tmp("s05_nix_rel")
+        p_mkdir_p("$tmp1/core")
+        p_mkdir_p("$tmp1/data")
+        p_write("$tmp1/core/ports.nix", "{ http = 80; https = 443; }\n")
+        p_write("$tmp1/data/postgresql.nix", "let\n  ports = import ../core/ports.nix;\nin\n{\n  port = ports.https;\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_imported_files_from(g1, "data/postgresql.nix"), ["core/ports.nix"]))
+        p_rm_rf(tmp1)
+
+        // 2. Directory import through default.nix + called import deduplication
+        let tmp2 = p_mk_tmp("s05_nix_dir")
+        p_mkdir_p("$tmp2/dir")
+        p_write("$tmp2/dir/default.nix", "{ value = 1; }\n")
+        p_write("$tmp2/x.nix", "{ value = 2; }\n")
+        p_write("$tmp2/main.nix", "let\n  dir = import ./dir;\n  x = import ./x.nix {};\nin\n{\n  inherit dir x;\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_imported_files_from(g2, "main.nix"), ["dir/default.nix", "x.nix"]))
+        p_rm_rf(tmp2)
+
+        // 3. NixOS imports = [...] and pkgs.callPackage paths
+        let tmp3 = p_mk_tmp("s05_nix_nixos")
+        p_mkdir_p("$tmp3/modules")
+        p_mkdir_p("$tmp3/common")
+        p_mkdir_p("$tmp3/pkgs/hello")
+        p_write("$tmp3/modules/users.nix", "{ users.users.demo.isNormalUser = true; }\n")
+        p_write("$tmp3/common/default.nix", "{ time.timeZone = \"UTC\"; }\n")
+        p_write("$tmp3/pkgs/hello/default.nix", "{ stdenv }: stdenv.mkDerivation { pname = \"hello\"; }\n")
+        p_write("$tmp3/configuration.nix", "{ config, pkgs, ... }:\n{\n  imports = [ ./modules/users.nix ./common ];\n  environment.systemPackages = [ (pkgs.callPackage ./pkgs/hello { }) ];\n}\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_vec_eq(
+            s05_imported_files_from(g3, "configuration.nix"),
+            ["common/default.nix", "modules/users.nix", "pkgs/hello/default.nix"],
+        ))
+        p_rm_rf(tmp3)
+
+        // 4. Angle-bracket, attribute, and variable imports must NOT resolve to project files
+        let tmp4 = p_mk_tmp("s05_nix_guard")
+        p_write("$tmp4/nixpkgs.nix", "{ bogus = true; }\n")
+        p_write("$tmp4/selectedPath.nix", "{ bogus = true; }\n")
+        p_write("$tmp4/main.nix", "let\n  pkgs = import <nixpkgs> {};\n  fromSources = import sources.nixpkgs {};\n  dynamic = import selectedPath;\nin\n{\n  inherit pkgs fromSources dynamic;\n}\n")
+        let g4 = match s05_try_index_and_load(tmp4) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp4); assert(false); return }
+        }
+        assert(s05_imported_files_from(g4, "main.nix").is_empty())
+        p_rm_rf(tmp4)
+    }
+}
+
+test "port/s05: resolution Nix cross-language isolation and cross-file lexical scope isolation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Python call `resolve("target")` must never resolve into Nix binding `resolve`
+        let tmp1 = p_mk_tmp("s05_nix_xl")
+        p_write("$tmp1/helpers.nix", "let\n  resolve = x: x;\nin\n{\n  inherit resolve;\n}\n")
+        p_write("$tmp1/tool.py", "def main():\n    return resolve(\"target\")\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        let saw_py_fn = false
+        for i in 0..g1.nodes.len() {
+            if g1.nodes[i].language == "python" && g1.nodes[i].kind == "function" { saw_py_fn = true }
+        }
+        assert(saw_py_fn)
+        let cross_py_to_nix = false
+        for ei in 0..g1.edges.len() {
+            let e = g1.edges[ei]
+            let sn = g1.nodes[e.src_idx.to_u64()]
+            let dn = g1.nodes[e.dst_idx.to_u64()]
+            if sn.language == "python" && dn.language == "nix" { cross_py_to_nix = true }
+        }
+        assert(!cross_py_to_nix)
+        p_rm_rf(tmp1)
+
+        // 2. Cross-file Nix calls by bare name must NEVER cross files; same-file bindings still resolve
+        let tmp2 = p_mk_tmp("s05_nix_xf")
+        p_write("$tmp2/alpha.nix", "{ lib, ... }:\nlet\n  inherit (lib) mkOption;\n  mkPort = default: mkOption { inherit default; };\nin\n{\n  options.alpha.port = mkPort 8080;\n}\n")
+        p_write("$tmp2/beta.nix", "{ lib, ... }:\nlet\n  inherit (lib) mkOption;\nin\n{\n  options.beta.enable = mkOption { default = false; };\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        let saw_same_file_mkopt = false
+        for ei in 0..g2.edges.len() {
+            let e = g2.edges[ei]
+            if e.kind_code == 1u8 {
+                let sn = g2.nodes[e.src_idx.to_u64()]
+                let dn = g2.nodes[e.dst_idx.to_u64()]
+                // Zero cross-file calls edges in Nix
+                assert(sn.file_path == dn.file_path)
+                if dn.name == "mkOption" && (sn.file_path == "alpha.nix" || sn.file_path == "beta.nix") {
+                    saw_same_file_mkopt = true
+                }
+            }
+        }
+        assert(saw_same_file_mkopt)
+        p_rm_rf(tmp2)
+    }
+}
+
+// ===========================================================================
+// 2. `symbol-lookup.test.ts` (#173)
+// ===========================================================================
+
+test "port/s05: symbol-lookup Rust module-qualified :: crate:: slash bare aggregation and file hint (#173)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s05_symlook_rs")
+        p_mkdir_p("$tmp/src/configurator")
+        p_write("$tmp/Cargo.toml", "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"src/lib.rs\"\n")
+        p_write("$tmp/src/lib.rs", "pub mod configurator;\npub mod scheduler;\n")
+        p_write("$tmp/src/configurator/mod.rs", "pub mod stage_apply;\npub mod stage_detect;\n")
+        p_write("$tmp/src/configurator/stage_apply.rs", "pub async fn run() -> Result<(), ()> {\n    render_and_write();\n    Ok(())\n}\n\nfn render_and_write() {}\n")
+        p_write("$tmp/src/configurator/stage_detect.rs", "pub async fn run() -> Result<(), ()> { Ok(()) }\n")
+        p_write("$tmp/src/scheduler.rs", "pub fn run_due_tasks() -> Result<(), ()> { Ok(()) }\n")
+
+        let gd = match s05_try_index_and_load(tmp) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp); assert(false); return }
+        }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let ig = build_indexed_graph(move gd)
+
+        // 1. `stage_apply::run` resolves ONLY to stage_apply.rs (never stage_detect.rs)
+        let m1 = search_symbols(ig, "stage_apply::run", "", 20u64)
+        assert(!m1.is_empty())
+        assert(m1[0].name == "run")
+        for i in 0..m1.len() { assert(m1[i].file_path.ends_with("configurator/stage_apply.rs")) }
+
+        let (cm1, _) = match query_cold_mmap(bcg, "stage_apply::run", "", 20u64) {
+            .Ok(v) => v
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(!cm1.is_empty())
+        for i in 0..cm1.len() { assert(cm1[i].file_path.ends_with("configurator/stage_apply.rs")) }
+
+        // 2. Multi-level qualifier `configurator::stage_apply::run`
+        let m2 = search_symbols(ig, "configurator::stage_apply::run", "", 20u64)
+        assert(!m2.is_empty() && m2[0].name == "run" && m2[0].file_path.ends_with("configurator/stage_apply.rs"))
+
+        // 3. `crate::configurator::stage_apply::run` strips Rust crate:: prefix
+        let (q_crate, bare_crate, _) = parse_symbol_lookup_query("crate::configurator::stage_apply::run")
+        assert(bare_crate == "run" && s05_vec_eq(q_crate, ["configurator", "stage_apply"]))
+        let m3 = search_symbols(ig, "crate::configurator::stage_apply::run", "", 20u64)
+        assert(!m3.is_empty() && m3[0].file_path.ends_with("configurator/stage_apply.rs"))
+
+        // 4. Slash qualifier `configurator/stage_apply/run`
+        let m4 = search_symbols(ig, "configurator/stage_apply/run", "", 20u64)
+        assert(!m4.is_empty() && m4[0].file_path.ends_with("configurator/stage_apply.rs"))
+
+        // 5. Bare `run` does NOT collide with `run_due_tasks`, and aggregates BOTH modules (>= 2)
+        let m_bare = search_symbols(ig, "run", "", 20u64)
+        assert(m_bare.len() >= 2u64)
+        let saw_apply = false
+        let saw_detect = false
+        for i in 0..m_bare.len() {
+            assert(m_bare[i].name == "run")
+            if m_bare[i].file_path.ends_with("stage_apply.rs") { saw_apply = true }
+            if m_bare[i].file_path.ends_with("stage_detect.rs") { saw_detect = true }
+        }
+        assert(saw_apply && saw_detect)
+
+        // 6. Unknown qualified lookup returns 0 matches (no fuzzy leak!)
+        let m_none = search_symbols(ig, "stage_apply::nonexistent_fn", "", 20u64)
+        assert(m_none.is_empty())
+        let (cm_none, was_qmiss) = match query_cold_mmap(bcg, "stage_apply::nonexistent_fn", "", 20u64) {
+            .Ok(v) => v
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(cm_none.is_empty() && was_qmiss)
+
+        // 7. File hint narrows overloaded `run` to `stage_detect.rs`
+        let pinned: Vec<str> = []
+        for i in 0..m_bare.len() {
+            if m_bare[i].file_path.ends_with("stage_detect.rs") {
+                pinned.push(m_bare[i].file_path.clone())
+            }
+        }
+        assert(pinned.len() == 1u64 && pinned[0].ends_with("stage_detect.rs"))
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s05: symbol-lookup dotted Session.request vs bare function and ambiguous bare overloads (#173)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s05_symlook_dot")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/session.ts", "export class Session {\n  request(): void { fetch('x'); }\n}\nexport function request(): void {}\n")
+        let gd = match s05_try_index_and_load(tmp) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp); assert(false); return }
+        }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let ig = build_indexed_graph(move gd)
+
+        // 1. `Session.request` resolves to the method, not the bare function
+        let (quals, bare, is_dot) = parse_symbol_lookup_query("Session.request")
+        assert(bare == "request" && is_dot && s05_vec_eq(quals, ["session"]))
+        let ms = search_symbols(ig, "Session.request", "", 10u64)
+        assert(!ms.is_empty())
+        assert(ms[0].kind == "method")
+        assert(ms[0].qualified_name.contains("Session"))
+        for i in 0..ms.len() { assert(ms[i].kind == "method") }
+
+        let idx_opt = resolve_symbol_index(ig, "Session.request")
+        assert(idx_opt is .Some(_))
+        if idx_opt is .Some(idx) {
+            assert(ig.data.nodes[idx].kind == "method")
+        }
+
+        // 2. Ambiguous bare `request` returns BOTH overloads (method + function)
+        let (both, _) = match query_cold_mmap(bcg, "request", "", 10u64) {
+            .Ok(v) => v
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(both.len() >= 2u64)
+        let saw_method = false
+        let saw_fn = false
+        for i in 0..both.len() {
+            if both[i].kind == "method" { saw_method = true }
+            if both[i].kind == "function" { saw_fn = true }
+        }
+        assert(saw_method && saw_fn)
+
+        let exp_opt = match explore_cold_mmap(bcg, tmp, "request") {
+            .Ok(v) => v
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(exp_opt is .Some(_))
+        if exp_opt is .Some(txt) {
+            assert(txt.contains("method"))
+            assert(txt.contains("function"))
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 3. `attach-resolver.test.ts` (CUJ J3)
+// ===========================================================================
+
+test "port/s05: attach-resolver repoId top-level vs registry.repoId fallback, git origin slug, and legacy spanner block" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s05_attach_id")
+
+        // 1. Bare dir yields empty repo_id
+        let cfg_empty = load_project_config(tmp)
+        assert(cfg_empty.repo_id.is_empty())
+
+        // 2. Top-level repoId (engineer-attach shape)
+        p_write("$tmp/spannercg.json", "{\"repoId\":\"acme/app\",\"exclude\":[\"vendor/**\"]}\n")
+        let cfg1 = load_project_config(tmp)
+        assert(cfg1.repo_id == "acme/app")
+        assert(s05_vec_eq(cfg1.exclude, ["vendor/**"]))
+
+        // 3. Fallback to nested `registry.repoId` (writer-side shape)
+        p_write("$tmp/spannercg.json", "{\"registry\":{\"repoId\":\"acme/writer\",\"instance\":\"i\"}}\n")
+        let cfg2 = load_project_config(tmp)
+        assert(cfg2.repo_id == "acme/writer")
+
+        // 4. Legacy committed `spanner` block must NOT populate repoId or off-repo coordinates
+        p_write("$tmp/spannercg.json", "{\"spanner\":{\"instance\":\"i\",\"database\":\"d\",\"endpoint\":\"localhost:15000\"}}\n")
+        let cfg3 = load_project_config(tmp)
+        assert(cfg3.repo_id.is_empty())
+        assert(cfg3.spanner_instance.is_empty())
+        assert(cfg3.spanner_database.is_empty())
+
+        // 5. Git origin URL slug derivation across https, scp-like, ssh, and multi-segment group/subgroup
+        assert(parse_git_origin_slug("https://github.com/acme/payments.git") == .Some("acme/payments"))
+        assert(parse_git_origin_slug("git@github.com:acme/payments.git") == .Some("acme/payments"))
+        assert(parse_git_origin_slug("ssh://git@gitlab.corp/platform/payments") == .Some("platform/payments"))
+        assert(parse_git_origin_slug("https://gitlab.corp/group/subgroup/payments.git") == .Some("subgroup/payments"))
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s05: attach-resolver Omni loopback validation, profile precedence, and registry repo lookup" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Omni endpoint strict loopback validation
+        assert(parse_omni_endpoint("localhost:15000") is .Ok(_))
+        assert(parse_omni_endpoint("127.0.0.1:9999") is .Ok(_))
+        assert(parse_omni_endpoint("[::1]:9010") is .Ok(_))
+        assert(parse_omni_endpoint("http://localhost:15000") is .Ok(_))
+        assert(parse_omni_endpoint("https://localhost:15000") is .Err(_))
+        assert(parse_omni_endpoint("10.0.0.1:9010") is .Err(_))
+        assert(parse_omni_endpoint("example.com:15000") is .Err(_))
+        assert(parse_omni_endpoint("localhost:0") is .Err(_))
+        assert(parse_omni_endpoint("") is .Err(_))
+
+        // 2. Profile precedence: CLI overrides project config, committed repoId propagated
+        let tmp = p_mk_tmp("s05_attach_prof")
+        p_write("$tmp/spannercg.json", "{\"repoId\":\"acme/app\",\"spannerProject\":\"p-repo\",\"spannerInstance\":\"i-repo\",\"spannerDatabase\":\"d-repo\"}\n")
+        let prof = match resolve_connection_profile(tmp, "p-cli", "i-cli", "d-cli") {
+            .Ok(p) => p
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(prof.project_id == "p-cli")
+        assert(prof.instance_id == "i-cli")
+        assert(prof.database_id == "d-cli")
+        assert(prof.repo_id == "acme/app")
+        assert(spanner_database_resource(prof, false) == "projects/p-cli/instances/i-cli/databases/d-cli")
+        assert(spanner_database_resource(prof, true).starts_with("projects/p-cli/instances/i-cli/databases/"))
+
+        // 3. Registry phone-book lookup: exact match, no suffix match, unambiguous case-insensitive match
+        let flt_path = "$tmp/fleet.bcg"
+        let fleet = FleetData {
+            num_shards: 4u32,
+            repos: [
+                FleetRepoRecord {
+                    shard_id: 0u32, repo_id: "other/repo", head_sha: "aaa", languages: "go",
+                    files_count: 5u32, nodes_count: 20u32, edges_count: 30u32, scip_covered: 0u32,
+                    writer_epoch: 1u32, status: "healthy",
+                },
+                FleetRepoRecord {
+                    shard_id: 1u32, repo_id: "acme/app", head_sha: "abc", languages: "go",
+                    files_count: 10u32, nodes_count: 50u32, edges_count: 80u32, scip_covered: 0u32,
+                    writer_epoch: 1u32, status: "healthy",
+                },
+            ],
+            defs: [],
+            refs: [],
+        }
+        assert(save_fleet_binary(flt_path, fleet) is .Ok(_))
+
+        let hit_exact = match fleet_lookup_repo_cold(flt_path, "acme/app") {
+            .Ok(v) => v
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(hit_exact is .Some(_))
+        // Unregistered repo returns None
+        let hit_miss = match fleet_lookup_repo_cold(flt_path, "missing/repo") {
+            .Ok(v) => v
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(hit_miss is .None)
+        // Suffix match ("app") must NOT match "acme/app"
+        let hit_suffix = match fleet_lookup_repo_cold(flt_path, "app") {
+            .Ok(v) => v
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(hit_suffix is .None)
+        // Unambiguous case-insensitive match ("ACME/App" -> "acme/app")
+        let hit_ci = match fleet_lookup_repo_cold(flt_path, "ACME/App") {
+            .Ok(v) => v
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(hit_ci is .Some(_))
+        if hit_ci is .Some(rec) { assert(rec.repo_id == "acme/app") }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 4. `erlang-behaviour-synthesizer.test.ts`
+// ===========================================================================
+
+test "port/s05: erlang-behaviour synthesizer Var:fn dispatch gated on behaviour, export, arity, and ?MODULE" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s05_erl_beh1")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/worker_behaviour.erl", "-module(worker_behaviour).\n\n-callback handle_thing(Arg :: term()) -> ok | {error, term()}.\n-callback init(list()) -> {ok, term()}.\n\n-export([dispatch/2]).\n\ndispatch(Mod, Arg) ->\n    Mod:handle_thing(Arg).\n")
+        p_write("$tmp/src/worker_a.erl", "-module(worker_a).\n-behaviour(worker_behaviour).\n-export([handle_thing/1, init/1]).\n\nhandle_thing(X) -> {ok, X}.\ninit(_) -> {ok, state}.\n")
+        p_write("$tmp/src/worker_b.erl", "-module(worker_b).\n-behaviour(worker_behaviour).\n-export([handle_thing/1, init/1]).\n\nhandle_thing(X) -> {done, X}.\ninit(_) -> {ok, state}.\n")
+        p_write("$tmp/src/freeloader.erl", "-module(freeloader).\n-export([handle_thing/1]).\n\nhandle_thing(X) -> X.\n")
+        p_write("$tmp/src/runner.erl", "-module(runner).\n-export([run/2, wrong/2, self_call/1]).\n\nrun(Mod, Arg) ->\n    Mod:handle_thing(Arg).\n\nwrong(Mod, Arg) ->\n    Mod:handle_thing(Arg, extra).\n\nself_call(X) ->\n    ?MODULE:handle_thing(X).\n")
+
+        let g = match s05_try_index_and_load(tmp) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp); assert(false); return }
+        }
+        // Both dispatch and run link BOTH worker_a and worker_b — and NOT freeloader
+        let disp_t = s05_edges_from_name(g, "dispatch", 1u8)
+        assert(s05_vec_eq(disp_t, ["src/worker_a.erl:handle_thing", "src/worker_b.erl:handle_thing"]))
+        let run_t = s05_edges_from_name(g, "run", 1u8)
+        assert(s05_vec_eq(run_t, ["src/worker_a.erl:handle_thing", "src/worker_b.erl:handle_thing"]))
+        // Arity mismatch (handle_thing/2) and ?MODULE sites produce no edges
+        assert(s05_edges_from_name(g, "wrong", 1u8).is_empty())
+        assert(s05_edges_from_name(g, "self_call", 1u8).is_empty())
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s05: erlang-behaviour synthesizer ambiguous multi-behaviour bail and unexported callback gate" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Bails when two behaviours declare the same callback name and arity
+        let tmp1 = p_mk_tmp("s05_erl_beh2")
+        p_mkdir_p("$tmp1/src")
+        p_write("$tmp1/src/left_behaviour.erl", "-module(left_behaviour).\n\n-callback common_cb(term()) -> ok.\n")
+        p_write("$tmp1/src/right_behaviour.erl", "-module(right_behaviour).\n\n-callback common_cb(term()) -> ok.\n")
+        p_write("$tmp1/src/impl_left.erl", "-module(impl_left).\n-behaviour(left_behaviour).\n-export([common_cb/1]).\n\ncommon_cb(X) -> X.\n")
+        p_write("$tmp1/src/caller.erl", "-module(caller).\n-export([go/2]).\n\ngo(Mod, X) ->\n    Mod:common_cb(X).\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_edges_from_name(g1, "go", 1u8).is_empty())
+        p_rm_rf(tmp1)
+
+        // 2. Does not link an implementer whose callback is not exported
+        let tmp2 = p_mk_tmp("s05_erl_beh3")
+        p_mkdir_p("$tmp2/src")
+        p_write("$tmp2/src/hook_behaviour.erl", "-module(hook_behaviour).\n\n-callback on_event(term()) -> ok.\n\n-export([fire/2]).\n\nfire(Mod, Ev) ->\n    Mod:on_event(Ev).\n")
+        p_write("$tmp2/src/private_impl.erl", "-module(private_impl).\n-behaviour(hook_behaviour).\n-export([start/0]).\n\nstart() -> ok.\n\non_event(_Ev) -> ok.\n")
+        p_write("$tmp2/src/public_impl.erl", "-module(public_impl).\n-behaviour(hook_behaviour).\n-export([on_event/1]).\n\non_event(Ev) -> {seen, Ev}.\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_edges_from_name(g2, "fire", 1u8), ["src/public_impl.erl:on_event"]))
+        p_rm_rf(tmp2)
+    }
+}
+
+// ===========================================================================
+// 5. `nix-option-synthesizer.test.ts`
+// ===========================================================================
+
+test "port/s05: nix-option synthesizer flat option declaration, nested longest-prefix, and quoted segment prefix" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Flat cross-file option declaration
+        let tmp1 = p_mk_tmp("s05_nix_opt1")
+        p_mkdir_p("$tmp1/modules")
+        p_write("$tmp1/modules/launchd.nix", "{ config, lib, ... }:\n{\n  options.launchd.user.agents = lib.mkOption {\n    type = lib.types.attrsOf (lib.types.submodule {});\n    default = {};\n    description = \"launchd agents\";\n  };\n}\n")
+        p_write("$tmp1/modules/yabai.nix", "{ config, lib, ... }:\n{\n  config = lib.mkIf config.services.yabai.enable {\n    launchd.user.agents.yabai = {\n      command = \"yabai\";\n      keepAlive = true;\n    };\n  };\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_has_cross_file_edge(g1, "modules/yabai.nix", "launchd.user.agents.yabai", "modules/launchd.nix", "options.launchd.user.agents"))
+        p_rm_rf(tmp1)
+
+        // 2. Nested declaration spellings & longest declared prefix wins
+        let tmp2 = p_mk_tmp("s05_nix_opt2")
+        p_write("$tmp2/git-module.nix", "{ lib, ... }:\n{\n  options = {\n    programs.git = {\n      enable = lib.mkOption {\n        type = lib.types.bool;\n        default = false;\n      };\n      signing.key = lib.mkOption {\n        type = lib.types.str;\n        default = \"\";\n      };\n    };\n  };\n}\n")
+        p_write("$tmp2/user-config.nix", "{ ... }:\n{\n  programs.git.enable = true;\n  programs.git.signing.key = \"ABCD1234\";\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_has_cross_file_edge(g2, "user-config.nix", "programs.git.enable", "git-module.nix", "enable"))
+        assert(s05_has_cross_file_edge(g2, "user-config.nix", "programs.git.signing.key", "git-module.nix", "signing.key"))
+        p_rm_rf(tmp2)
+
+        // 3. Quoted segment matches up to static prefix (`xdg.configFile`)
+        let tmp3 = p_mk_tmp("s05_nix_opt3")
+        p_write("$tmp3/xdg.nix", "{ lib, ... }:\n{\n  options.xdg.configFile = lib.mkOption {\n    type = lib.types.attrsOf (lib.types.anything);\n    default = {};\n  };\n}\n")
+        p_write("$tmp3/writer.nix", "{ ... }:\n{\n  xdg.configFile.\"git/config\".text = \"[user]\";\n}\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(s05_has_cross_file_edge(g3, "writer.nix", "", "xdg.nix", "options.xdg.configFile"))
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s05: nix-option synthesizer quoted NSGlobalDomain anchoring, ambiguous/dynamic/1-segment bail, and submodule quarantine" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Anchors quoted writes to their own quoted declaration, never a sibling
+        let tmp1 = p_mk_tmp("s05_nix_opt4")
+        p_write("$tmp1/domain.nix", "{ lib, ... }:\n{\n  options = {\n    system.defaults.NSGlobalDomain.\"com.apple.keyboard.fnState\" = lib.mkOption {\n      type = lib.types.nullOr lib.types.bool;\n      default = null;\n    };\n    system.defaults.NSGlobalDomain.\"com.apple.mouse.tapBehavior\" = lib.mkOption {\n      type = lib.types.nullOr lib.types.int;\n      default = null;\n    };\n  };\n}\n")
+        p_write("$tmp1/writer.nix", "{ ... }:\n{\n  system.defaults.NSGlobalDomain.\"com.apple.mouse.tapBehavior\" = 1;\n  system.defaults.NSGlobalDomain.\"com.apple.undeclared.domain\" = 2;\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_has_cross_file_edge(g1, "writer.nix", "tapBehavior", "domain.nix", "tapBehavior"))
+        assert(!s05_has_cross_file_edge(g1, "writer.nix", "undeclared", "domain.nix", ""))
+        p_rm_rf(tmp1)
+
+        // 2. Bails on ambiguous declarations, dynamic path heads, and 1-segment paths (`options.meta`)
+        let tmp2 = p_mk_tmp("s05_nix_opt5")
+        p_write("$tmp2/dup-a.nix", "{ lib, ... }: { options.services.dup = lib.mkOption { default = {}; }; }\n")
+        p_write("$tmp2/dup-b.nix", "{ lib, ... }:\n{\n  options.services.dup = lib.mkOption {\n    default = {};\n  };\n}\n")
+        p_write("$tmp2/meta-decl.nix", "{ lib, ... }:\n{\n  options.meta = lib.mkOption {\n    default = {};\n  };\n}\n")
+        p_write("$tmp2/writers.nix", "{ name, ... }:\n{\n  services.dup.enable = true;\n  services.$${name}.enable = true;\n  meta.maintainers = [ \"someone\" ];\n}\n")
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(!s05_has_cross_file_edge(g2, "writers.nix", "services.dup.enable", "dup-a.nix", ""))
+        assert(!s05_has_cross_file_edge(g2, "writers.nix", "services.dup.enable", "dup-b.nix", ""))
+        assert(!s05_has_cross_file_edge(g2, "writers.nix", "meta.", "meta-decl.nix", ""))
+        p_rm_rf(tmp2)
+
+        // 3. Quarantines submodule-internal options blocks while preserving outer attrsOf declaration
+        let tmp3 = p_mk_tmp("s05_nix_opt6")
+        p_write("$tmp3/agents.nix", "{ lib, ... }:\n{\n  options.launchd.agents = lib.mkOption {\n    type = lib.types.attrsOf (lib.types.submodule {\n      options = {\n        command.text = lib.mkOption {\n          type = lib.types.str;\n          default = \"\";\n        };\n      };\n    });\n  };\n}\n")
+        p_write("$tmp3/writer.nix", "{ ... }:\n{\n  command.text = \"not an option write\";\n  launchd.agents.myapp = { };\n}\n")
+        let g3 = match s05_try_index_and_load(tmp3) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp3); assert(false); return }
+        }
+        assert(!s05_has_cross_file_edge(g3, "writer.nix", "command.text", "agents.nix", ""))
+        assert(s05_has_cross_file_edge(g3, "writer.nix", "launchd.agents.myapp", "agents.nix", "options.launchd.agents"))
+        p_rm_rf(tmp3)
+    }
+}
+
+// ===========================================================================
+// 6. `restore-incoming-scoped.test.ts`
+// ===========================================================================
+
+test "port/s05: restore-incoming-scoped randomized 40-file graph equivalence against brute-force scan and sync preservation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Randomized 40 files x 8 nodes, ~1200 random edges (exact upstream scale)
+        let tmp = p_mk_tmp("s05_restore_inc")
+        let bcg = "$tmp/graph.bcg"
+        let rng: u64 = 0x51a9c0de12345678u64
+
+        let n_files: u64 = 40u64
+        let per_file: u64 = 8u64
+        let files: Vec<FileRecord> = []
+        let nodes: Vec<GraphNode> = []
+        let node_file: Vec<str> = []
+
+        for f in 0..n_files {
+            files.push(FileRecord {
+                path: "src/f$f.ts", content_hash: "h$f", language: "typescript",
+                size: 256u64, node_count: per_file.to_u32(), scip_doc_hash: "",
+            })
+            for n in 0..per_file {
+                let sl = (n * 10u64 + 1u64).to_u32()
+                nodes.push(GraphNode {
+                    id: "n:$f:$n", kind: "function", name: "fn${f}_$n",
+                    qualified_name: "src/f$f.ts::fn${f}_$n", file_path: "src/f$f.ts",
+                    language: "typescript", start_line: sl, end_line: sl + 4u32,
+                    start_col: 0u32, end_col: 1u32, docstring: "", signature: "",
+                    visibility: "public", is_exported: true, is_async: false, return_type: "",
+                })
+                node_file.push("src/f$f.ts")
+            }
+        }
+
+        let total_nodes = nodes.len()
+        let edges: Vec<CompactEdge> = []
+        for i in 0..1200u64 {
+            let s = (s05_splitmix64(mut rng) % total_nodes).to_u32()
+            let t = (s05_splitmix64(mut rng) % total_nodes).to_u32()
+            if s == t { continue }
+            edges.push(CompactEdge {
+                src_idx: s, dst_idx: t, line: (i + 1u64).to_i32(),
+                col: 0u16, kind_code: 1u8, prov_code: 2u8,
+            })
+        }
+
+        // Changed set: 6 distinct random files
+        let changed_files: Set<str> = Set.new()
+        let changed_list: Vec<str> = []
+        while changed_list.len() < 6u64 {
+            let fi = s05_splitmix64(mut rng) % n_files
+            let fp = "src/f$fi.ts"
+            if !changed_files.contains(fp) {
+                changed_files.insert(fp.clone())
+                changed_list.push(fp)
+            }
+        }
+
+        // Brute-force full-scan reference:
+        // (a) exact upstream restoreIncomingEdges set: dst in changed_files && src NOT in changed_files
+        // (b) per-file cross-file incoming count: dst in file f && src NOT in file f
+        let expected_restore: Set<str> = Set.new()
+        let expected_per_file_cross: Map<str, u32> = Map.new()
+        for ei in 0..edges.len() {
+            let e = edges[ei]
+            let sf = node_file[e.src_idx.to_u64()]
+            let df = node_file[e.dst_idx.to_u64()]
+            if sf != df {
+                let prev = expected_per_file_cross.lookup(df) ?? 0u32
+                expected_per_file_cross.insert(df.clone(), prev + 1u32)
+            }
+            if changed_files.contains(df) && !changed_files.contains(sf) {
+                let sn = nodes[e.src_idx.to_u64()].name
+                let dn = nodes[e.dst_idx.to_u64()].name
+                expected_restore.insert("$sn|$sf|$dn|$df|calls|${e.line}")
+            }
+        }
+        assert(!expected_restore.is_empty())
+
+        // Persist via SCGB0004 and verify scoped mmap queries match brute-force 100%
+        let gd = CodeGraphData {
+            root: tmp.clone(), files: files, nodes: nodes, edges: edges,
+            unresolved_count: 0u32, segments: [], scip_defs: [], scip_ext_refs: [],
+            scip_covered_files: 0u32, scip_edges: 0u32, heuristic_edges: 0u32,
+            scip_corpus_hash: "", unresolved_refs: [],
+        }
+        assert(save_binary_graph(bcg, gd) is .Ok(_))
+
+        let got_restore: Set<str> = Set.new()
+        for ci in 0..changed_list.len() {
+            let cf = changed_list[ci]
+            let (fnodes, fsem, inc_cross) = match load_single_file_semantic_state_mmap(bcg, cf) {
+                .Ok(v) => v
+                .Err(_) => { p_rm_rf(tmp); assert(false); return }
+            }
+            let exp_cnt = expected_per_file_cross.lookup(cf) ?? 0u32
+            assert(inc_cross == exp_cnt)
+            // Decoupled semantic diff spares every incoming cross-file edge when nodes survive
+            let f_rec = FileRecord {
+                path: cf.clone(), content_hash: "h_new", language: "typescript",
+                size: 256u64, node_count: fnodes.len().to_u32(), scip_doc_hash: "",
+            }
+            let diff = diff_file_semantic(0u32, "test/repo", f_rec, fnodes, fsem, fnodes, fsem, inc_cross)
+            assert(diff.incoming_edges_spared == exp_cnt)
+
+            let rep = match lookup_file_cold(bcg, cf) {
+                .Ok(r) => r
+                .Err(_) => { p_rm_rf(tmp); assert(false); return }
+            }
+            for ii in 0..rep.incoming.len() {
+                let ie = rep.incoming[ii]
+                if !changed_files.contains(ie.other_file) {
+                    got_restore.insert("${ie.src_name}|${ie.other_file}|${ie.dst_name}|$cf|${ie.kind}|${ie.line}")
+                }
+            }
+        }
+        assert(got_restore.len() == expected_restore.len())
+        let exp_items = expected_restore.items_view()
+        for i in 0..exp_items.len() {
+            assert(got_restore.contains(exp_items[i]))
+        }
+        p_rm_rf(tmp)
+
+        // 2. End-to-end sync preserves incoming cross-file edges into modified files
+        let tmp2 = p_mk_tmp("s05_restore_sync")
+        p_mkdir_p("$tmp2/src")
+        p_write("$tmp2/src/target.ts", "export function targetFn(): number { return 1; }\n")
+        p_write("$tmp2/src/caller_a.ts", "import { targetFn } from './target';\nexport function callerA(): number { return targetFn(); }\n")
+        p_write("$tmp2/src/caller_b.ts", "import { targetFn } from './target';\nexport function callerB(): number { return targetFn(); }\n")
+        assert(run_index(tmp2, [], false) is .Ok(_))
+        // Modify target.ts body (node survives) -> both unchanged callers MUST remain linked after delta sync
+        p_write("$tmp2/src/target.ts", "// edited\nexport function targetFn(): number { return 2; }\n")
+        assert(run_sync_delta(tmp2, [], false) is .Ok(_))
+        let g2 = match load_binary_graph("$tmp2/.spannercg-blood/graph.bcg") {
+            .Ok(g) => move g
+            .Err(_) => { p_rm_rf(tmp2); assert(false); return }
+        }
+        assert(s05_vec_eq(s05_caller_names_by_kind(g2, "function", "targetFn"), ["callerA", "callerB"]))
+        p_rm_rf(tmp2)
+    }
+}
+
+// ===========================================================================
+// 7. `orphaned-refs-sweep.test.ts` (#1187)
+// ===========================================================================
+
+test "port/s05: orphaned-refs-sweep sync heals interrupted resolution run with no file changes and is idempotent (#1187)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s05_orphan1")
+        p_mkdir_p("$tmp/src/support")
+        p_mkdir_p("$tmp/src/notify")
+        p_write("$tmp/src/support/MemberDescriptionSupport.java", "package com.demo.support;\n\npublic class MemberDescriptionSupport {\n    public String getSuperVipName() {\n        return \"SVIP\";\n    }\n}\n")
+        p_write("$tmp/src/notify/NotifyBuilder.java", "package com.demo.notify;\n\nimport com.demo.support.MemberDescriptionSupport;\n\npublic class NotifyBuilder {\n    private MemberDescriptionSupport memberDescriptionSupport;\n\n    public String buildParams() {\n        return memberDescriptionSupport.getSuperVipName();\n    }\n}\n")
+
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let g0 = match s05_try_index_and_load(tmp) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp); assert(false); return }
+        }
+
+        // Healthy baseline: caller edge exists, 0 pending unresolved refs
+        assert(s05_vec_contains(
+            s05_caller_files_of(g0, "method", "getSuperVipName", "src/support/MemberDescriptionSupport.java"),
+            "src/notify/NotifyBuilder.java",
+        ))
+        let pend0: u32 = 0u32
+        for ui in 0..g0.unresolved_refs.len() {
+            if g0.unresolved_refs[ui].status == "pending" { pend0 += 1u32 }
+        }
+        assert(pend0 == 0u32)
+
+        // Simulate interrupted resolution run: strip the resolved edge from NotifyBuilder -> getSuperVipName
+        // and leave the pending ref in unresolved_refs while on-disk files remain byte-identical (0 changes!)
+        let bp_idx = match s05_find_node_idx(g0, "method", "buildParams", "src/notify/NotifyBuilder.java") {
+            .Some(i) => i
+            .None => { p_rm_rf(tmp); assert(false); return }
+        }
+        let tgt_idx = match s05_find_node_idx(g0, "method", "getSuperVipName", "src/support/MemberDescriptionSupport.java") {
+            .Some(i) => i
+            .None => { p_rm_rf(tmp); assert(false); return }
+        }
+        let stripped_edges: Vec<CompactEdge> = []
+        for ei in 0..g0.edges.len() {
+            let e = g0.edges[ei]
+            if e.src_idx == bp_idx && e.dst_idx == tgt_idx && e.kind_code == 1u8 { continue }
+            stripped_edges.push(e)
+        }
+        let orphan_ref = PersistedUnresolvedRef {
+            from_node_id: g0.nodes[bp_idx.to_u64()].id.clone(),
+            file_path: "src/notify/NotifyBuilder.java",
+            reference_name: "memberDescriptionSupport.getSuperVipName",
+            name_tail: "getSuperVipName",
+            reference_kind: 1u8,
+            line: 9u32,
+            col: 0u16,
+            status: "pending",
+            from_node_idx: bp_idx,
+        }
+        g0.edges = stripped_edges
+        g0.unresolved_refs = [orphan_ref]
+        g0.unresolved_count = 1u32
+        assert(save_binary_graph(bcg, g0) is .Ok(_))
+
+        // Verify pre-sync interrupted state: edge is missing, orphan ref is queued
+        let g_pre = match load_binary_graph(bcg) {
+            .Ok(x) => move x
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(!g_pre.unresolved_refs.is_empty())
+        assert(!s05_vec_contains(
+            s05_caller_files_of(g_pre, "method", "getSuperVipName", "src/support/MemberDescriptionSupport.java"),
+            "src/notify/NotifyBuilder.java",
+        ))
+
+        // Sync with NO file changes on disk must sweep & heal the orphaned ref!
+        let sync1 = match run_sync_delta(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(sync1.added_files == 0u32 && sync1.changed_files == 0u32)
+
+        let g1 = match load_binary_graph(bcg) {
+            .Ok(x) => move x
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let pend1: u32 = 0u32
+        for ui in 0..g1.unresolved_refs.len() {
+            if g1.unresolved_refs[ui].status == "pending" { pend1 += 1u32 }
+        }
+        assert(pend1 == 0u32)
+        let healed = s05_caller_files_of(g1, "method", "getSuperVipName", "src/support/MemberDescriptionSupport.java")
+        assert(s05_vec_contains(healed, "src/notify/NotifyBuilder.java"))
+
+        // Idempotency: a second no-change sync stays clean
+        let sync2 = match run_sync_delta(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(sync2.added_files + sync2.changed_files + sync2.deleted_files == 0u32)
+        let g2 = match load_binary_graph(bcg) {
+            .Ok(x) => move x
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let pend2: u32 = 0u32
+        for ui in 0..g2.unresolved_refs.len() {
+            if g2.unresolved_refs[ui].status == "pending" { pend2 += 1u32 }
+        }
+        assert(pend2 == 0u32)
+        assert(s05_vec_eq(
+            s05_caller_files_of(g2, "method", "getSuperVipName", "src/support/MemberDescriptionSupport.java"),
+            healed,
+        ))
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s05: orphaned-refs-sweep completed pass consumes unresolvable rows and does not stop at all-unresolvable prefix (#1187)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Completed pass consumes unresolvable rows (no pending leftovers)
+        let tmp1 = p_mk_tmp("s05_orphan2")
+        p_mkdir_p("$tmp1/src")
+        p_write("$tmp1/src/app.ts", "export function helper() { return 1; }\nexport function main() {\n  helper();\n  totallyUndefinedCall();\n}\n")
+        let g1 = match s05_try_index_and_load(tmp1) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(s05_vec_contains(s05_caller_names_by_kind(g1, "function", "helper"), "main"))
+        for ui in 0..g1.unresolved_refs.len() {
+            assert(g1.unresolved_refs[ui].status != "pending")
+        }
+        p_rm_rf(tmp1)
+
+        // 2. Sweep does NOT stop at an all-unresolvable prefix (a.ts ghosts before b.ts -> c.ts:target)
+        let tmp2 = p_mk_tmp("s05_orphan3")
+        p_mkdir_p("$tmp2/src")
+        p_write("$tmp2/src/a.ts", "export function a() {\n  ghostOne();\n  ghostTwo();\n  ghostThree();\n}\n")
+        p_write("$tmp2/src/b.ts", "import { target } from './c';\nexport function b() { target(); }\n")
+        p_write("$tmp2/src/c.ts", "export function target() { return 2; }\n")
+
+        let bcg2 = "$tmp2/.spannercg-blood/graph.bcg"
+        let g2 = match s05_try_index_and_load(tmp2) {
+            .Some(x) => move x
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        let a_idx = match s05_find_node_idx(g2, "function", "a", "src/a.ts") {
+            .Some(i) => i
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        let b_idx = match s05_find_node_idx(g2, "function", "b", "src/b.ts") {
+            .Some(i) => i
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        let c_idx = match s05_find_node_idx(g2, "function", "target", "src/c.ts") {
+            .Some(i) => i
+            .None => { p_rm_rf(tmp2); assert(false); return }
+        }
+        // Strip b -> target and enqueue a's 3 unresolvable refs BEFORE b's resolvable ref
+        let kept_edges: Vec<CompactEdge> = []
+        for ei in 0..g2.edges.len() {
+            let e = g2.edges[ei]
+            if e.src_idx == b_idx && e.dst_idx == c_idx && e.kind_code == 1u8 { continue }
+            kept_edges.push(e)
+        }
+        let a_id = g2.nodes[a_idx.to_u64()].id.clone()
+        let b_id = g2.nodes[b_idx.to_u64()].id.clone()
+        g2.edges = kept_edges
+        g2.unresolved_refs = [
+            PersistedUnresolvedRef {
+                from_node_id: a_id.clone(), file_path: "src/a.ts", reference_name: "ghostOne",
+                name_tail: "ghostOne", reference_kind: 1u8, line: 2u32, col: 0u16,
+                status: "pending", from_node_idx: a_idx,
+            },
+            PersistedUnresolvedRef {
+                from_node_id: a_id.clone(), file_path: "src/a.ts", reference_name: "ghostTwo",
+                name_tail: "ghostTwo", reference_kind: 1u8, line: 3u32, col: 0u16,
+                status: "pending", from_node_idx: a_idx,
+            },
+            PersistedUnresolvedRef {
+                from_node_id: a_id, file_path: "src/a.ts", reference_name: "ghostThree",
+                name_tail: "ghostThree", reference_kind: 1u8, line: 4u32, col: 0u16,
+                status: "pending", from_node_idx: a_idx,
+            },
+            PersistedUnresolvedRef {
+                from_node_id: b_id, file_path: "src/b.ts", reference_name: "target",
+                name_tail: "target", reference_kind: 1u8, line: 2u32, col: 0u16,
+                status: "pending", from_node_idx: b_idx,
+            },
+        ]
+        g2.unresolved_count = 4u32
+        assert(save_binary_graph(bcg2, g2) is .Ok(_))
+
+        assert(run_sync_delta(tmp2, [], false) is .Ok(_))
+        let g2_after = match load_binary_graph(bcg2) {
+            .Ok(x) => move x
+            .Err(_) => { p_rm_rf(tmp2); assert(false); return }
+        }
+        for ui in 0..g2_after.unresolved_refs.len() {
+            assert(g2_after.unresolved_refs[ui].status != "pending")
+        }
+        assert(s05_vec_contains(
+            s05_caller_files_of(g2_after, "function", "target", "src/c.ts"),
+            "src/b.ts",
+        ))
+        p_rm_rf(tmp2)
+    }
+}

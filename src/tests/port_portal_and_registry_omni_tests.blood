@@ -1,0 +1,1987 @@
+/// Phase 1 TDD Test Port — Shard S11:
+/// All 5 Portal Test Suites + Core Pure/Local-Testable Behavioral Invariants from
+/// All 21 Omni / Registry / Sharding / BatchWrite / Multi-Repo / Cross-Repo Spanner Suites.
+///
+/// Upstream files covered (26 files):
+/// Portal (5):
+///   1. portal-metrics.test.ts
+///   2. portal-collect.test.ts
+///   3. portal-render.test.ts
+///   4. portal-code-search.test.ts
+///   5. portal-dashboard.test.ts
+/// Omni / Registry / BatchWrite / Cross-Repo (21):
+///   6. batchwrite-byte-cap-omni.test.ts
+///   7. batchwrite-recovery-omni.test.ts
+///   8. drop-repo-omni.test.ts
+///   9. spanner-shard-omni.test.ts
+///  10. stateless-writer-omni.test.ts
+///  11. stored-source-omni.test.ts
+///  12. registry-ledger-omni.test.ts
+///  13. registry-job-lifecycle-omni.test.ts
+///  14. registry-failure-matrix-omni.test.ts
+///  15. registry-drift-chain-omni.test.ts
+///  16. registry-data-plane-omni.test.ts
+///  17. registry-plumbing-omni.test.ts
+///  18. registry-chaos-omni.test.ts
+///  19. multi-repo-explore-omni.test.ts
+///  20. cli-cross-repo-omni.test.ts
+///  21. cross-repo-mcp-omni.test.ts
+///  22. cross-repo-failures-omni.test.ts
+///  23. scip-sync-omni.test.ts
+///  24. spanner-push-auto-omni.test.ts
+///  25. engineer-attach-omni.test.ts
+///  26. full-journey-omni.test.ts
+namespace spannercg_blood
+
+// ===========================================================================
+// Shared Shard S11 Helpers (`priv fn s11_*`)
+// ===========================================================================
+
+priv fn s11_repo(
+    repo_id: str,
+    status: str,
+    files: u32,
+    nodes: u32,
+    edges: u32,
+    scip: u32,
+    indexed_at: i64,
+    hb: i64,
+    unres: u32,
+) -> FleetRepoRecord {
+    FleetRepoRecord {
+        shard_id: repo_shard_id(repo_id, FLEET_DEFAULT_SHARDS),
+        repo_id: repo_id.clone(),
+        head_sha: "abcdef1234567890",
+        languages: "typescript,python",
+        files_count: files,
+        nodes_count: nodes,
+        edges_count: edges,
+        scip_covered: scip,
+        writer_epoch: 1u32,
+        status: status.clone(),
+        indexed_at_ms: indexed_at,
+        last_heartbeat_ms: hb,
+        unresolved_refs: unres,
+    }
+}
+
+priv fn s11_node_exists(nodes: Vec<GraphNode>, name: str) -> bool {
+    for i in 0..nodes.len() {
+        if nodes[i].name == name { return true }
+    }
+    false
+}
+
+priv fn s11_hit_exists(hits: Vec<SearchHit>, name: str) -> bool {
+    for i in 0..hits.len() {
+        if hits[i].name == name { return true }
+    }
+    false
+}
+
+priv fn s11_hop_exists(hops: Vec<HopHit>, name: str) -> bool {
+    for i in 0..hops.len() {
+        if hops[i].name == name { return true }
+    }
+    false
+}
+
+priv fn s11_has_edge(gd: CodeGraphData, src_name: str, dst_name: str, kind_code: u8) -> bool {
+    let nn = gd.nodes.len()
+    for i in 0..gd.edges.len() {
+        let e = gd.edges[i]
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si < nn && di < nn && e.kind_code == kind_code {
+            if gd.nodes[si].name == src_name && gd.nodes[di].name == dst_name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn s11_encode_bw_response(indexes: Vec<u32>, packed: bool, code: u32, msg: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    if !indexes.is_empty() {
+        if packed {
+            let p = std.bytes.Bytes.with_capacity(indexes.len() * 2u64)
+            for i in 0..indexes.len() {
+                pb_push_varint(mut p, indexes[i].to_u64())
+            }
+            pb_push_bytes(mut b, 1u32, p.view_of())
+        } else {
+            for i in 0..indexes.len() {
+                pb_push_tag(mut b, 1u32, 0u8)
+                pb_push_varint(mut b, indexes[i].to_u64())
+            }
+        }
+    }
+    if code != 0u32 || !msg.is_empty() {
+        let st = std.bytes.Bytes.with_capacity(msg.len() + 8u64)
+        if code != 0u32 {
+            pb_push_tag(mut st, 1u32, 0u8)
+            pb_push_varint(mut st, code.to_u64())
+        }
+        if !msg.is_empty() {
+            let mb: [u8] = msg
+            pb_push_bytes(mut st, 2u32, mb)
+        }
+        pb_push_bytes(mut b, 2u32, st.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn s11_make_scip_doc(rel_path: str, occs: Vec<ScipOccurrence>) -> ScipDocument {
+    ScipDocument {
+        relative_path: rel_path.clone(),
+        occurrences: occs.clone(),
+        symbols: [],
+        doc_hash: "",
+    }
+}
+
+@overflow(wrap) priv fn s11_next_rand(mut state: u32) -> u32 {
+    state = (state * 1664525u32) + 1013904223u32
+    state
+}
+
+priv fn s11_count_phased_rows(frames: Vec<Vec<u8>>) -> (u32, u64) {
+    let total_groups: u32 = 0u32
+    let total_rows: u64 = 0u64
+    for i in 0..frames.len() {
+        let fv = frames[i].view_of()
+        let payload = if fv.len() >= 5u64 { fv[5..fv.len()] } else { fv }
+        match decode_batch_write_request_counts(payload) {
+            .Ok((g, r)) => {
+                total_groups += g
+                total_rows += r
+            }
+            .Err(_) => assert(false)
+        }
+    }
+    (total_groups, total_rows)
+}
+
+priv fn s11_is_claimed(o: LedgerClaimOutcome, expected_ep: u64) -> bool {
+    match o {
+        .Claimed(ep, _) => ep == expected_ep
+        _ => false
+    }
+}
+
+priv fn s11_is_rejected(o: LedgerClaimOutcome, expected_reason: str) -> bool {
+    match o {
+        .Rejected(reason) => reason == expected_reason
+        _ => false
+    }
+}
+
+// ===========================================================================
+// PART 1: ALL 5 PORTAL TEST SUITES
+// ===========================================================================
+
+// 1. portal-metrics.test.ts
+test "port/s11: portal-metrics derive_repo_status 6-state machine, exact thresholds & zero-safe pct" {
+    let now: i64 = 1_760_000_000_000i64
+    assert(PORTAL_HEARTBEAT_STALE_MS == 90_000i64)
+    assert(PORTAL_STALE_AGE_MS == 1_209_600_000i64)
+
+    // Never indexed (no files, no indexed_at_ms)
+    let r_never = s11_repo("acme/never", "healthy", 0u32, 0u32, 0u32, 0u32, 0i64, 0i64, 0u32)
+    assert(derive_repo_status(r_never, now) == "never")
+
+    // Live indexing with fresh heartbeat (5s ago) and exact boundary (90s ago -> still indexing)
+    let r_idx_fresh = s11_repo("acme/idx", "indexing", 0u32, 0u32, 0u32, 0u32, 0i64, now - 5_000i64, 0u32)
+    assert(derive_repo_status(r_idx_fresh, now) == "indexing")
+    let r_idx_edge = s11_repo("acme/idx-edge", "indexing", 0u32, 0u32, 0u32, 0u32, 0i64, now - PORTAL_HEARTBEAT_STALE_MS, 0u32)
+    assert(derive_repo_status(r_idx_edge, now) == "indexing")
+
+    // Live indexing with expired heartbeat (90s + 1ms ago -> wedged)
+    let r_wedged = s11_repo("acme/wedged", "indexing", 0u32, 0u32, 0u32, 0u32, 0i64, now - PORTAL_HEARTBEAT_STALE_MS - 1i64, 0u32)
+    assert(derive_repo_status(r_wedged, now) == "wedged")
+
+    // Failed most-recent job overrides recent indexed_at_ms
+    let r_failed = s11_repo("acme/failed", "failed", 100u32, 500u32, 900u32, 50u32, now - 1_000i64, 0i64, 10u32)
+    assert(derive_repo_status(r_failed, now) == "failed")
+
+    // Committed + recent -> healthy; exact 14d boundary -> healthy; 14d + 1ms -> stale
+    let r_healthy = s11_repo("acme/ok", "healthy", 4u32, 20u32, 40u32, 3u32, now - 1_000i64, 0i64, 0u32)
+    assert(derive_repo_status(r_healthy, now) == "healthy")
+    let r_stale_edge = s11_repo("acme/edge", "healthy", 4u32, 20u32, 40u32, 3u32, now - PORTAL_STALE_AGE_MS, 0i64, 0u32)
+    assert(derive_repo_status(r_stale_edge, now) == "healthy")
+    let r_stale = s11_repo("acme/stale", "healthy", 4u32, 20u32, 40u32, 3u32, now - PORTAL_STALE_AGE_MS - 1i64, 0i64, 0u32)
+    assert(derive_repo_status(r_stale, now) == "stale")
+    let r_stale_flag = s11_repo("acme/stale2", "stale", 4u32, 20u32, 40u32, 3u32, now - 1_000i64, 0i64, 0u32)
+    assert(derive_repo_status(r_stale_flag, now) == "stale")
+
+    // Explicit `status == "never"` with unindexed timestamp must also classify as never
+    let r_never_status = s11_repo("acme/never2", "never", 0u32, 0u32, 0u32, 0u32, 0i64, 0i64, 0u32)
+    assert(derive_repo_status(r_never_status, now) == "never")
+
+    // Zero-denominator safe SCIP coverage percentage (3/4 = 75%, 0/10 = 0%, 5/0 = 0% without div-by-zero)
+    let s75 = compute_portal_summary([s11_repo("acme/a", "healthy", 4u32, 10u32, 20u32, 3u32, now - 100i64, 0i64, 0u32)], now)
+    assert(s75.scip_coverage_pct == 75u32)
+    let s0 = compute_portal_summary([s11_repo("acme/b", "healthy", 10u32, 10u32, 20u32, 0u32, now - 100i64, 0i64, 0u32)], now)
+    assert(s0.scip_coverage_pct == 0u32)
+    let s_zero_den = compute_portal_summary([s11_repo("acme/c", "healthy", 0u32, 0u32, 0u32, 5u32, now - 100i64, 0i64, 0u32)], now)
+    assert(s_zero_den.scip_coverage_pct == 0u32)
+}
+
+// 2. portal-collect.test.ts
+test "port/s11: portal-collect summary rollup, SCIP coverage, degraded repo & text status" {
+    let now: i64 = 1_787_313_600_000i64 // 2026-08-21T12:00:00Z
+    let hour: i64 = 3_600_000i64
+
+    // Single healthy repo with realistic scale + unresolved refs
+    let r_app = s11_repo("acme/app", "healthy", 200u32, 1000u32, 3000u32, 124u32, now - hour, 0i64, 100u32)
+    let sum1 = compute_portal_summary([r_app], now)
+    assert(sum1.total_repos == 1u32)
+    assert(sum1.healthy == 1u32)
+    assert(sum1.total_files == 200u64)
+    assert(sum1.total_nodes == 1000u64)
+    assert(sum1.total_edges == 3000u64)
+    assert(sum1.total_scip_covered == 124u64)
+    assert(sum1.total_unresolved == 100u64)
+    assert(sum1.scip_coverage_pct == 62u32)
+
+    // Multi-repo instance rollup (2 healthy repos -> exact sums)
+    let ra = s11_repo("acme/a", "healthy", 200u32, 1000u32, 3000u32, 124u32, now - hour, 0i64, 50u32)
+    let rb = s11_repo("acme/b", "healthy", 200u32, 1000u32, 3000u32, 124u32, now - hour, 0i64, 50u32)
+    let sum2 = compute_portal_summary([ra, rb], now)
+    assert(sum2.total_repos == 2u32)
+    assert(sum2.healthy == 2u32)
+    assert(sum2.total_nodes == 2000u64)
+    assert(sum2.total_edges == 6000u64)
+    assert(sum2.total_unresolved == 100u64)
+
+    // Graceful degradation when graph DB is unreachable (committed job -> indexed_at_ms > 0, zero scale)
+    let r_degraded = s11_repo("acme/degraded", "healthy", 0u32, 0u32, 0u32, 0u32, now - hour, 0i64, 0u32)
+    assert(derive_repo_status(r_degraded, now) == "healthy")
+    let sum_deg = compute_portal_summary([r_degraded], now)
+    assert(sum_deg.healthy == 1u32 && sum_deg.total_nodes == 0u64 && sum_deg.scip_coverage_pct == 0u32)
+
+    // Full 6-status mixed fleet rollup + text status formatter
+    let fleet: Vec<FleetRepoRecord> = [
+        s11_repo("acme/ok", "healthy", 100u32, 500u32, 1500u32, 80u32, now - hour, 0i64, 12u32),
+        s11_repo("acme/idx", "indexing", 10u32, 50u32, 80u32, 0u32, now - hour, now - 10_000i64, 0u32),
+        s11_repo("acme/wdg", "indexing", 10u32, 50u32, 80u32, 0u32, now - hour, now - 300_000i64, 0u32),
+        s11_repo("acme/old", "healthy", 20u32, 100u32, 200u32, 10u32, now - PORTAL_STALE_AGE_MS - hour, 0i64, 0u32),
+        s11_repo("acme/bad", "failed", 10u32, 40u32, 60u32, 0u32, now - hour, 0i64, 0u32),
+        s11_repo("acme/new", "healthy", 0u32, 0u32, 0u32, 0u32, 0i64, 0i64, 0u32),
+    ]
+    let sum_all = compute_portal_summary(fleet, now)
+    assert(sum_all.total_repos == 6u32)
+    assert(sum_all.healthy == 1u32 && sum_all.indexing == 1u32 && sum_all.wedged == 1u32)
+    assert(sum_all.stale == 1u32 && sum_all.failed == 1u32 && sum_all.never == 1u32)
+
+    let txt = format_portal_text_status(sum_all, fleet, now)
+    assert(txt.contains("SpannerCG Fleet Status (6 repos)"))
+    assert(txt.contains("healthy=1 indexing=1 stale=1 failed=1 wedged=1 never=1"))
+    assert(txt.contains("acme/ok [healthy]"))
+    assert(txt.contains("acme/wdg [wedged]"))
+    assert(txt.contains("acme/new [never]"))
+}
+
+// 3a. portal-render.test.ts (HTML structure, metrics & XSS escaping)
+test "port/s11: portal-render HTML structure, metrics & XSS escaping" {
+    let now: i64 = 1_787_313_600_000i64
+    let r = s11_repo("acme/app", "healthy", 678u32, 12345u32, 30000u32, 491u32, now - 3_600_000i64, 0i64, 100u32)
+    let repos: Vec<FleetRepoRecord> = [r]
+    let sum = compute_portal_summary(repos, now)
+    let html = render_portal_html(sum, repos, now)
+
+    assert(html.contains("<!doctype html>"))
+    assert(html.contains("acme/app"))
+    assert(html.contains("healthy"))
+    assert(html.contains("678"))
+    assert(html.contains("12345"))
+    assert(html.contains("30000"))
+    assert(html.contains("72%"))
+
+    // XSS prevention: untrusted repo_id with script and attribute breakouts MUST be HTML-escaped
+    let xss1 = s11_repo("<script>alert(1)</script>", "healthy", 10u32, 20u32, 30u32, 5u32, now - 1_000i64, 0i64, 0u32)
+    let xss2 = s11_repo("\"><img src=x onerror=alert(2)>", "healthy", 10u32, 20u32, 30u32, 5u32, now - 1_000i64, 0i64, 0u32)
+    let xss_repos: Vec<FleetRepoRecord> = [xss1, xss2]
+    let xss_html = render_portal_html(compute_portal_summary(xss_repos, now), xss_repos, now)
+
+    assert(!xss_html.contains("<script>alert(1)</script>"))
+    assert(xss_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+    assert(!xss_html.contains("<img src=x onerror"))
+    assert(xss_html.contains("&quot;&gt;&lt;img src=x onerror=alert(2)&gt;"))
+}
+
+// 3b. portal-render.test.ts (upstream brand, unconditional light palette & empty-state parity)
+test "port/s11: portal-render brand, unconditional light palette & empty-state copy" {
+    let now: i64 = 1_787_313_600_000i64
+    let r = s11_repo("acme/app", "healthy", 678u32, 12345u32, 30000u32, 491u32, now - 3_600_000i64, 0i64, 100u32)
+    let repos: Vec<FleetRepoRecord> = [r]
+    let html = render_portal_html(compute_portal_summary(repos, now), repos, now)
+
+    // Upstream portal-render.test.ts invariants: Spanner<b>CG</b> brand, unconditional light palette
+    assert(html.contains("Spanner<b>CG</b>"))
+    assert(!html.contains("prefers-color-scheme"))
+    assert(!html.contains("data-theme=\"dark\""))
+    assert(html.contains("--bg:#f6f7f9"))
+
+    // Empty state when the instance has no repos
+    let empty_repos: Vec<FleetRepoRecord> = []
+    let empty_html = render_portal_html(compute_portal_summary(empty_repos, now), empty_repos, now)
+    assert(empty_html.contains("No repositories indexed on this instance yet"))
+    assert(empty_html.contains("spannercg index"))
+}
+
+// 4a. portal-code-search.test.ts (symbol search, near-miss, unknown, excerpt & file viewer)
+test "port/s11: portal-code-search symbol search, case-insensitive near-miss, unknown, excerpt & file lookup" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s11_psearch")
+    p_mkdir_p("$tmp/src")
+    p_write(
+        "$tmp/src/dict.ts",
+        "/* dict */\nexport function dictFind(d: number): number {\n  return probe(d);\n}\nexport function probe(d: number): number {\n  return d + 1;\n}\nexport function other(): number {\n  return dictFind(0);\n}\n",
+    )
+    p_write(
+        "$tmp/src/hash.ts",
+        "export function dictFindByHash(h: number): number {\n  return h;\n}\n",
+    )
+    p_write(
+        "$tmp/src/server.ts",
+        "import { dictFind } from './dict';\nexport function handleGet(k: number): number {\n  return dictFind(k);\n}\n",
+    )
+    p_write(
+        "$tmp/src/acl.ts",
+        "import { dictFind } from './dict';\nexport function aclCheck(k: number): number {\n  return dictFind(k);\n}\n",
+    )
+
+    assert(run_index(tmp, [], false) is .Ok(_))
+    let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+    // Exact symbol lookup ranks exact match first
+    match query_cold_mmap(bcg, "dictFind", "", 10u64) {
+        .Ok((hits, _)) => {
+            assert(!hits.is_empty())
+            assert(hits[0].name == "dictFind")
+            assert(hits[0].file_path == "src/dict.ts")
+            assert(hits[0].kind == "function")
+        }
+        .Err(_) => assert(false)
+    }
+
+    // Case-insensitive near-miss query ("dictfind" -> resolves dictFind)
+    match query_cold_mmap(bcg, "dictfind", "", 10u64) {
+        .Ok((hits, _)) => {
+            assert(s11_hit_exists(hits, "dictFind"))
+        }
+        .Err(_) => assert(false)
+    }
+
+    // Unknown symbol reports empty list (not an error)
+    match query_cold_mmap(bcg, "totallyNopeSymbol999", "", 10u64) {
+        .Ok((hits, _)) => assert(hits.is_empty())
+        .Err(_) => assert(false)
+    }
+
+    // Source excerpt shows numbered lines and clamps cleanly at file edge
+    let excerpt = read_source_excerpt(tmp, "src/dict.ts", 2u32, 10u32)
+    assert(excerpt.contains("2\texport function dictFind"))
+    assert(excerpt.contains("9\t  return dictFind(0);"))
+    let clamped = read_source_excerpt(tmp, "src/hash.ts", 1u32, 50u32)
+    assert(clamped.contains("1\texport function dictFindByHash"))
+    assert(read_source_excerpt(tmp, "src/missing.ts", 1u32, 10u32) == "")
+
+    // File viewer lookup returns symbols + incoming edges; missing file returns Err
+    match lookup_file_cold(bcg, "src/dict.ts") {
+        .Ok(rep) => {
+            assert(rep.path == "src/dict.ts")
+            assert(rep.symbols.len() >= 3u64)
+            assert(rep.incoming.len() >= 2u64)
+        }
+        .Err(_) => assert(false)
+    }
+    assert(lookup_file_cold(bcg, "src/missing.ts") is .Err(_))
+
+    p_rm_rf(tmp)
+    }
+}
+
+// 4b. portal-code-search.test.ts (caller graph, recursion, type refs & twin-implementation union)
+test "port/s11: portal-code-search caller graph, recursion, type refs & twin-implementation defs" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s11_pgraph")
+    p_mkdir_p("$tmp/src")
+    p_mkdir_p("$tmp/deps/libvalkey/src")
+
+    p_write(
+        "$tmp/src/dict.ts",
+        "export interface Robj { tag: string; }\nexport function dictFind(n: number): number {\n  if (n <= 0) return 0;\n  return dictFind(n - 1);\n}\nexport function dictReplace(x: number): number {\n  return x + 1;\n}\n",
+    )
+    p_write(
+        "$tmp/src/server.ts",
+        "import { dictFind, dictReplace } from './dict';\nimport type { Robj } from './dict';\nexport function handleGet(n: number): number {\n  return dictFind(n) + dictFind(n + 1);\n}\nexport function aclCheck(n: number): number {\n  return dictFind(n);\n}\nexport function srvCaller(x: number): number {\n  return dictReplace(x);\n}\nexport function makeObj(): Robj {\n  return { tag: 'ok' };\n}\n",
+    )
+    p_write(
+        "$tmp/deps/libvalkey/src/dict.ts",
+        "export function dictReplace(x: number): number {\n  return x + 2;\n}\n",
+    )
+    p_write(
+        "$tmp/deps/libvalkey/src/lib.ts",
+        "import { dictReplace } from './dict';\nexport function libCaller(x: number): number {\n  return dictReplace(x);\n}\n",
+    )
+
+    assert(run_index(tmp, [], false) is .Ok(_))
+    let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+    // Callers of dictFind include both handleGet and aclCheck
+    match traverse_call_edges_cold(bcg, "dictFind", "incoming", 1u32, 20u64) {
+        .Ok(hops) => {
+            assert(s11_hop_exists(hops, "handleGet"))
+            assert(s11_hop_exists(hops, "aclCheck"))
+        }
+        .Err(_) => assert(false)
+    }
+
+    // Impact analysis on dictFind reports server.ts callers
+    match compute_impact_cold(bcg, "dictFind", 2u32) {
+        .Ok(imp) => {
+            assert(imp.target_name == "dictFind")
+            assert(imp.total_impacted_nodes >= 2u32)
+        }
+        .Err(_) => assert(false)
+    }
+
+    // Unknown symbol returns plain Err
+    assert(traverse_call_edges_cold(bcg, "nopeSymbol", "incoming", 1u32, 10u64) is .Err(_))
+
+    // Twin-implementation trap: BOTH src/dict.ts and deps/libvalkey/src/dict.ts definitions exist
+    match load_binary_graph(bcg) {
+        .Ok(gd) => {
+            let ig = build_indexed_graph(move gd)
+            let repl_hits = search_symbols(ig, "dictReplace", "function", 10u64)
+            let saw_own = false
+            let saw_vendored = false
+            for i in 0..repl_hits.len() {
+                if repl_hits[i].file_path == "src/dict.ts" { saw_own = true }
+                if repl_hits[i].file_path == "deps/libvalkey/src/dict.ts" { saw_vendored = true }
+            }
+            assert(saw_own && saw_vendored)
+
+            // Type symbol refs: Robj is referenced by makeObj
+            match resolve_symbol_index(ig, "Robj") {
+                .Some(robj_idx) => {
+                    let refs = traverse_bfs(ig, robj_idx, "incoming", 1u32, false, 20u64)
+                    assert(s11_hop_exists(refs, "makeObj"))
+                }
+                .None => assert(false)
+            }
+        }
+        .Err(_) => assert(false)
+    }
+
+    p_rm_rf(tmp)
+    }
+}
+
+// 5. portal-dashboard.test.ts
+test "port/s11: portal-dashboard route query params, JSON API payloads & local BCG wiring" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // Query parameter parsing for dashboard endpoints (/api/search, /api/suggest, /api/file, /api/graph)
+    assert(parse_query_param("/api/search?repo=valkey&q=dictFind&offset=10", "repo") == "valkey")
+    assert(parse_query_param("/api/search?repo=valkey&q=dictFind&offset=10", "q") == "dictFind")
+    assert(parse_query_param("/api/search?repo=valkey&q=dictFind&offset=10", "offset") == "10")
+    assert(parse_query_param("/api/search?q=hello%20world+ok", "q") == "hello world ok")
+    assert(parse_query_param("/api/file?repo=valkey&path=src/dict.ts&q=dictFind", "path") == "src/dict.ts")
+    assert(parse_query_param("/api/status", "q") == "")
+    assert(parse_query_param("/api/search?repo=valkey", "q") == "")
+
+    // End-to-end local BCG -> PortalSummary / FleetRepoRecord / Search / File / Impact JSON serialization
+    let tmp = p_mk_tmp("s11_pdash")
+    p_mkdir_p("$tmp/src")
+    p_write("$tmp/src/dict.ts", "export function dictFind(k: string): number { return k.length; }\n")
+    p_write("$tmp/src/server.ts", "import { dictFind } from './dict';\nexport function lookupCommand(c: string): number { return dictFind(c); }\n")
+    assert(run_index(tmp, [], false) is .Ok(_))
+    let bcg = "$tmp/.spannercg-blood/graph.bcg"
+    let now: i64 = 1_787_313_600_000i64
+
+    match status_cold(bcg) {
+        .Ok(h) => {
+            assert(h.n_files == 2u32)
+            assert(h.n_nodes >= 2u32)
+            let repos: Vec<FleetRepoRecord> = [
+                FleetRepoRecord {
+                    shard_id: 0u32,
+                    repo_id: "valkey",
+                    head_sha: "local",
+                    languages: "typescript",
+                    files_count: h.n_files,
+                    nodes_count: h.n_nodes,
+                    edges_count: h.n_edges,
+                    scip_covered: h.scip_covered_files,
+                    writer_epoch: 1u32,
+                    status: "healthy",
+                    indexed_at_ms: now,
+                },
+            ]
+            let sum = compute_portal_summary(repos, now)
+            let sum_json = std.json.encode(sum)
+            assert(sum_json.contains("\"total_repos\":1"))
+            assert(sum_json.contains("\"healthy\":1"))
+            let repos_json = std.json.encode(repos)
+            assert(repos_json.contains("\"repo_id\":\"valkey\""))
+        }
+        .Err(_) => assert(false)
+    }
+
+    match query_cold_mmap(bcg, "dictFind", "", 20u64) {
+        .Ok((hits, _)) => {
+            let enc = std.json.encode(hits)
+            assert(enc.contains("dictFind"))
+        }
+        .Err(_) => assert(false)
+    }
+    match lookup_file_cold(bcg, "src/dict.ts") {
+        .Ok(rep) => assert(std.json.encode(rep).contains("dictFind"))
+        .Err(_) => assert(false)
+    }
+    match compute_impact_cold(bcg, "dictFind", 2u32) {
+        .Ok(imp) => assert(std.json.encode(imp).contains("lookupCommand"))
+        .Err(_) => assert(false)
+    }
+    // Missing BCG degrades cleanly to Err (never panics)
+    assert(status_cold("$tmp/does-not-exist.bcg") is .Err(_))
+
+    p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// PART 2: CORE INVARIANTS FROM ALL 21 OMNI / REGISTRY / CROSS-REPO SUITES
+// ===========================================================================
+
+// 6. batchwrite-byte-cap-omni.test.ts
+test "port/s11: batchwrite-byte-cap starved 4KiB floor vs 32MiB default budget conserve content and wire rows" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s11_bcap")
+    // 6 files with multi-KB doc comments + callers (exact upstream shape)
+    let pad_b = std.bytes.Bytes.with_capacity(2800u64)
+    for _ in 0..400u64 { pad_b.push_str("wordpad ") }
+    let pad = (bytes_into_str_opt(move pad_b) ?? "")
+
+    for i in 0..6u32 {
+        let src = "/** $pad */\nexport function fn$i(x: number): number {\n  return x + $i;\n}\nexport function call$i(x: number): number {\n  return fn$i(x);\n}\n"
+        p_write("$tmp/mod$i.ts", src)
+    }
+    assert(run_index(tmp, [], false) is .Ok(_))
+
+    // Compare starved byte cap (10B -> clamps to 4KiB floor) vs default 32MiB budget in plan_delta_mutations
+    let paths: Vec<str> = ["mod0.ts", "mod1.ts", "mod2.ts", "mod3.ts", "mod4.ts", "mod5.ts"]
+    let nc: Vec<u32> = [20u32, 20u32, 20u32, 20u32, 20u32, 20u32]
+    let ec: Vec<u32> = [30u32, 30u32, 30u32, 30u32, 30u32, 30u32]
+    let sc: Vec<u32> = [40u32, 40u32, 40u32, 40u32, 40u32, 40u32]
+
+    let plan_starved = plan_delta_mutations(
+        paths, nc, ec, sc, [], [], [], 0u32, 120u32, 180u32, 4000u32, 1000u32, 4096u64,
+    )
+    let plan_default = plan_delta_mutations(
+        paths, nc, ec, sc, [], [], [], 0u32, 120u32, 180u32, 4000u32, 1000u32, SPANNER_DEFAULT_RPC_BYTES,
+    )
+
+    // Framing changes ONLY chunking, NEVER total content
+    assert(plan_starved.total_mutations == plan_default.total_mutations)
+    assert(plan_starved.rpc_chunks > plan_default.rpc_chunks)
+    assert(plan_starved.mutation_groups > plan_default.mutation_groups)
+
+    let sum_f_a: u32 = 0u32; let sum_n_a: u32 = 0u32; let sum_e_a: u32 = 0u32; let sum_s_a: u32 = 0u32
+    for i in 0..plan_starved.groups.len() {
+        let g = plan_starved.groups[i]
+        assert(g.idempotent)
+        assert(g.est_bytes <= 4096u64)
+        sum_f_a += g.file_mutations
+        sum_n_a += g.node_mutations
+        sum_e_a += g.edge_mutations
+        sum_s_a += g.segment_mutations
+    }
+    let sum_f_b: u32 = 0u32; let sum_n_b: u32 = 0u32; let sum_e_b: u32 = 0u32; let sum_s_b: u32 = 0u32
+    for i in 0..plan_default.groups.len() {
+        let g = plan_default.groups[i]
+        assert(g.idempotent)
+        sum_f_b += g.file_mutations
+        sum_n_b += g.node_mutations
+        sum_e_b += g.edge_mutations
+        sum_s_b += g.segment_mutations
+    }
+    assert(sum_f_a == sum_f_b && sum_n_a == sum_n_b && sum_e_a == sum_e_b && sum_s_a == sum_s_b)
+
+    // Wire-level BatchWrite framing invariance on real indexed CodeGraphData:
+    // tiny group cap (2 rows/group) vs default (500 rows/group) encode IDENTICAL total rows!
+    match load_binary_graph("$tmp/.spannercg-blood/graph.bcg") {
+        .Ok(gd) => {
+            let sess = "projects/p/instances/i/databases/d/sessions/s"
+            let w_tiny = encode_graph_batch_write_parallel(sess, "acme/bcap", 0u32, gd, 2u32, 1_760_000_000_000i64)
+            let w_def = encode_graph_batch_write_parallel(sess, "acme/bcap", 0u32, gd, 500u32, 1_760_000_000_000i64)
+            let (g1_a, r1_a) = s11_count_phased_rows(w_tiny.phase1_base_frames)
+            let (g2_a, r2_a) = s11_count_phased_rows(w_tiny.phase2_edge_frames)
+            let (g1_b, r1_b) = s11_count_phased_rows(w_def.phase1_base_frames)
+            let (g2_b, r2_b) = s11_count_phased_rows(w_def.phase2_edge_frames)
+            assert(r1_a > 0u64 && r2_a > 0u64)
+            assert(r1_a == r1_b)
+            assert(r2_a == r2_b)
+            assert(g1_a + g2_a >= g1_b + g2_b)
+        }
+        .Err(_) => assert(false)
+    }
+
+    p_rm_rf(tmp)
+    }
+}
+
+// 7. batchwrite-recovery-omni.test.ts
+test "port/s11: batchwrite-recovery replay idempotency, subset retry, tight-cap split & takeover planned_heal" {
+    // (1) Wire BatchWriteResponse decode (packed + unpacked) wired into BatchRetryTracker
+    let tr = BatchRetryTracker.new(["svc.go#0", "svc.go#1", "svc.go#2", "svc.go#3"])
+    let resp_ok = s11_encode_bw_response([0u32, 2u32], true, 0u32, "")
+    let (idxs1, code1, msg1) = decode_batch_write_response(resp_ok.view_of())
+    assert(idxs1 == [0u32, 2u32] && code1 == 0u32 && msg1 == "")
+    tr.record_response(idxs1, code1, msg1)
+    assert(tr.pending_keys() == ["svc.go#1", "svc.go#3"])
+    assert(!tr.has_permanent_error())
+
+    // Transient ABORTED (10) on unpacked index 1 keeps group pending without permanent error
+    let resp_abort = s11_encode_bw_response([1u32], false, 10u32, "Transaction aborted")
+    let (idxs2, code2, msg2) = decode_batch_write_response(resp_abort.view_of())
+    assert(idxs2 == [1u32] && code2 == 10u32)
+    tr.record_response(idxs2, code2, msg2)
+    assert(!tr.has_permanent_error())
+
+    // Advance attempt remaps remaining [svc.go#1, svc.go#3] to relative [0, 1]
+    tr.advance_attempt()
+    tr.record_response([0u32, 1u32], 0u32, "")
+    assert(tr.all_committed())
+    assert(tr.pending_keys().is_empty())
+
+    // Transport-drop messages are transient; oversized RESOURCE_EXHAUSTED (code 8) is NOT
+    assert(is_transient_transport_message("HTTP/2 RST_STREAM received"))
+    assert(is_transient_transport_message("GOAWAY from proxy"))
+    assert(is_transient_transport_message("ECONNRESET by peer"))
+    assert(is_transient_transport_message("unexpected EOF on stream"))
+    assert(!is_retryable_batch_write_status(8u32, "Received message larger than max (120MB)"))
+
+    // Permanent FAILED_PRECONDITION (code 9) records exact failing key diagnostic
+    let tr_perm = BatchRetryTracker.new(["ok.go", "orphan-ref-uuid"])
+    tr_perm.record_response([0u32], 0u32, "")
+    let resp_perm = s11_encode_bw_response([1u32], false, 9u32, "Parent row missing")
+    let (pi, pc, pm) = decode_batch_write_response(resp_perm.view_of())
+    tr_perm.record_response(pi, pc, pm)
+    assert(tr_perm.has_permanent_error())
+    let diag = tr_perm.permanent_diagnostic()
+    assert(diag.contains("code=9") && diag.contains("orphan-ref-uuid"))
+
+    // (2) F4(b) tight group-mod cap (=100) splits a large generated file cleanly and conserves all mutations
+    let split_plan = plan_delta_mutations(
+        ["generated.ts"], [15u32], [10u32], [280u32], [], [], [], 0u32, 15u32, 10u32, 100u32, 1000u32, SPANNER_DEFAULT_RPC_BYTES,
+    )
+    assert(split_plan.mutation_groups >= 4u32)
+    let total_m: u32 = 0u32
+    for i in 0..split_plan.groups.len() {
+        assert(split_plan.groups[i].total_mutations <= 100u32)
+        assert(split_plan.groups[i].idempotent)
+        total_m += split_plan.groups[i].total_mutations
+    }
+    assert(total_m == 1u32 + 15u32 + 10u32 + 280u32)
+
+    // (3) Takeover plannedHeal captures predecessor's planned files (a.ts) for successor healing
+    let row = ledger_repo_new("org/heal-edges", false)
+    let c1 = ledger_claim(mut row, "pred-1", "sha-1", false, 1000u64, 5000u64, ["a.ts"])
+    assert(s11_is_claimed(c1, 1u64))
+    assert(ledger_heartbeat(mut row, "pred-1", 1u64, 1500u64))
+    // Lease expires (> 5000ms later); successor claims for c.ts and receives planned_heal = ["a.ts"]
+    let c2 = ledger_claim(mut row, "succ-2", "sha-2", false, 7000u64, 5000u64, ["c.ts"])
+    match c2 {
+        .Claimed(ep, heal) => {
+            assert(ep == 2u64)
+            assert(heal == ["a.ts"])
+        }
+        _ => assert(false)
+    }
+}
+
+// 8. drop-repo-omni.test.ts
+test "port/s11: drop-repo config preservation, live-writer block vs terminal unblock & neighbor isolation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s11_drop")
+
+    // Committed identity + exclude config carries zero cloud coordinates before & after round-trip
+    p_write("$tmp/spannercg.json", "{\"repoId\":\"acme/serviceA\",\"exclude\":[\"**/testData/\"]}\n")
+    let cfg = load_project_config(tmp)
+    assert(cfg.repo_id == "acme/serviceA")
+    assert(cfg.exclude == ["**/testData/"])
+    assert(cfg.spanner_project == "" && cfg.spanner_instance == "" && cfg.spanner_database == "")
+
+    // Live writer blocks; terminal FAILED or DONE clears the block
+    let row = ledger_repo_new("acme/serviceB", false)
+    assert(s11_is_claimed(ledger_claim(mut row, "live-1", "bbbb", false, 1000u64, 60_000u64, ["b/f0.ts"]), 1u64))
+    assert(ledger_heartbeat(mut row, "live-1", 1u64, 2000u64))
+    assert(row.active_job_id == "live-1")
+    assert(s11_is_rejected(ledger_claim(mut row, "drop-check", "cccc", false, 3000u64, 60_000u64, []), "writer-active"))
+    assert(ledger_finish(mut row, "live-1", 1u64, false, 4000u64))
+    assert(row.active_job_id == "")
+    assert(s11_is_claimed(ledger_claim(mut row, "post-drop", "dddd", false, 5000u64, 60_000u64, []), 2u64))
+
+    // Neighbor isolation in multi-tenant fleet.db: clearing serviceA leaves serviceB intact
+    let (_, h_a) = scip_norm_hash256("scip-ts npm svcA 1.0 a/sym0().")
+    let (_, h_b) = scip_norm_hash256("scip-ts npm svcB 1.0 b/sym0().")
+    let sh_a = repo_shard_id("acme/serviceA", FLEET_DEFAULT_SHARDS)
+    let sh_b = repo_shard_id("acme/serviceB", FLEET_DEFAULT_SHARDS)
+    let fleet = FleetData {
+        num_shards: FLEET_DEFAULT_SHARDS,
+        repos: [
+            s11_repo("acme/serviceA", "healthy", 3u32, 6u32, 3u32, 3u32, 1000i64, 0i64, 0u32),
+            s11_repo("acme/serviceB", "healthy", 3u32, 6u32, 3u32, 3u32, 1000i64, 0i64, 0u32),
+        ],
+        defs: [
+            FleetDefRecord { repo_idx: 0u32, file_path: "a/f0.ts", symbol_norm: "scip-ts npm svcA . a/sym0().", symbol_hash: h_a, node_id: "n0", kind: "function" },
+            FleetDefRecord { repo_idx: 1u32, file_path: "b/f0.ts", symbol_norm: "scip-ts npm svcB . b/sym0().", symbol_hash: h_b, node_id: "n1", kind: "function" },
+        ],
+        refs: [
+            FleetRefRecord { repo_idx: 0u32, file_path: "a/f1.ts", symbol_norm: "scip-ts npm svcA . a/sym0().", symbol_hash: h_a, edge_kind: "calls", node_id: "r0", occ_count: 2u32, first_line: 4i32 },
+            FleetRefRecord { repo_idx: 1u32, file_path: "b/f1.ts", symbol_norm: "scip-ts npm svcB . b/sym0().", symbol_hash: h_b, edge_kind: "calls", node_id: "r1", occ_count: 2u32, first_line: 4i32 },
+        ],
+    }
+    let fdb = "$tmp/fleet.db"
+    assert(save_fleet_sqlite(fdb, fleet) is .Ok(true))
+
+    // Purge serviceA's defs & refs via delta; verify serviceB's defs & refs are untouched
+    let purged_a = FleetRepoRecord {
+        shard_id: sh_a, repo_id: "acme/serviceA", head_sha: "", languages: "",
+        files_count: 0u32, nodes_count: 0u32, edges_count: 0u32, scip_covered: 0u32,
+        writer_epoch: 2u32, status: "never",
+    }
+    assert(apply_fleet_repo_delta(fdb, purged_a, [], []) is .Ok(true))
+
+    let db_res: Result<bsqlite.Database, bsqlite.Error> = try { bsqlite.Database.open_rw_trusted(fdb)? }
+    match db_res {
+        .Ok(db) => {
+            let check_res: Result<(i64, i64), bsqlite.Error> = try {
+                let ra = db.query_params(
+                    "SELECT COUNT(*) FROM symbol_defs WHERE shard_id = ? AND repo_id = ?",
+                    [bsqlite.OwnedVal.Int(sh_a.to_i64()), bsqlite.OwnedVal.Text(std.bytes.of_str("acme/serviceA"))],
+                )?
+                let rb = db.query_params(
+                    "SELECT COUNT(*) FROM symbol_defs WHERE shard_id = ? AND repo_id = ?",
+                    [bsqlite.OwnedVal.Int(sh_b.to_i64()), bsqlite.OwnedVal.Text(std.bytes.of_str("acme/serviceB"))],
+                )?
+                let ca = match ra.rows[0].vals[0] { bsqlite.OwnedVal.Int(v) => v, _ => -1i64 }
+                let cb = match rb.rows[0].vals[0] { bsqlite.OwnedVal.Int(v) => v, _ => -1i64 }
+                (ca, cb)
+            }
+            bsqlite.Database.close(move db)
+            match check_res {
+                .Ok((ca, cb)) => assert(ca == 0i64 && cb == 1i64)
+                .Err(_) => assert(false)
+            }
+        }
+        .Err(_) => assert(false)
+    }
+
+    p_rm_rf(tmp)
+    }
+}
+
+// 9. spanner-shard-omni.test.ts
+test "port/s11: spanner-shard deterministic disjoint partition, uniform BLAKE3 split & incremental rename" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s11_shard")
+    let shards: u32 = 3u32
+    let counts: Vec<u32> = [0u32, 0u32, 0u32]
+    for i in 0..9u32 {
+        let p = "a$i.ts"
+        let sh = repo_shard_id(p, shards)
+        assert(sh < shards)
+        assert(repo_shard_id(p, shards) == sh) // deterministic
+        counts[sh.to_u64()] += 1u32
+        let src = if i + 1u32 < 9u32 {
+            let nxt = i + 1u32
+            "import { f$nxt } from './a$nxt';\nexport function f$i(): string {\n  return f$nxt();\n}\n"
+        } else {
+            "export function f$i(): string {\n  return 'end';\n}\n"
+        }
+        p_write("$tmp/$p", src)
+    }
+    assert(counts[0] + counts[1] + counts[2] == 9u32)
+
+    // Uniform BLAKE3 shard distribution & strict single-shard RPC batches across 500 sequential repos
+    let repo_ids: Vec<str> = Vec.with_capacity<str>(500u64)
+    let muts: Vec<u32> = Vec.with_capacity<u32>(500u64)
+    let bsz: Vec<u64> = Vec.with_capacity<u64>(500u64)
+    for i in 0..500u32 {
+        repo_ids.push("acme/service-$i")
+        muts.push(20u32)
+        bsz.push(2048u64)
+    }
+    let srep = analyze_fleet_shards(repo_ids, 32u32)
+    assert(srep.total_repos == 500u32 && srep.num_shards == 32u32 && srep.min_per_shard > 0u32)
+    assert(srep.max_over_mean_x100 < 220u32)
+
+    let batches = plan_fleet_tenant_batches(repo_ids, muts, bsz, 32u32, 10u32, 16_384u64)
+    let seen: Set<str> = Set.new()
+    for bi in 0..batches.len() {
+        let bt = batches[bi]
+        assert(bt.repo_ids.len() <= 10u64)
+        assert(bt.est_bytes <= 16_384u64)
+        for ri in 0..bt.repo_ids.len() {
+            let rid = bt.repo_ids[ri]
+            assert(repo_shard_id(rid, 32u32) == bt.shard_id)
+            assert(!seen.contains(rid))
+            seen.insert(rid.clone())
+        }
+    }
+    assert(seen.len() == 500u64)
+
+    // Incremental rename f4 -> f4renamed on the 9-file chain converges cleanly
+    assert(run_index(tmp, [], false) is .Ok(_))
+    p_write("$tmp/a4.ts", "import { f5 } from './a5';\nexport function f4renamed(): string {\n  return f5();\n}\n")
+    p_write("$tmp/a3.ts", "import { f4renamed } from './a4';\nexport function f3(): string {\n  return f4renamed();\n}\n")
+    assert(run_sync_delta(tmp, [], false) is .Ok(_))
+
+    let bcg = "$tmp/.spannercg-blood/graph.bcg"
+    match query_cold_mmap(bcg, "f4renamed", "", 5u64) {
+        .Ok((hits, _)) => assert(s11_hit_exists(hits, "f4renamed"))
+        .Err(_) => assert(false)
+    }
+    match query_cold_mmap(bcg, "f4", "", 5u64) {
+        .Ok((hits, _)) => assert(!s11_hit_exists(hits, "f4"))
+        .Err(_) => assert(false)
+    }
+
+    p_rm_rf(tmp)
+    }
+}
+
+// 10a. stateless-writer-omni.test.ts (derivation-aware fingerprints & artifact-only refresh)
+test "port/s11: stateless-writer derivation-aware push fingerprints & artifact-only refresh diff" {
+    let fa_v1 = FileRecord { path: "a.ts", content_hash: "hash-a", language: "typescript", size: 60u64, node_count: 2u32, scip_doc_hash: "scip-a-v1" }
+    let fb_v1 = FileRecord { path: "b.ts", content_hash: "hash-b", language: "typescript", size: 80u64, node_count: 2u32, scip_doc_hash: "scip-b-v1" }
+
+    let fp_a1 = compute_file_fingerprint(fa_v1, 1u32)
+    let fp_b1 = compute_file_fingerprint(fb_v1, 2u32)
+    assert(fp_a1.len() == 64u64)
+
+    // Unchanged remote vs local -> 0 pushed, 2 unchanged
+    let remote: Map<str, str> = Map.new()
+    remote.insert("a.ts", fp_a1.clone())
+    remote.insert("b.ts", fp_b1.clone())
+    let local1: Map<str, str> = Map.new()
+    local1.insert("a.ts", fp_a1.clone())
+    local1.insert("b.ts", fp_b1.clone())
+    let d1 = compute_push_diff(local1, remote)
+    assert(d1.to_push.is_empty() && d1.to_delete.is_empty() && d1.unchanged.len() == 2u64)
+
+    // Artifact-only refresh: byte-identical source content_hash, ONLY scip_doc_hash changes on a.ts!
+    let fa_v2 = FileRecord { path: "a.ts", content_hash: "hash-a", language: "typescript", size: 60u64, node_count: 2u32, scip_doc_hash: "scip-a-v2" }
+    let fp_a2 = compute_file_fingerprint(fa_v2, 1u32)
+    assert(fp_a2 != fp_a1)
+
+    let local2: Map<str, str> = Map.new()
+    local2.insert("a.ts", fp_a2)
+    local2.insert("b.ts", fp_b1.clone())
+    let d2 = compute_push_diff(local2, remote)
+    assert(d2.to_push == ["a.ts"])
+    assert(d2.unchanged == ["b.ts"])
+    assert(d2.to_delete.is_empty())
+
+    // Edge-count change or extractor_version bump also invalidates fingerprint
+    assert(compute_file_fingerprint(fa_v1, 2u32) != fp_a1)
+    let fa_ext = FileRecord { path: "a.ts", content_hash: "hash-a", language: "typescript", size: 60u64, node_count: 2u32, scip_doc_hash: "scip-a-v1", extractor_version: 26u32 }
+    assert(compute_file_fingerprint(fa_ext, 1u32) != fp_a1)
+}
+
+// 10b. stateless-writer-omni.test.ts (Level-2 incremental sync matches fresh golden oracle + supertype touch)
+test "port/s11: stateless-writer level-2 incremental sync matches golden oracle (reattach, retry, removal & supertype)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // Part A: reattach b->a after line shift, resolve parked futureFn when d.ts appears, delete c.ts
+    let dir = p_mk_tmp("s11_l2_inc")
+    let ref_dir = p_mk_tmp("s11_l2_ref")
+    let a_v1 = "export function greet(): string {\n  return 'hi';\n}\n"
+    let b_src = "import { greet } from './a';\nexport function hello(): string {\n  futureFn();\n  return greet();\n}\n"
+    let c_src = "export function gone(): number { return 1; }\n"
+    let a_v2 = "// v2\nexport function greet(): string {\n  return 'hi';\n}\n"
+    let d_src = "export function futureFn(): void { }\n"
+
+    p_write("$dir/a.ts", a_v1)
+    p_write("$dir/b.ts", b_src)
+    p_write("$dir/c.ts", c_src)
+    assert(run_index(dir, [], false) is .Ok(_))
+
+    // Mutate: shift a.ts, add d.ts, remove c.ts (b.ts NEVER touched!)
+    p_write("$dir/a.ts", a_v2)
+    p_write("$dir/d.ts", d_src)
+    let _ = fs_remove_quiet("$dir/c.ts")
+    assert(run_sync_delta(dir, [], false) is .Ok(_))
+
+    // Golden oracle: fresh index of the exact final tree
+    p_write("$ref_dir/a.ts", a_v2)
+    p_write("$ref_dir/b.ts", b_src)
+    p_write("$ref_dir/d.ts", d_src)
+    assert(run_index(ref_dir, [], false) is .Ok(_))
+
+    match load_binary_graph("$dir/.spannercg-blood/graph.bcg") {
+        .Ok(g_inc) => {
+            match load_binary_graph("$ref_dir/.spannercg-blood/graph.bcg") {
+                .Ok(g_ref) => {
+                    assert(g_inc.files.len() == g_ref.files.len())
+                    assert(g_inc.files.len() == 3u64)
+                    assert(!s11_node_exists(g_inc.nodes, "gone"))
+                    assert(s11_has_edge(g_inc, "hello", "greet", edge_kind_code("calls")))
+                    assert(s11_has_edge(g_inc, "hello", "futureFn", edge_kind_code("calls")))
+                    assert(s11_has_edge(g_ref, "hello", "greet", edge_kind_code("calls")))
+                    assert(s11_has_edge(g_ref, "hello", "futureFn", edge_kind_code("calls")))
+                }
+                .Err(_) => assert(false)
+            }
+        }
+        .Err(_) => assert(false)
+    }
+
+    // Part B: supertype touch pulls implementer family cleanly
+    let fam_dir = p_mk_tmp("s11_l2_fam")
+    p_write("$fam_dir/iface.ts", "export interface Handler { handle(x: number): number; }\nexport function base(x: number): number { return x + 1; }\n")
+    p_write("$fam_dir/impl1.ts", "import type { Handler } from './iface';\nimport { base } from './iface';\nexport class SvcOne implements Handler {\n  handle(x: number): number { return base(x) + 1; }\n}\n")
+    p_write("$fam_dir/impl2.ts", "import type { Handler } from './iface';\nimport { base } from './iface';\nexport class SvcTwo implements Handler {\n  handle(x: number): number { return base(x) + 2; }\n}\n")
+    assert(run_index(fam_dir, [], false) is .Ok(_))
+
+    // Touch ONLY iface.ts
+    p_write("$fam_dir/iface.ts", "// v2\nexport interface Handler { handle(x: number): number; }\nexport function base(x: number): number { return x + 1; }\n")
+    assert(run_sync_delta(fam_dir, [], false) is .Ok(_))
+
+    match load_binary_graph("$fam_dir/.spannercg-blood/graph.bcg") {
+        .Ok(gf) => {
+            assert(s11_has_edge(gf, "SvcOne", "Handler", edge_kind_code("implements")))
+            assert(s11_has_edge(gf, "SvcTwo", "Handler", edge_kind_code("implements")))
+            assert(s11_has_edge(gf, "handle", "base", edge_kind_code("calls")))
+        }
+        .Err(_) => assert(false)
+    }
+
+    p_rm_rf(dir)
+    p_rm_rf(ref_dir)
+    p_rm_rf(fam_dir)
+    }
+}
+
+// 11. stored-source-omni.test.ts
+test "port/s11: stored-source identity-only config, source_content default vs stored & checkout-free explore" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s11_stsrc")
+    let lib_src = "export function fetchUser(id: string): string {\n  return decorate(id);\n}\nexport function decorate(s: string): string {\n  return validate(s) + '!';\n}\nexport function validate(s: string): string {\n  return s.trim();\n}\n"
+    p_write("$tmp/lib.ts", lib_src)
+    p_write("$tmp/spannercg.json", "{\"repoId\":\"acme/storesrc\"}\n")
+
+    assert(run_index(tmp, [], false) is .Ok(_))
+
+    // Committed spannercg.json carries ONLY identity (coordinates never written to repo)
+    let cfg = load_project_config(tmp)
+    assert(cfg.repo_id == "acme/storesrc")
+    assert(cfg.spanner_project == "" && cfg.spanner_instance == "" && cfg.spanner_database == "")
+
+    // Default FileRecord keeps source_content empty (symbols-only default)
+    let f_def = FileRecord { path: "lib.ts", content_hash: "h", language: "typescript", size: 10u64, node_count: 3u32, scip_doc_hash: "" }
+    assert(f_def.source_content == "")
+    let f_opt = FileRecord { path: "lib.ts", content_hash: "h", language: "typescript", size: 10u64, node_count: 3u32, scip_doc_hash: "", source_content: lib_src.clone() }
+    assert(f_opt.source_content == lib_src)
+
+    // Excerpt reads exact stored lines and returns empty for missing file
+    let ex = read_source_excerpt(tmp, "lib.ts", 1u32, 10u32)
+    assert(ex.contains("fetchUser") && ex.contains("decorate") && ex.contains("validate"))
+    assert(read_source_excerpt(tmp, "does-not-exist.ts", 1u32, 10u32) == "")
+
+    // Checkout-free explore (empty root -> no disk reads) still answers symbol & call graph cleanly
+    let bcg = "$tmp/.spannercg-blood/graph.bcg"
+    match explore_cold_mmap(bcg, "", "fetchUser") {
+        .Ok(.Some(out)) => {
+            assert(out.contains("fetchUser"))
+            assert(out.contains("decorate"))
+        }
+        _ => assert(false)
+    }
+
+    p_rm_rf(tmp)
+    }
+}
+
+// 12a. registry-ledger-omni.test.ts (full state machine steps a-j)
+test "port/s11: registry-ledger full state machine (a)-(j): claim, exclusion, adoption, takeover+heal, fence & FAILED" {
+    let ttl: u64 = 5_000u64
+    let row = ledger_repo_new("square/okhttp", false)
+
+    // (a) First claim wins with epoch 1
+    match ledger_claim(mut row, "job-1", "sha-1", true, 1_000u64, ttl, ["x.ts", "y.ts"]) {
+        .Claimed(ep, heal) => assert(ep == 1u64 && heal.is_empty())
+        _ => assert(false)
+    }
+
+    // (b) Second claimant with different ID refused while fresh
+    assert(s11_is_rejected(ledger_claim(mut row, "job-other", "sha-1", true, 2_000u64, ttl, []), "writer-active"))
+
+    // (c) Adoption: re-claiming with the SAME pre-generated ID adopts own ambiguous commit
+    match ledger_claim(mut row, "job-1", "sha-1", true, 2_500u64, ttl, ["x.ts", "y.ts"]) {
+        .Adopted(ep) => assert(ep == 1u64)
+        _ => assert(false)
+    }
+
+    // (d) Owner heartbeats into Running
+    assert(ledger_heartbeat(mut row, "job-1", 1u64, 3_000u64))
+
+    // (e) Heartbeat goes stale (> TTL) -> new claimant takes over, abandons job-1, receives plannedHeal
+    match ledger_claim(mut row, "job-2", "sha-2", true, 9_500u64, ttl, ["z.ts"]) {
+        .Claimed(ep, heal) => {
+            assert(ep == 2u64)
+            assert(heal == ["x.ts", "y.ts"])
+        }
+        _ => assert(false)
+    }
+    assert(row.jobs[0].state == LedgerJobState.Abandoned)
+
+    // (f) Zombie (job-1, epoch 1) self-fences: every predicated write bounces
+    assert(!ledger_heartbeat(mut row, "job-1", 1u64, 9_600u64))
+    assert(!ledger_finish(mut row, "job-1", 1u64, true, 9_700u64))
+    assert(!ledger_finish(mut row, "job-1", 1u64, false, 9_800u64))
+
+    // (g) Successor commits DONE -> head_sha advances, active_job_id clears
+    assert(ledger_heartbeat(mut row, "job-2", 2u64, 9_900u64))
+    assert(ledger_finish(mut row, "job-2", 2u64, true, 10_000u64))
+    assert(row.head_sha == "sha-2")
+    assert(row.active_job_id == "")
+    assert(row.jobs[1].state == LedgerJobState.Done)
+
+    // (h) artifact_required=true refuses artifact-less jobs
+    let req_row = ledger_repo_new("square/okhttp-strict", true)
+    assert(s11_is_rejected(ledger_claim(mut req_row, "job-no-art", "sha-3", false, 1_000u64, ttl, []), "artifact-required"))
+    assert(s11_is_claimed(ledger_claim(mut req_row, "job-with-art", "sha-3", true, 1_000u64, ttl, []), 1u64))
+
+    // (i) FAILED persists state, preserves previous head_sha, and frees repo immediately (never blocks)
+    assert(s11_is_claimed(ledger_claim(mut row, "job-3", "sha-3", true, 11_000u64, ttl, []), 3u64))
+    assert(ledger_finish(mut row, "job-3", 3u64, false, 11_500u64))
+    assert(row.jobs[2].state == LedgerJobState.Failed)
+    assert(row.head_sha == "sha-2") // unchanged on failure
+    assert(row.active_job_id == "")
+    assert(s11_is_claimed(ledger_claim(mut row, "job-4", "sha-3", true, 11_600u64, ttl, []), 4u64))
+
+    // (j) HeartbeatRunner TTL/2 liveness fence
+    assert(assert_live_heartbeat(10_000i64, 12_000i64, 5_000i64) is .Ok(_))
+    assert(assert_live_heartbeat(10_000i64, 12_500i64, 5_000i64) is .Err(_))
+}
+
+// 12b. registry-ledger-omni.test.ts (step g/h: first artifact-carrying DONE self-configures artifact_policy -> required)
+test "port/s11: registry-ledger first artifact-carrying DONE self-configures artifact_required" {
+    let row = ledger_repo_new("square/okhttp-auto-policy", false)
+    assert(!row.artifact_required)
+    assert(s11_is_claimed(ledger_claim(mut row, "job-1", "sha-1", true, 1_000u64, 5_000u64, []), 1u64))
+    assert(ledger_finish(mut row, "job-1", 1u64, true, 2_000u64))
+    // Upstream invariant: first artifact-carrying DONE flips artifact_policy -> required
+    assert(row.artifact_required)
+    assert(s11_is_rejected(ledger_claim(mut row, "job-2", "sha-2", false, 3_000u64, 5_000u64, []), "artifact-required"))
+}
+
+// 13. registry-job-lifecycle-omni.test.ts
+test "port/s11: registry-job-lifecycle stage gating, convergent no-op push, exclusion & git origin slug" {
+    // Stage-gated commit check: ONLY PUSH_REGISTRY + live epoch can commit DONE
+    assert(can_commit_registry_job("PUSH_REGISTRY", true))
+    assert(!can_commit_registry_job("PENDING", true))
+    assert(!can_commit_registry_job("PUSH_GRAPH", true))
+    assert(!can_commit_registry_job("DONE", true))
+    assert(!can_commit_registry_job("PUSH_REGISTRY", false))
+
+    // Git remote origin URL -> canonical org/repo slug
+    assert(parse_git_origin_slug("git@github.com:acme/lifecycle.git") == .Some("acme/lifecycle"))
+    assert(parse_git_origin_slug("https://github.com/acme/lifecycle.git") == .Some("acme/lifecycle"))
+    assert(parse_git_origin_slug("https://github.com/acme/lifecycle") == .Some("acme/lifecycle"))
+    assert(parse_git_origin_slug("") == .None)
+
+    // Live-job exclusion -> fail blocker -> next push converges
+    let row = ledger_repo_new("acme/lifecycle", false)
+    assert(s11_is_claimed(ledger_claim(mut row, "first", "head-1", false, 1_000u64, 60_000u64, ["a.ts"]), 1u64))
+    assert(ledger_finish(mut row, "first", 1u64, true, 2_000u64))
+    assert(row.head_sha == "head-1")
+
+    // Blocker holds active claim -> rival refused
+    assert(s11_is_claimed(ledger_claim(mut row, "blocker", "head-1", false, 3_000u64, 60_000u64, []), 2u64))
+    assert(s11_is_rejected(ledger_claim(mut row, "rival", "head-1", false, 4_000u64, 60_000u64, []), "writer-active"))
+    assert(ledger_finish(mut row, "blocker", 2u64, false, 5_000u64))
+    assert(s11_is_claimed(ledger_claim(mut row, "third", "head-1", false, 6_000u64, 60_000u64, []), 3u64))
+    assert(ledger_finish(mut row, "third", 3u64, true, 7_000u64))
+    assert(row.writer_epoch == 3u64 && row.active_job_id == "")
+}
+
+// 14. registry-failure-matrix-omni.test.ts
+test "port/s11: registry-failure-matrix F1/F6/F7/F9 takeover & zombie fence, #37 SCIP guard & Spanner DDL" {
+    let ttl: u64 = 4_000u64
+
+    // F1/F14: dies right after claim -> immediate rival refused -> post-TTL takeover heals
+    let row = ledger_repo_new("acme/matrix", false)
+    assert(s11_is_claimed(ledger_claim(mut row, "f1-crash", "sha-1", false, 1_000u64, ttl, ["m0.ts", "m1.ts", "m2.ts"]), 1u64))
+    assert(s11_is_rejected(ledger_claim(mut row, "f1-early", "sha-1", false, 2_000u64, ttl, []), "writer-active"))
+    match ledger_claim(mut row, "f1-heal", "sha-1", false, 6_000u64, ttl, []) {
+        .Claimed(ep, heal) => assert(ep == 2u64 && heal == ["m0.ts", "m1.ts", "m2.ts"])
+        _ => assert(false)
+    }
+    assert(ledger_finish(mut row, "f1-heal", 2u64, true, 6_500u64))
+
+    // F6: SIGSTOP zombie — wakes after successor commits DONE -> every write rejected, head_sha untouched
+    assert(s11_is_claimed(ledger_claim(mut row, "f6-zombie", "sha-z", false, 10_000u64, ttl, ["m1.ts"]), 3u64))
+    assert(ledger_heartbeat(mut row, "f6-zombie", 3u64, 10_500u64))
+    assert(s11_is_claimed(ledger_claim(mut row, "f6-succ", "sha-s", false, 16_000u64, ttl, ["m1.ts"]), 4u64))
+    assert(ledger_finish(mut row, "f6-succ", 4u64, true, 16_500u64))
+    assert(!ledger_heartbeat(mut row, "f6-zombie", 3u64, 17_000u64))
+    assert(!ledger_finish(mut row, "f6-zombie", 3u64, true, 17_100u64))
+    assert(row.head_sha == "sha-s")
+
+    // F9: repeated FAILED pattern is queryable in row.jobs and never blocks healing run
+    assert(s11_is_claimed(ledger_claim(mut row, "f9-a", "sha-9", false, 20_000u64, ttl, []), 5u64))
+    assert(ledger_finish(mut row, "f9-a", 5u64, false, 20_100u64))
+    assert(s11_is_claimed(ledger_claim(mut row, "f9-b", "sha-9", false, 20_200u64, ttl, []), 6u64))
+    assert(ledger_finish(mut row, "f9-b", 6u64, false, 20_300u64))
+    let failed_cnt: u32 = 0u32
+    for i in 0..row.jobs.len() {
+        if row.jobs[i].state == LedgerJobState.Failed { failed_cnt += 1u32 }
+    }
+    assert(failed_cnt == 2u32)
+    assert(s11_is_claimed(ledger_claim(mut row, "f9-heal", "sha-9", false, 20_400u64, ttl, []), 7u64))
+    assert(ledger_finish(mut row, "f9-heal", 7u64, true, 20_500u64))
+    assert(row.head_sha == "sha-9")
+
+    // #37 / #37b / #37c: SCIP downgrade guard
+    assert(check_scip_downgrade_guard(true, false, false) is .Err(_))
+    assert(check_scip_downgrade_guard(true, false, true) is .Ok(_))
+    assert(check_scip_downgrade_guard(true, true, false) is .Ok(_))
+    assert(check_scip_downgrade_guard(false, false, false) is .Ok(_))
+
+    // Spanner DDL includes interleaved edges ON DELETE CASCADE
+    let ddl = spanner_codegraph_ddl()
+    assert(ddl.len() == 4u64)
+    let has_interleave = false
+    for i in 0..ddl.len() {
+        if ddl[i].contains("INTERLEAVE IN PARENT nodes ON DELETE CASCADE") { has_interleave = true }
+    }
+    assert(has_interleave)
+}
+
+// 15. registry-drift-chain-omni.test.ts
+test "port/s11: registry-drift-chain 5-hop drift (add, comment, shift+remove, rename, modify) matches golden oracle" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let dir = p_mk_tmp("s11_drift")
+    let ref_dir = p_mk_tmp("s11_drift_ref")
+    let scip_path = "$dir/index.scip"
+
+    let sym_a = "scip-x npm t 1 `a.ts`/alpha()."
+    let sym_b = "scip-x npm t 1 `b.ts`/beta()."
+    let sym_c = "scip-x npm t 1 `c.ts`/gamma()."
+    let sym_core = "scip-x npm t 1 `core.ts`/beta()."
+
+    // Hop 0: a.ts + b.ts
+    p_write("$dir/a.ts", "export function alpha(): number {\n  return 1;\n}\n")
+    p_write("$dir/b.ts", "import { alpha } from './a';\nexport function beta(): number {\n  return alpha();\n}\n")
+    let _ = fs_write_bytes_quiet(scip_path, encode_scip_index([
+        s11_make_scip_doc("a.ts", [ScipOccurrence { line: 0i32, symbol: sym_a.clone(), roles: 1u32 }]),
+        s11_make_scip_doc("b.ts", [
+            ScipOccurrence { line: 1i32, symbol: sym_b.clone(), roles: 1u32 },
+            ScipOccurrence { line: 2i32, symbol: sym_a.clone(), roles: 0u32 },
+        ]),
+    ]))
+    assert(run_index(dir, [scip_path.clone()], false) is .Ok(_))
+
+    // Hop 1: add c.ts calling beta
+    p_write("$dir/c.ts", "import { beta } from './b';\nexport function gamma(): number {\n  return beta();\n}\n")
+    let _ = fs_write_bytes_quiet(scip_path, encode_scip_index([
+        s11_make_scip_doc("a.ts", [ScipOccurrence { line: 0i32, symbol: sym_a.clone(), roles: 1u32 }]),
+        s11_make_scip_doc("b.ts", [
+            ScipOccurrence { line: 1i32, symbol: sym_b.clone(), roles: 1u32 },
+            ScipOccurrence { line: 2i32, symbol: sym_a.clone(), roles: 0u32 },
+        ]),
+        s11_make_scip_doc("c.ts", [
+            ScipOccurrence { line: 1i32, symbol: sym_c, roles: 1u32 },
+            ScipOccurrence { line: 2i32, symbol: sym_b.clone(), roles: 0u32 },
+        ]),
+    ]))
+    assert(run_sync_delta(dir, [scip_path.clone()], false) is .Ok(_))
+
+    // Hop 2: comment-only touch of a.ts (ABI early-cutoff confirms zero ABI change!)
+    let a_before = extract_file_source("a.ts", "typescript", b"export function alpha(): number {\n  return 1;\n}\n")
+    let a_comment = extract_file_source("a.ts", "typescript", b"export function alpha(): number {\n  return 1;\n}\n// weekly note\n")
+    let cutoff = check_abi_early_cutoff(a_before.nodes, a_before.imports, a_comment.nodes, a_comment.imports)
+    assert(!cutoff.abi_changed && cutoff.downstream_recheck_skipped)
+
+    p_write("$dir/a.ts", "export function alpha(): number {\n  return 1;\n}\n// weekly note\n")
+    assert(run_sync_delta(dir, [scip_path.clone()], false) is .Ok(_))
+
+    // Hop 3: shift alpha +3 lines, remove c.ts -> semantic diff proves 0 nodes inserted/deleted for alpha!
+    let a_shifted_src = "// header\n// header\n// header\nexport function alpha(): number {\n  return 2;\n}\n"
+    let a_shifted_b: [u8] = a_shifted_src
+    let a_shifted = extract_file_source("a.ts", "typescript", a_shifted_b)
+    let sdiff = diff_file_semantic(0u32, "drift-fixture", a_shifted.file, a_before.nodes, [], a_shifted.nodes, [], 1u32)
+    assert(sdiff.nodes_insert.is_empty() && sdiff.nodes_delete_ids.is_empty())
+    assert(sdiff.incoming_edges_spared == 1u32)
+
+    p_write("$dir/a.ts", a_shifted_src)
+    let _ = fs_remove_quiet("$dir/c.ts")
+    let _ = fs_write_bytes_quiet(scip_path, encode_scip_index([
+        s11_make_scip_doc("a.ts", [ScipOccurrence { line: 3i32, symbol: sym_a.clone(), roles: 1u32 }]),
+        s11_make_scip_doc("b.ts", [
+            ScipOccurrence { line: 1i32, symbol: sym_b.clone(), roles: 1u32 },
+            ScipOccurrence { line: 2i32, symbol: sym_a.clone(), roles: 0u32 },
+        ]),
+    ]))
+    assert(run_sync_delta(dir, [scip_path.clone()], false) is .Ok(_))
+
+    // Hop 4: rename b.ts -> core.ts
+    let _ = fs_remove_quiet("$dir/b.ts")
+    p_write("$dir/core.ts", "import { alpha } from './a';\nexport function beta(): number {\n  return alpha();\n}\n")
+    let _ = fs_write_bytes_quiet(scip_path, encode_scip_index([
+        s11_make_scip_doc("a.ts", [ScipOccurrence { line: 3i32, symbol: sym_a.clone(), roles: 1u32 }]),
+        s11_make_scip_doc("core.ts", [
+            ScipOccurrence { line: 1i32, symbol: sym_core.clone(), roles: 1u32 },
+            ScipOccurrence { line: 2i32, symbol: sym_a.clone(), roles: 0u32 },
+        ]),
+    ]))
+    assert(run_sync_delta(dir, [scip_path.clone()], false) is .Ok(_))
+
+    // Hop 5: add delta() calling alpha() in core.ts
+    let core_final = "import { alpha } from './a';\nexport function beta(): number {\n  return alpha();\n}\nexport function delta(): number {\n  return alpha();\n}\n"
+    p_write("$dir/core.ts", core_final)
+    let final_scip = encode_scip_index([
+        s11_make_scip_doc("a.ts", [ScipOccurrence { line: 3i32, symbol: sym_a.clone(), roles: 1u32 }]),
+        s11_make_scip_doc("core.ts", [
+            ScipOccurrence { line: 1i32, symbol: sym_core.clone(), roles: 1u32 },
+            ScipOccurrence { line: 2i32, symbol: sym_a.clone(), roles: 0u32 },
+            ScipOccurrence { line: 5i32, symbol: sym_a.clone(), roles: 0u32 },
+        ]),
+    ])
+    let _ = fs_write_bytes_quiet(scip_path, final_scip.clone())
+    assert(run_sync_delta(dir, [scip_path.clone()], false) is .Ok(_))
+
+    // Closing golden oracle: fresh index of the final tree matches chained result
+    let ref_scip = "$ref_dir/index.scip"
+    p_write("$ref_dir/a.ts", a_shifted_src)
+    p_write("$ref_dir/core.ts", core_final)
+    let _ = fs_write_bytes_quiet(ref_scip, final_scip)
+    assert(run_index(ref_dir, [ref_scip], false) is .Ok(_))
+
+    match load_binary_graph("$dir/.spannercg-blood/graph.bcg") {
+        .Ok(g_chain) => {
+            match load_binary_graph("$ref_dir/.spannercg-blood/graph.bcg") {
+                .Ok(g_fresh) => {
+                    assert(g_chain.files.len() == g_fresh.files.len())
+                    assert(g_chain.files.len() == 2u64)
+                    assert(g_chain.scip_covered_files == 2u32)
+                    assert(s11_node_exists(g_chain.nodes, "alpha"))
+                    assert(s11_node_exists(g_chain.nodes, "beta"))
+                    assert(s11_node_exists(g_chain.nodes, "delta"))
+                    assert(!s11_node_exists(g_chain.nodes, "gamma"))
+                }
+                .Err(_) => assert(false)
+            }
+        }
+        .Err(_) => assert(false)
+    }
+
+    p_rm_rf(dir)
+    p_rm_rf(ref_dir)
+    }
+}
+
+// 16. registry-data-plane-omni.test.ts
+test "port/s11: registry-data-plane cross-repo def/ref linking, version skew, dangling-def removal & artifact-less repo" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s11_dplane")
+    let util_v1 = "scip-x npm shared 1.0 `shared`/util()."
+    let util_v2 = "scip-x npm shared 2.3 `shared`/util()."
+
+    // Symbol normalization strips version -> `.`, rejects local & malformed
+    assert(parse_scip_symbol_norm("local 0") is .None)
+    assert(parse_scip_symbol_norm("") is .None)
+    assert(parse_scip_symbol_norm("bad symbol") is .None)
+    let (norm1, h1) = scip_norm_hash256(util_v1)
+    let (norm2, h2) = scip_norm_hash256(util_v2)
+    assert(norm1 == norm2)
+    assert(h1 == h2)
+    assert(norm1 == "scip-x npm shared . `shared`/util().")
+
+    // (a) Push repoA (def), repoB (ref with occ_count=2), repoC (artifact-less, 0 defs/refs)
+    let bcgf = "$tmp/fleet.bcgf"
+    let f1 = FleetData {
+        num_shards: FLEET_DEFAULT_SHARDS,
+        repos: [
+            s11_repo("repoA", "healthy", 1u32, 2u32, 0u32, 1u32, 1000i64, 0i64, 0u32),
+            s11_repo("repoB", "healthy", 3u32, 3u32, 2u32, 3u32, 1000i64, 0i64, 0u32),
+            s11_repo("repoC", "healthy", 1u32, 1u32, 0u32, 0u32, 1000i64, 0i64, 0u32),
+        ],
+        defs: [
+            FleetDefRecord { repo_idx: 0u32, file_path: "a.ts", symbol_norm: norm1.clone(), symbol_hash: h1, node_id: "function:a.ts:util", kind: "function" },
+        ],
+        refs: [
+            FleetRefRecord { repo_idx: 1u32, file_path: "b0.ts", symbol_norm: norm2.clone(), symbol_hash: h2, edge_kind: "calls", node_id: "function:b0.ts:useUtil", occ_count: 2u32, first_line: 2i32 },
+        ],
+    }
+    assert(save_fleet_binary(bcgf, f1) is .Ok(_))
+
+    // Cross-repo lookup with skewed version v2.3 finds repoA def & repoB ref (occ_count=2)
+    match fleet_who_defines_cold(bcgf, util_v2) {
+        .Ok(defs) => {
+            assert(defs.len() == 1u64)
+            assert(defs[0].repo_id == "repoA" && defs[0].file_path == "a.ts")
+            assert(defs[0].node_id.starts_with("function:"))
+        }
+        .Err(_) => assert(false)
+    }
+    match fleet_who_calls_cold(bcgf, util_v1, 10u64) {
+        .Ok(refs) => {
+            assert(refs.len() == 1u64)
+            assert(refs[0].repo_id == "repoB" && refs[0].occ_count == 2u32)
+        }
+        .Err(_) => assert(false)
+    }
+    match fleet_blast_radius_cold(bcgf, "repoA", 10u64) {
+        .Ok(br) => {
+            assert(br.affected_repo_count == 1u32)
+            assert(br.affected_repos == ["repoB"])
+        }
+        .Err(_) => assert(false)
+    }
+
+    // (c) Dangling-defs regression: repoA drops util -> 0 defs while repoB's ref legitimately remains
+    let f2 = FleetData {
+        num_shards: FLEET_DEFAULT_SHARDS,
+        repos: f1.repos.clone(),
+        defs: [],
+        refs: f1.refs.clone(),
+    }
+    assert(save_fleet_binary(bcgf, f2) is .Ok(_))
+    match fleet_who_defines_cold(bcgf, util_v1) {
+        .Ok(defs) => assert(defs.is_empty())
+        .Err(_) => assert(false)
+    }
+    match fleet_who_calls_cold(bcgf, util_v1, 10u64) {
+        .Ok(refs) => assert(refs.len() == 1u64 && refs[0].repo_id == "repoB")
+        .Err(_) => assert(false)
+    }
+
+    p_rm_rf(tmp)
+    }
+}
+
+// 17. registry-plumbing-omni.test.ts
+test "port/s11: registry-plumbing monotonic epoch CAS, zombie fence, guarded commit & semantic-diff BatchWrite wire" {
+    let row = ledger_repo_new("square/okhttp", false)
+
+    // Monotonic epoch advance 0 -> 1 -> 2 -> 3
+    assert(s11_is_claimed(ledger_claim(mut row, "j1", "sha-1", false, 1_000u64, 5_000u64, []), 1u64))
+    assert(row.writer_epoch == 1u64)
+    assert(ledger_finish(mut row, "j1", 1u64, true, 1_500u64))
+
+    assert(s11_is_claimed(ledger_claim(mut row, "j2", "sha-2", false, 2_000u64, 5_000u64, []), 2u64))
+    assert(row.writer_epoch == 2u64)
+    // Racing rival for epoch 3 is rejected while epoch 2 is fresh
+    assert(s11_is_rejected(ledger_claim(mut row, "j3-early", "sha-3", false, 2_500u64, 5_000u64, []), "writer-active"))
+    assert(ledger_finish(mut row, "j2", 2u64, true, 3_000u64))
+
+    assert(s11_is_claimed(ledger_claim(mut row, "j3", "f3a91c07", false, 4_000u64, 5_000u64, []), 3u64))
+    assert(row.writer_epoch == 3u64)
+
+    // Guarded commit under current epoch 3 succeeds; zombie claiming epoch 2 writes NOTHING
+    assert(ledger_finish(mut row, "j3", 3u64, true, 4_500u64))
+    assert(row.head_sha == "f3a91c07")
+    assert(!ledger_finish(mut row, "j2", 2u64, true, 4_600u64))
+    assert(row.head_sha == "f3a91c07")
+
+    // Semantic diff -> real BatchWriteRequest wire framing validates cleanly via decode_batch_write_request_counts
+    let ex = extract_file_source("a.ts", "typescript", b"export function alpha(): number { return 1; }\n")
+    let diff = diff_file_semantic(0u32, "square/okhttp", ex.file, [], [], ex.nodes, [], 0u32)
+    let proto = encode_semantic_diff_batch_write("projects/p/instances/i/databases/d/sessions/s1", diff, 1_760_000_000_000i64)
+    match decode_batch_write_request_counts(proto.view_of()) {
+        .Ok((grps, rows)) => assert(grps >= 1u32 && rows >= 2u64)
+        .Err(_) => assert(false)
+    }
+    let extracted = extract_batch_write_mutation_groups(proto.view_of())
+    assert(extracted.len() >= 1u64)
+    let framed = wrap_grpc_frame(proto.view_of())
+    assert(framed.len() == proto.len() + 5u64 && framed[0] == 0u8)
+}
+
+// 18. registry-chaos-omni.test.ts
+test "port/s11: registry-chaos 25 deterministic seeded crash rounds always converge with planned_heal" {
+    let row = ledger_repo_new("acme/chaos", false)
+    let ttl: u64 = 4_000u64
+    let clock: u64 = 1_000u64
+    let seed: u32 = 0x511c_a051u32
+    let prev_epoch: u64 = 0u64
+
+    for round in 0..25u32 {
+        let r1 = s11_next_rand(mut seed)
+        let victim = r1 % 4u32
+        let r2 = s11_next_rand(mut seed)
+        let crash_pt = r2 % 7u32 // 0..6 mirrors POINTS in registry-chaos-omni.test.ts
+        let target_file = "c$victim.ts"
+        let crash_jid = "crash-$round"
+        let sha_r = "sha-r$round"
+
+        let c_crash = ledger_claim(mut row, crash_jid, sha_r, false, clock, ttl, [target_file.clone()])
+        let ep_crash = match c_crash {
+            .Claimed(ep, _) => ep
+            _ => { assert(false); 0u64 }
+        }
+        assert(ep_crash > prev_epoch)
+        prev_epoch = ep_crash
+
+        if crash_pt >= 1u32 && crash_pt <= 5u32 {
+            // Reached Running before crashing mid-push
+            assert(ledger_heartbeat(mut row, crash_jid, ep_crash, clock + 500u64))
+        }
+        if crash_pt == 6u32 {
+            // Explicit failure before commit
+            assert(ledger_finish(mut row, crash_jid, ep_crash, false, clock + 600u64))
+        }
+
+        // Advance past TTL and run healing successor
+        clock += ttl + 1_200u64
+        let heal_jid = "heal-$round"
+        let c_heal = ledger_claim(mut row, heal_jid, sha_r, false, clock, ttl, [target_file.clone()])
+        let ep_heal = match c_heal {
+            .Claimed(ep, heal) => {
+                if crash_pt != 6u32 {
+                    // Crashed while live -> predecessor abandoned & target_file surfaced in planned_heal!
+                    assert(heal == [target_file])
+                } else {
+                    assert(heal.is_empty())
+                }
+                ep
+            }
+            _ => { assert(false); 0u64 }
+        }
+        assert(ep_heal > prev_epoch)
+        prev_epoch = ep_heal
+        assert(ledger_heartbeat(mut row, heal_jid, ep_heal, clock + 100u64))
+        assert(ledger_finish(mut row, heal_jid, ep_heal, true, clock + 200u64))
+
+        // Convergence oracle after every round
+        assert(row.active_job_id == "")
+        assert(row.head_sha == sha_r)
+        clock += 500u64
+    }
+    assert(row.writer_epoch == 50u64)
+}
+
+// 19. multi-repo-explore-omni.test.ts
+test "port/s11: multi-repo-explore 3 isolated repos (payments, inventory, gateway) with zero cross-contamination" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let dir_pay = p_mk_tmp("s11_mr_pay")
+    let dir_inv = p_mk_tmp("s11_mr_inv")
+    let dir_gw = p_mk_tmp("s11_mr_gw")
+    let dir_fleet = p_mk_tmp("s11_mr_fleet")
+
+    p_mkdir_p("$dir_pay/src")
+    p_write("$dir_pay/src/charge.ts", "import { validateCard } from './validate';\nimport { receiptFor } from './receipt';\nexport function chargeCard(card: string, amount: number): string {\n  if (!validateCard(card)) throw new Error(\"bad card\");\n  return receiptFor(amount);\n}\n")
+    p_write("$dir_pay/src/validate.ts", "export function validateCard(card: string): boolean {\n  return card.length === 16;\n}\n")
+    p_write("$dir_pay/src/receipt.ts", "export function receiptFor(amount: number): string {\n  return `receipt:$${amount}`;\n}\n")
+
+    p_mkdir_p("$dir_inv/src")
+    p_write("$dir_inv/src/reserve.ts", "import { checkWarehouse } from './warehouse';\nimport { auditLog } from './audit';\nexport function reserveStock(sku: string, qty: number): boolean {\n  const ok = checkWarehouse(sku) >= qty;\n  auditLog(`reserve $${sku}`);\n  return ok;\n}\n")
+    p_write("$dir_inv/src/warehouse.ts", "export function checkWarehouse(sku: string): number {\n  return sku.length * 7;\n}\n")
+    p_write("$dir_inv/src/audit.ts", "export function auditLog(entry: string): void {\n  console.log(entry);\n}\n")
+
+    p_mkdir_p("$dir_gw/src")
+    p_write("$dir_gw/src/route.ts", "import { authenticate } from './auth';\nimport { forwardToService } from './forward';\nexport function routeRequest(token: string, target: string): string {\n  if (!authenticate(token)) return \"401\";\n  return forwardToService(target);\n}\n")
+    p_write("$dir_gw/src/auth.ts", "export function authenticate(token: string): boolean {\n  return token.startsWith(\"v1.\");\n}\n")
+    p_write("$dir_gw/src/forward.ts", "export function forwardToService(target: string): string {\n  return `sent:$${target}`;\n}\n")
+
+    assert(run_index(dir_pay, [], false) is .Ok(_))
+    assert(run_index(dir_inv, [], false) is .Ok(_))
+    assert(run_index(dir_gw, [], false) is .Ok(_))
+
+    // Payments explore: own symbols + source, zero bleed from inventory/gateway
+    match explore_cold_mmap("$dir_pay/.spannercg-blood/graph.bcg", dir_pay, "chargeCard") {
+        .Ok(.Some(txt)) => {
+            assert(txt.contains("chargeCard"))
+            assert(txt.contains("validateCard"))
+            assert(txt.contains("receiptFor"))
+            assert(txt.contains("chargeCard(card: string, amount: number)"))
+            assert(!txt.contains("reserveStock") && !txt.contains("routeRequest"))
+        }
+        _ => assert(false)
+    }
+
+    // Inventory explore: own symbols + source, zero bleed from payments
+    match explore_cold_mmap("$dir_inv/.spannercg-blood/graph.bcg", dir_inv, "reserveStock") {
+        .Ok(.Some(txt)) => {
+            assert(txt.contains("reserveStock"))
+            assert(txt.contains("checkWarehouse"))
+            assert(txt.contains("checkWarehouse(sku)"))
+            assert(!txt.contains("chargeCard") && !txt.contains("validateCard"))
+        }
+        _ => assert(false)
+    }
+
+    // Gateway explore: own symbols, zero bleed from payments/inventory
+    match explore_cold_mmap("$dir_gw/.spannercg-blood/graph.bcg", dir_gw, "routeRequest") {
+        .Ok(.Some(txt)) => {
+            assert(txt.contains("routeRequest"))
+            assert(txt.contains("authenticate"))
+            assert(txt.contains("forwardToService"))
+            assert(!txt.contains("chargeCard") && !txt.contains("reserveStock"))
+        }
+        _ => assert(false)
+    }
+
+    // Fleet catalog lists all 3 repos cleanly
+    let bcgf = "$dir_fleet/fleet.bcgf"
+    let fd = FleetData {
+        num_shards: FLEET_DEFAULT_SHARDS,
+        repos: [
+            s11_repo("acme/payments", "healthy", 3u32, 6u32, 4u32, 0u32, 1000i64, 0i64, 0u32),
+            s11_repo("acme/inventory", "healthy", 3u32, 6u32, 4u32, 0u32, 1000i64, 0i64, 0u32),
+            s11_repo("acme/gateway", "healthy", 3u32, 6u32, 4u32, 0u32, 1000i64, 0i64, 0u32),
+        ],
+        defs: [],
+        refs: [],
+    }
+    assert(save_fleet_binary(bcgf, fd) is .Ok(_))
+    match fleet_status_cold(bcgf) {
+        .Ok(st) => assert(st.total_repos == 3u32)
+        .Err(_) => assert(false)
+    }
+    assert(fleet_lookup_repo_cold(bcgf, "acme/payments") is .Ok(.Some(_)))
+    assert(fleet_lookup_repo_cold(bcgf, "acme/inventory") is .Ok(.Some(_)))
+    assert(fleet_lookup_repo_cold(bcgf, "acme/gateway") is .Ok(.Some(_)))
+
+    p_rm_rf(dir_pay)
+    p_rm_rf(dir_inv)
+    p_rm_rf(dir_gw)
+    p_rm_rf(dir_fleet)
+    }
+}
+
+// 20. cli-cross-repo-omni.test.ts
+test "port/s11: cli-cross-repo full read command surface (query, file, callers, callees, impact, affected)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let dir_a = p_mk_tmp("s11_xrcli_a")
+    let dir_b = p_mk_tmp("s11_xrcli_b")
+
+    p_write("$dir_a/main.ts", "export function handleOrder(id: string): string {\n  return id.toUpperCase();\n}\n")
+    p_write(
+        "$dir_b/builder.ts",
+        "export function buildRequest(url: string): string {\n  return retryHook(url);\n}\nexport function retryHook(u: string): string {\n  return u + '?retry=1';\n}\n",
+    )
+    p_write(
+        "$dir_b/builder.test.ts",
+        "import { buildRequest } from './builder';\nexport function checks() { return buildRequest('u'); }\n",
+    )
+
+    assert(run_index(dir_a, [], false) is .Ok(_))
+    assert(run_index(dir_b, [], false) is .Ok(_))
+    let bcg_a = "$dir_a/.spannercg-blood/graph.bcg"
+    let bcg_b = "$dir_b/.spannercg-blood/graph.bcg"
+
+    // query on library-b
+    match query_cold_mmap(bcg_b, "buildRequest", "", 10u64) {
+        .Ok((hits, _)) => assert(s11_hit_exists(hits, "buildRequest"))
+        .Err(_) => assert(false)
+    }
+    // callers of retryHook -> buildRequest
+    match traverse_call_edges_cold(bcg_b, "retryHook", "incoming", 1u32, 10u64) {
+        .Ok(hops) => assert(s11_hop_exists(hops, "buildRequest"))
+        .Err(_) => assert(false)
+    }
+    // callees of buildRequest -> retryHook
+    match traverse_call_edges_cold(bcg_b, "buildRequest", "outgoing", 1u32, 10u64) {
+        .Ok(hops) => assert(s11_hop_exists(hops, "retryHook"))
+        .Err(_) => assert(false)
+    }
+    // impact on retryHook -> buildRequest
+    match compute_impact_cold(bcg_b, "retryHook", 3u32) {
+        .Ok(imp) => assert(s11_hop_exists(imp.hops, "buildRequest"))
+        .Err(_) => assert(false)
+    }
+    // lookup_file for builder.ts
+    match lookup_file_cold(bcg_b, "builder.ts") {
+        .Ok(rep) => assert(rep.path == "builder.ts" && rep.symbols.len() >= 2u64)
+        .Err(_) => assert(false)
+    }
+    // affected from builder.ts traces builder.test.ts
+    match compute_affected_cold(bcg_b, ["builder.ts"], 3u32) {
+        .Ok(aff) => assert(aff.contains("builder.test.ts"))
+        .Err(_) => assert(false)
+    }
+    // Local service-a path stays isolated
+    match query_cold_mmap(bcg_a, "handleOrder", "", 10u64) {
+        .Ok((hits, _)) => assert(s11_hit_exists(hits, "handleOrder") && !s11_hit_exists(hits, "buildRequest"))
+        .Err(_) => assert(false)
+    }
+
+    p_rm_rf(dir_a)
+    p_rm_rf(dir_b)
+    }
+}
+
+// 21. cross-repo-mcp-omni.test.ts
+test "port/s11: cross-repo-mcp explore, task context, search & fleet repo listing isolation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let dir_a = p_mk_tmp("s11_xrmcp_a")
+    let dir_b = p_mk_tmp("s11_xrmcp_b")
+    let dir_reg = p_mk_tmp("s11_xrmcp_reg")
+
+    p_write("$dir_a/main.ts", "export function handleOrder(id: string): string {\n  return id.toUpperCase();\n}\n")
+    p_write(
+        "$dir_b/builder.ts",
+        "export function buildRequest(url: string): string {\n  return retryHook(url);\n}\nexport function retryHook(u: string): string {\n  return u + '?retry=1';\n}\n",
+    )
+    assert(run_index(dir_a, [], false) is .Ok(_))
+    assert(run_index(dir_b, [], false) is .Ok(_))
+
+    // Explore library-b returns flow + source body
+    match explore_cold_mmap("$dir_b/.spannercg-blood/graph.bcg", dir_b, "buildRequest") {
+        .Ok(.Some(out)) => {
+            assert(out.contains("buildRequest"))
+            assert(out.contains("retryHook"))
+            assert(out.contains("retry=1"))
+        }
+        _ => assert(false)
+    }
+    // Local service-a returns handleOrder + toUpperCase
+    match explore_cold_mmap("$dir_a/.spannercg-blood/graph.bcg", dir_a, "handleOrder") {
+        .Ok(.Some(out)) => assert(out.contains("handleOrder") && out.contains("toUpperCase"))
+        _ => assert(false)
+    }
+    // Task context packet for library-b includes buildRequest + retryHook
+    match load_binary_graph("$dir_b/.spannercg-blood/graph.bcg") {
+        .Ok(gd) => {
+            let ig = build_indexed_graph(move gd)
+            let ctx = build_task_context(ig, "buildRequest retryHook", 20u64, 5u64, 2000u64)
+            assert(ctx.contains("buildRequest") && ctx.contains("retryHook"))
+        }
+        .Err(_) => assert(false)
+    }
+    // Registry lists both repos and returns None (not error/crash) for unknown repo
+    let bcgf = "$dir_reg/fleet.bcgf"
+    let fd = FleetData {
+        num_shards: FLEET_DEFAULT_SHARDS,
+        repos: [
+            s11_repo("acme/service-a", "healthy", 1u32, 2u32, 0u32, 0u32, 1000i64, 0i64, 0u32),
+            s11_repo("acme/library-b", "healthy", 1u32, 3u32, 1u32, 0u32, 1000i64, 0i64, 0u32),
+        ],
+        defs: [],
+        refs: [],
+    }
+    assert(save_fleet_binary(bcgf, fd) is .Ok(_))
+    assert(fleet_lookup_repo_cold(bcgf, "acme/service-a") is .Ok(.Some(_)))
+    assert(fleet_lookup_repo_cold(bcgf, "acme/library-b") is .Ok(.Some(_)))
+    assert(fleet_lookup_repo_cold(bcgf, "nonesuch") is .Ok(.None))
+
+    p_rm_rf(dir_a)
+    p_rm_rf(dir_b)
+    p_rm_rf(dir_reg)
+    }
+}
+
+// 22. cross-repo-failures-omni.test.ts
+test "port/s11: cross-repo-failures hostile repo names, config-leaf secret guard, no-body skeleton, live update & Roaring blast" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s11_xrf")
+
+    // F6: config-leaf secret redaction guard on application.properties / yaml / env
+    assert(detect_language("src/main/resources/application.properties") == "properties")
+    assert(is_config_leaf_node("property", "properties"))
+    assert(is_config_leaf_node("constant", "yaml"))
+    assert(is_config_leaf_node("variable", "env"))
+    assert(!is_config_leaf_node("function", "java"))
+
+    // F16 + F20: hostile traversal / SQL-injection repo names never crash or escape root
+    let bcgf = "$tmp/fleet.bcgf"
+    let fd = generate_fleet_dataset(20u32, 16u32)
+    assert(save_fleet_binary(bcgf, fd) is .Ok(_))
+    let hostile: Vec<str> = [
+        "../../etc/passwd",
+        "acme/good-lib; DROP TABLE repos",
+        "%00",
+        "a' OR '1'='1",
+    ]
+    for i in 0..hostile.len() {
+        assert(fleet_lookup_repo_cold(bcgf, hostile[i]) is .Ok(.None))
+        assert(fleet_blast_radius_cold(bcgf, hostile[i], 10u64) is .Err(_))
+    }
+    assert(validate_path_within_root(tmp, "../../etc/passwd", false) is .None)
+
+    // F11 + F15: no-body checkout-free skeleton + live sync update reflects UPDATED_BODY (never stale ORIGINAL_BODY)
+    let upd_dir = p_mk_tmp("s11_xrf_upd")
+    p_write("$upd_dir/u.ts", "export function updFn(): string {\n  return \"ORIGINAL_BODY\";\n}\n")
+    assert(run_index(upd_dir, [], false) is .Ok(_))
+    let upd_bcg = "$upd_dir/.spannercg-blood/graph.bcg"
+
+    // No-body (empty root) skeleton exposes symbol name without fabricating body
+    match explore_cold_mmap(upd_bcg, "", "updFn") {
+        .Ok(.Some(skel)) => {
+            assert(skel.contains("updFn"))
+            assert(!skel.contains("ORIGINAL_BODY"))
+        }
+        _ => assert(false)
+    }
+
+    // Live sync updates body immediately
+    p_write("$upd_dir/u.ts", "export function updFn(): string {\n  return \"UPDATED_BODY\";\n}\n")
+    assert(run_sync_delta(upd_dir, [], false) is .Ok(_))
+    match explore_cold_mmap(upd_bcg, upd_dir, "updFn") {
+        .Ok(.Some(after)) => {
+            assert(after.contains("UPDATED_BODY"))
+            assert(!after.contains("ORIGINAL_BODY"))
+        }
+        _ => assert(false)
+    }
+
+    // Multi-tier Roaring transitive blast radius with ABI early-cutoff
+    let fleet_big = generate_fleet_dataset(60u32, 16u32)
+    let ridx = build_roaring_fleet_index(fleet_big)
+    match roaring_transitive_blast_radius(ridx, "acme/core-lib-0", 4u32, true) {
+        .Some(br) => {
+            assert(br.root_repo == "acme/core-lib-0")
+            assert(br.abi_early_cutoff_rebuilds == br.transitive_repos)
+        }
+        .None => assert(false)
+    }
+    match roaring_transitive_blast_radius(ridx, "acme/core-lib-0", 4u32, false) {
+        .Some(br0) => assert(br0.abi_early_cutoff_rebuilds == 0u32)
+        .None => assert(false)
+    }
+
+    p_rm_rf(tmp)
+    p_rm_rf(upd_dir)
+    }
+}
+
+// 23. scip-sync-omni.test.ts
+test "port/s11: scip-sync writer loop index+scip, shift line, sync+scip yields one fresh SCIP edge" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s11_scipsync")
+    let scip_path = "$tmp/index.scip"
+    let sym_greet = "scip-x npm t 1 `a.ts`/greet()."
+    let sym_hello = "scip-x npm t 1 `b.ts`/hello()."
+
+    p_write("$tmp/a.ts", "export function greet(): string {\n  return 'hi';\n}\n")
+    p_write("$tmp/b.ts", "import { greet } from './a';\nexport function hello(): string {\n  return greet();\n}\n")
+    let _ = fs_write_bytes_quiet(scip_path, encode_scip_index([
+        s11_make_scip_doc("a.ts", [ScipOccurrence { line: 0i32, symbol: sym_greet.clone(), roles: 1u32 }]),
+        s11_make_scip_doc("b.ts", [
+            ScipOccurrence { line: 1i32, symbol: sym_hello.clone(), roles: 1u32 },
+            ScipOccurrence { line: 2i32, symbol: sym_greet.clone(), roles: 0u32 },
+        ]),
+    ]))
+    assert(run_index(tmp, [scip_path.clone()], false) is .Ok(_))
+
+    // Shift b.ts by one line and regenerate SCIP corpus
+    p_write("$tmp/b.ts", "// v2\nimport { greet } from './a';\nexport function hello(): string {\n  return greet();\n}\n")
+    let _ = fs_write_bytes_quiet(scip_path, encode_scip_index([
+        s11_make_scip_doc("a.ts", [ScipOccurrence { line: 0i32, symbol: sym_greet.clone(), roles: 1u32 }]),
+        s11_make_scip_doc("b.ts", [
+            ScipOccurrence { line: 2i32, symbol: sym_hello.clone(), roles: 1u32 },
+            ScipOccurrence { line: 3i32, symbol: sym_greet.clone(), roles: 0u32 },
+        ]),
+    ]))
+    assert(run_sync_delta(tmp, [scip_path], false) is .Ok(_))
+
+    // Reader sees exactly ONE fresh SCIP call edge at the shifted line 4 (no stale twin!)
+    let bcg = "$tmp/.spannercg-blood/graph.bcg"
+    match traverse_call_edges_cold(bcg, "greet", "incoming", 1u32, 10u64) {
+        .Ok(incoming) => {
+            assert(incoming.len() == 1u64)
+            assert(incoming[0].name == "hello")
+            assert(incoming[0].provenance == "scip")
+            assert(incoming[0].edge_line == 4i32)
+        }
+        .Err(_) => assert(false)
+    }
+
+    p_rm_rf(tmp)
+    }
+}
+
+// 24. spanner-push-auto-omni.test.ts
+test "port/s11: spanner-push-auto worker sizing tiers, split points, backoff schedule & gRPC code classification" {
+    let p_small = compute_push_plan(12u32, 200u64)
+    assert(p_small.workers == 1u32 && p_small.split_points == 0u32 && p_small.est_rpcs >= 1u32)
+
+    let p_med = compute_push_plan(250u32, 50_000u64)
+    assert(p_med.workers == 4u32 && p_med.split_points == 0u32)
+
+    let p_large = compute_push_plan(2_500u32, 200_000u64)
+    assert(p_large.workers == 8u32 && p_large.split_points == 4u32)
+
+    let p_mega = compute_push_plan(25_000u32, 2_000_000u64)
+    assert(p_mega.workers == 16u32 && p_mega.split_points == 64u32 && p_mega.est_rpcs > p_large.est_rpcs)
+
+    // Backoff schedule grows exponentially and stays bounded by cap + 25% jitter
+    let b1 = jittered_backoff_ms(1u32, 0u64)
+    let b2 = jittered_backoff_ms(2u32, 0u64)
+    let b3 = jittered_backoff_ms(3u32, 0u64)
+    let b_cap = jittered_backoff_ms(20u32, 99_999u64)
+    assert(b1 == 200u64 && b2 == 400u64 && b3 == 800u64)
+    assert(b_cap >= 10_000u64 && b_cap <= 12_500u64)
+
+    // Transient vs non-transient gRPC status code classification
+    assert(is_transient_grpc_code(grpc.Code.Unavailable))
+    assert(is_transient_grpc_code(grpc.Code.DeadlineExceeded))
+    assert(is_transient_grpc_code(grpc.Code.ResourceExhausted))
+    assert(is_transient_grpc_code(grpc.Code.Aborted))
+    assert(is_transient_grpc_code(grpc.Code.Internal))
+    assert(is_transient_grpc_code(grpc.Code.Cancelled))
+    assert(is_transient_grpc_code(grpc.Code.Unknown))
+    assert(!is_transient_grpc_code(grpc.Code.Ok))
+    assert(!is_transient_grpc_code(grpc.Code.AlreadyExists))
+}
+
+// 25. engineer-attach-omni.test.ts
+test "port/s11: engineer-attach identity-only config, profile resource path, loopback guard & unregistered lookup" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let writer_dir = p_mk_tmp("s11_j3_w")
+    let reader_dir = p_mk_tmp("s11_j3_r")
+
+    // Writer commits ONLY { repoId } — zero cloud coordinates
+    p_write("$writer_dir/spannercg.json", "{\"repoId\":\"acme/j3-demo\"}\n")
+    p_write("$reader_dir/spannercg.json", "{\"repoId\":\"acme/j3-demo\"}\n")
+    let wcfg = load_project_config(writer_dir)
+    assert(wcfg.repo_id == "acme/j3-demo")
+    assert(wcfg.spanner_project == "" && wcfg.spanner_instance == "" && wcfg.spanner_database == "")
+
+    // Loopback-only Omni endpoint guard
+    match parse_omni_endpoint("127.0.0.1:15000") {
+        .Ok((h, p)) => assert(h == "127.0.0.1" && p == 15000u16)
+        .Err(_) => assert(false)
+    }
+    match parse_omni_endpoint("localhost:15000") {
+        .Ok((h, p)) => assert(h == "localhost" && p == 15000u16)
+        .Err(_) => assert(false)
+    }
+    match parse_omni_endpoint("[::1]:15000") {
+        .Ok((h, p)) => assert(h == "::1" && p == 15000u16)
+        .Err(_) => assert(false)
+    }
+    assert(parse_omni_endpoint("http://127.0.0.1:15000") is .Ok(_))
+    assert(parse_omni_endpoint("https://127.0.0.1:15000") is .Err(_))
+    assert(parse_omni_endpoint("10.0.0.1:15000") is .Err(_))
+    assert(parse_omni_endpoint("remote.example.com:15000") is .Err(_))
+    assert(parse_omni_endpoint("127.0.0.1:0") is .Err(_))
+    assert(parse_omni_endpoint("") is .Err(_))
+
+    // ConnectionProfile CLI overrides & canonical Spanner database resource formatting
+    match resolve_connection_profile(reader_dir, "proj-cli", "inst-cli", "db-cli") {
+        .Ok(prof) => {
+            assert(prof.project_id == "proj-cli" && prof.instance_id == "inst-cli" && prof.database_id == "db-cli")
+            assert(prof.repo_id == "acme/j3-demo")
+            assert(spanner_database_resource(prof, false) == "projects/proj-cli/instances/inst-cli/databases/db-cli")
+            assert(spanner_database_resource(prof, true).starts_with("projects/proj-cli/instances/inst-cli/databases/"))
+        }
+        .Err(_) => assert(false)
+    }
+
+    // Unregistered repoId returns None cleanly (not a crash)
+    let bcgf = "$writer_dir/fleet.bcgf"
+    let fd = FleetData {
+        num_shards: FLEET_DEFAULT_SHARDS,
+        repos: [s11_repo("acme/j3-demo", "healthy", 1u32, 2u32, 1u32, 0u32, 1000i64, 0i64, 0u32)],
+        defs: [],
+        refs: [],
+    }
+    assert(save_fleet_binary(bcgf, fd) is .Ok(_))
+    assert(fleet_lookup_repo_cold(bcgf, "acme/j3-demo") is .Ok(.Some(_)))
+    assert(fleet_lookup_repo_cold(bcgf, "acme/never-indexed") is .Ok(.None))
+
+    p_rm_rf(writer_dir)
+    p_rm_rf(reader_dir)
+    }
+}
+
+// 26. full-journey-omni.test.ts
+test "port/s11: full-journey omni token zero-egress, census excludes, index, live sync & drop+re-index zero ghosts" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Omni profile resolves empty access token directly with zero Cloud/ADC egress
+    let omni_prof = ConnectionProfile {
+        backend: "omni",
+        project_id: "default",
+        instance_id: "default",
+        database_id: "cg-cuj",
+        registry_database_id: "codegraph-registry",
+        host: "127.0.0.1",
+        port: 15000u16,
+        use_tls: false,
+        repo_id: "acme/cuj-demo",
+    }
+    match resolve_access_token(omni_prof) {
+        .Ok(tok) => assert(tok == "")
+        .Err(_) => assert(false)
+    }
+
+    // 2. Census detects __fixtures__ and writes exclude into spannercg.json (keeping repoId, zero coordinates)
+    let dir = p_mk_tmp("s11_cuj")
+    p_mkdir_p("$dir/src/__fixtures__")
+    p_write(
+        "$dir/src/billing.ts",
+        "export function chargeCard(amount: number): string {\n  return receiptFor(amount);\n}\nexport function receiptFor(amount: number): string {\n  return `receipt:$${amount}`;\n}\n",
+    )
+    p_write("$dir/src/__fixtures__/noise.ts", "export function fixtureNoiseSymbol(): number {\n  return 42;\n}\n")
+    p_write("$dir/spannercg.json", "{\"repoId\":\"acme/cuj-demo\"}\n")
+
+    let report = run_census(dir)
+    assert(report.total_fixture >= 1u32)
+    assert(apply_census_excludes(dir, report) is .Ok(_))
+    let cfg_after = load_project_config(dir)
+    assert(cfg_after.repo_id == "acme/cuj-demo")
+    assert(cfg_after.exclude.contains("**/__fixtures__/"))
+    assert(cfg_after.spanner_project == "" && cfg_after.spanner_database == "")
+
+    // 3. Index serves chargeCard & receiptFor and excludes fixtureNoiseSymbol
+    assert(run_index(dir, [], false) is .Ok(_))
+    let bcg = "$dir/.spannercg-blood/graph.bcg"
+    match query_cold_mmap(bcg, "chargeCard", "", 10u64) {
+        .Ok((hits, _)) => assert(s11_hit_exists(hits, "chargeCard"))
+        .Err(_) => assert(false)
+    }
+    match query_cold_mmap(bcg, "fixtureNoiseSymbol", "", 10u64) {
+        .Ok((hits, _)) => assert(!s11_hit_exists(hits, "fixtureNoiseSymbol"))
+        .Err(_) => assert(false)
+    }
+    match explore_cold_mmap(bcg, dir, "chargeCard") {
+        .Ok(.Some(out)) => assert(out.contains("chargeCard") && out.contains("receiptFor"))
+        _ => assert(false)
+    }
+
+    // 4. Live sync adds refundCard and serves it immediately
+    p_write(
+        "$dir/src/billing.ts",
+        "export function chargeCard(amount: number): string {\n  return receiptFor(amount);\n}\nexport function receiptFor(amount: number): string {\n  return `receipt:$${amount}`;\n}\nexport function refundCard(txId: string): string {\n  return `refund:$${txId}`;\n}\n",
+    )
+    assert(run_sync_delta(dir, [], false) is .Ok(_))
+    match explore_cold_mmap(bcg, dir, "refundCard") {
+        .Ok(.Some(out)) => assert(out.contains("refundCard"))
+        _ => assert(false)
+    }
+
+    // 5. Drop + remove refundCard + re-index leaves ZERO ghost symbols while chargeCard survives
+    p_rm_rf("$dir/.spannercg-blood")
+    p_write(
+        "$dir/src/billing.ts",
+        "export function chargeCard(amount: number): string {\n  return receiptFor(amount);\n}\nexport function receiptFor(amount: number): string {\n  return `receipt:$${amount}`;\n}\n",
+    )
+    assert(run_index(dir, [], false) is .Ok(_))
+    match query_cold_mmap(bcg, "refundCard", "", 10u64) {
+        .Ok((hits, _)) => assert(!s11_hit_exists(hits, "refundCard"))
+        .Err(_) => assert(false)
+    }
+    match query_cold_mmap(bcg, "chargeCard", "", 10u64) {
+        .Ok((hits, _)) => assert(s11_hit_exists(hits, "chargeCard"))
+        .Err(_) => assert(false)
+    }
+
+    // 6. Fleet wire encoding of multi-tenant shards produces zero cross-shard groups
+    let fleet = generate_fleet_dataset(20u32, 16u32)
+    let fwire = encode_fleet_batch_write_parallel("projects/p/instances/i/databases/reg/sessions/s1", fleet, 100u32, "2026-08-21T12:00:00Z")
+    assert(fwire.stats.cross_shard_groups == 0u32)
+    assert(fwire.stats.repos_rows == 20u64)
+    assert(!fwire.phase1_repo_frames.is_empty())
+
+    p_rm_rf(dir)
+    }
+}

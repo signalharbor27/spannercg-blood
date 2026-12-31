@@ -1,0 +1,3075 @@
+/// Upstream-Compatible Cloud Spanner `v1` Backend (`schema.spanner.sql`):
+/// Exact 16-Statement DDL (`nodes_search` SEARCH INDEX + `cg_graph` PROPERTY GRAPH +
+/// `file_contents` + `name_segment_vocab` + `unresolved_refs` + `project_metadata`),
+/// Staged Idempotent `BatchWrite` Push/Incremental Sync, AND Live Minimal-RTT Direct
+/// Spanner SQL / `SEARCH()` / `GRAPH cg_graph` GQL Serving (CLI + Warm Stdio MCP).
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// 1. Exact 16-Statement `schema.spanner.sql` DDL (100% Interop with `spannercg-orig`)
+// ---------------------------------------------------------------------------
+
+pub fn spanner_v1_schema_ddl() -> Vec<str> {
+    [
+        "CREATE TABLE schema_versions (version INT64 NOT NULL, applied_at INT64 NOT NULL, description STRING(MAX)) PRIMARY KEY (version)",
+        "CREATE TABLE files (path STRING(MAX) NOT NULL, content_hash STRING(64) NOT NULL, scip_doc_hash STRING(64), extractor_version STRING(32), language STRING(64) NOT NULL, size INT64 NOT NULL, modified_at INT64 NOT NULL, indexed_at INT64 NOT NULL, node_count INT64, errors STRING(MAX)) PRIMARY KEY (path)",
+        "CREATE TABLE file_contents (path STRING(MAX) NOT NULL, content STRING(MAX), content_hash STRING(64) NOT NULL) PRIMARY KEY (path), INTERLEAVE IN PARENT files ON DELETE CASCADE",
+        "CREATE TABLE nodes (id STRING(MAX) NOT NULL, kind STRING(32) NOT NULL, name STRING(MAX) NOT NULL, name_lower STRING(MAX) AS (LOWER(name)) STORED, qualified_name STRING(MAX) NOT NULL, file_path STRING(MAX) NOT NULL, language STRING(64) NOT NULL, start_line INT64 NOT NULL, end_line INT64 NOT NULL, start_column INT64 NOT NULL, end_column INT64 NOT NULL, docstring STRING(MAX), signature STRING(MAX), visibility STRING(32), is_exported BOOL, is_async BOOL, is_static BOOL, is_abstract BOOL, decorators STRING(MAX), type_parameters STRING(MAX), return_type STRING(MAX), file_seq INT64 NOT NULL, updated_at INT64 NOT NULL, name_tokens TOKENLIST AS (TOKENIZE_FULLTEXT(name)) HIDDEN, qname_tokens TOKENLIST AS (TOKENIZE_FULLTEXT(qualified_name)) HIDDEN, doc_tokens TOKENLIST AS (TOKENIZE_FULLTEXT(docstring)) HIDDEN, sig_tokens TOKENLIST AS (TOKENIZE_FULLTEXT(signature)) HIDDEN, name_prefix_tokens TOKENLIST AS (TOKENIZE_SUBSTRING(name, ngram_size_min=>2, ngram_size_max=>3)) HIDDEN) PRIMARY KEY (id)",
+        "CREATE TABLE edges (id STRING(MAX) NOT NULL, target STRING(MAX) NOT NULL, kind STRING(32) NOT NULL, line_key INT64 NOT NULL, col_key INT64 NOT NULL, line INT64, col INT64, provenance STRING(32), metadata STRING(MAX), source_file_path STRING(MAX) NOT NULL, CONSTRAINT FK_NODES FOREIGN KEY (target) REFERENCES nodes (id) NOT ENFORCED) PRIMARY KEY (id, target, kind, line_key, col_key), INTERLEAVE IN PARENT nodes ON DELETE CASCADE",
+        "CREATE TABLE unresolved_refs (ref_id STRING(36) NOT NULL, seq INT64 NOT NULL, from_node_id STRING(MAX) NOT NULL, reference_name STRING(MAX) NOT NULL, reference_kind STRING(64) NOT NULL, line INT64 NOT NULL, col INT64 NOT NULL, candidates STRING(MAX), file_path STRING(MAX) NOT NULL, language STRING(64) NOT NULL, status STRING(16) NOT NULL, name_tail STRING(MAX) NOT NULL, failed_tail STRING(MAX) AS (IF(status = 'failed', name_tail, NULL)) STORED) PRIMARY KEY (ref_id)",
+        "CREATE TABLE name_segment_vocab (segment STRING(MAX) NOT NULL, name STRING(MAX) NOT NULL) PRIMARY KEY (segment, name)",
+        "CREATE TABLE project_metadata (key STRING(MAX) NOT NULL, value STRING(MAX) NOT NULL, updated_at INT64 NOT NULL) PRIMARY KEY (key)",
+        "CREATE INDEX idx_nodes_name ON nodes(name)",
+        "CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name)",
+        "CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line)",
+        "CREATE INDEX idx_nodes_lower_name ON nodes(name_lower)",
+        "CREATE INDEX idx_edges_target_kind ON edges(target, kind)",
+        "CREATE INDEX idx_unresolved_file_path ON unresolved_refs(file_path)",
+        "CREATE SEARCH INDEX nodes_search ON nodes(name_tokens, qname_tokens, doc_tokens, sig_tokens, name_prefix_tokens)",
+        "CREATE PROPERTY GRAPH cg_graph NODE TABLES (nodes KEY (id) LABEL Symbol PROPERTIES (id, kind, name, qualified_name, file_path, start_line)) EDGE TABLES (edges KEY (id, target, kind, line_key, col_key) SOURCE KEY (id) REFERENCES nodes (id) DESTINATION KEY (target) REFERENCES nodes (id) LABEL Ref PROPERTIES (kind, line, provenance))",
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 2. Parameterized `ExecuteSqlRequest` Wire Encoder (STRING, INT64, ARRAY<STRING>)
+// ---------------------------------------------------------------------------
+
+priv fn v1_pb_struct_entry(mut st: std.bytes.Bytes, key: str, val_msg: [u8]) {
+    let entry = std.bytes.Bytes.with_capacity(key.len() + val_msg.len() + 8u64)
+    sp_pb_str(mut entry, 1u32, key)
+    sp_pb_bytes(mut entry, 2u32, val_msg)
+    sp_pb_bytes(mut st, 1u32, entry.view_of())
+}
+
+priv fn v1_pb_type_code(code: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    sp_pb_tag(mut b, 1u32, 0u32)
+    sp_pb_varint(mut b, code)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn v1_pb_type_array_string() -> Vec<u8> {
+    // Type { code = 8 (ARRAY), array_element_type = 2 { code = 6 (STRING) } }
+    let elem = v1_pb_type_code(6u64)
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    sp_pb_tag(mut b, 1u32, 0u32)
+    sp_pb_varint(mut b, 8u64)
+    sp_pb_bytes(mut b, 2u32, elem.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn v1_pb_param_type_entry(mut req: std.bytes.Bytes, key: str, ty_msg: [u8]) {
+    let entry = std.bytes.Bytes.with_capacity(key.len() + ty_msg.len() + 8u64)
+    sp_pb_str(mut entry, 1u32, key)
+    sp_pb_bytes(mut entry, 2u32, ty_msg)
+    sp_pb_bytes(mut req, 5u32, entry.view_of())
+}
+
+/// Encodes `google.spanner.v1.ExecuteSqlRequest` with typed `@str`, `@int`, and `@arr` parameters.
+pub fn encode_v1_sql_request(
+    session_name: str,
+    sql: str,
+    str_params: Vec<(str, str)>,
+    int_params: Vec<(str, i64)>,
+    arr_params: Vec<(str, Vec<str>)>,
+) -> Vec<u8> {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + sql.len() + 256u64)
+    sp_pb_str(mut req, 1u32, session_name)
+    sp_pb_str(mut req, 3u32, sql)
+
+    if !str_params.is_empty() || !int_params.is_empty() || !arr_params.is_empty() {
+        let st_b = std.bytes.Bytes.with_capacity(256u64)
+        for i in 0..str_params.len() {
+            let (k, v) = str_params[i]
+            let vb = std.bytes.Bytes.with_capacity(v.len() + 8u64)
+            sp_pb_tag(mut vb, 3u32, 2u32)
+            let vbytes: [u8] = v
+            sp_pb_varint(mut vb, vbytes.len())
+            if !vbytes.is_empty() { vb.push_bytes(vbytes) }
+            v1_pb_struct_entry(mut st_b, k, vb.view_of())
+        }
+        for i in 0..int_params.len() {
+            let (k, v) = int_params[i]
+            let vs = "$v"
+            let vb = std.bytes.Bytes.with_capacity(vs.len() + 8u64)
+            sp_pb_str(mut vb, 3u32, vs)
+            v1_pb_struct_entry(mut st_b, k, vb.view_of())
+        }
+        for i in 0..arr_params.len() {
+            let (k, items) = arr_params[i]
+            let lv = std.bytes.Bytes.with_capacity(items.len() * 24u64 + 8u64)
+            for j in 0..items.len() {
+                pb_lv_push_str(mut lv, items[j])
+            }
+            // Value { list_value (6) = lv }
+            let vb = std.bytes.Bytes.with_capacity(lv.len() + 8u64)
+            sp_pb_bytes(mut vb, 6u32, lv.view_of())
+            v1_pb_struct_entry(mut st_b, k, vb.view_of())
+        }
+        sp_pb_bytes(mut req, 4u32, st_b.view_of())
+
+        let t_str = v1_pb_type_code(6u64)
+        let t_int = v1_pb_type_code(2u64)
+        let t_arr = v1_pb_type_array_string()
+        for i in 0..str_params.len() {
+            v1_pb_param_type_entry(mut req, str_params[i].0, t_str.view_of())
+        }
+        for i in 0..int_params.len() {
+            v1_pb_param_type_entry(mut req, int_params[i].0, t_int.view_of())
+        }
+        for i in 0..arr_params.len() {
+            v1_pb_param_type_entry(mut req, arr_params[i].0, t_arr.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move req)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Persistent Live Spanner `v1` Session (Single Connection + Pipelined Streams)
+// ---------------------------------------------------------------------------
+
+pub struct SpannerV1Session {
+    pub profile: ConnectionProfile
+    pub db_res: str
+    pub token: str
+    pub session_name: str
+    pub ch: grpc.Channel
+}
+
+pub fn v1_open_session(profile: ConnectionProfile) -> Result<SpannerV1Session, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Fs
+} {
+    let token = resolve_access_token(profile)?
+    let db_res = spanner_database_resource(profile, false)
+    let ch = open_spanner_channel(profile)?
+    let sname = match spanner_create_session(mut ch, db_res, token) {
+        .Ok(s) => s
+        .Err(e) => { grpc.Channel.close(move ch); return .Err(e) }
+    }
+    .Ok(SpannerV1Session { profile: profile.clone(), db_res, token, session_name: sname, ch })
+}
+
+pub fn v1_close_session(move sess: SpannerV1Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ch = sess.ch
+    spanner_delete_session(mut ch, sess.session_name, sess.db_res, sess.token)
+    grpc.Channel.close(move ch)
+}
+
+/// Runs one parameterized `ExecuteStreamingSql` query on a live `SpannerV1Session`.
+pub fn v1_query_rows(
+    mut sess: SpannerV1Session,
+    sql: str,
+    str_params: Vec<(str, str)>,
+    int_params: Vec<(str, i64)>,
+    arr_params: Vec<(str, Vec<str>)>,
+    fallback_cols: u64,
+) -> Result<Vec<Vec<str>>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = encode_v1_sql_request(sess.session_name, sql, str_params, int_params, arr_params)
+    let opts = spanner_call_options(sess.token, sess.db_res, 60_000u64, false)?
+    let recv = try {
+        grpc.Channel.server_stream(mut sess.ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", req.view_of(), move opts)?
+    } catch { st => return .Err("ExecuteStreamingSql failed (${st.code}): ${st.message}") }
+    let chunks: Vec<Vec<u8>> = []
+    while true {
+        match try { grpc.Channel.recv(mut sess.ch, recv)? } catch {
+            st => {
+                grpc.Channel.release(mut sess.ch, recv)
+                return .Err("ExecuteStreamingSql recv failed (${st.code}): ${st.message}")
+            }
+        } {
+            .Some(payload) => chunks.push(move payload)
+            .None => break
+        }
+    }
+    grpc.Channel.release(mut sess.ch, recv)
+    .Ok(decode_partial_result_sets(chunks, fallback_cols))
+}
+
+/// Pipelines TWO independent `ExecuteStreamingSql` RPCs concurrently over ONE persistent
+/// HTTP/2 `grpc.Channel`, completing both in 1 single WAN RTT!
+pub fn v1_query_two_parallel(
+    mut sess: SpannerV1Session,
+    req1: [u8],
+    cols1: u64,
+    req2: [u8],
+    cols2: u64,
+) -> Result<(Vec<Vec<str>>, Vec<Vec<str>>), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let o1 = spanner_call_options(sess.token, sess.db_res, 60_000u64, false)?
+    let r1 = try {
+        grpc.Channel.server_stream(mut sess.ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", req1, move o1)?
+    } catch { st => return .Err("parallel stream 1 open failed (${st.code}): ${st.message}") }
+    let o2 = match spanner_call_options(sess.token, sess.db_res, 60_000u64, false) {
+        .Ok(o) => move o
+        .Err(e) => { grpc.Channel.release(mut sess.ch, r1); return .Err(e) }
+    }
+    let r2 = try {
+        grpc.Channel.server_stream(mut sess.ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", req2, move o2)?
+    } catch { st => { grpc.Channel.release(mut sess.ch, r1); return .Err("parallel stream 2 open failed (${st.code}): ${st.message}") } }
+
+    let c1: Vec<Vec<u8>> = []
+    while true {
+        match try { grpc.Channel.recv(mut sess.ch, r1)? } catch {
+            st => {
+                grpc.Channel.release(mut sess.ch, r1)
+                grpc.Channel.release(mut sess.ch, r2)
+                return .Err("parallel stream 1 recv failed (${st.code}): ${st.message}")
+            }
+        } {
+            .Some(payload) => c1.push(move payload)
+            .None => break
+        }
+    }
+    grpc.Channel.release(mut sess.ch, r1)
+
+    let c2: Vec<Vec<u8>> = []
+    while true {
+        match try { grpc.Channel.recv(mut sess.ch, r2)? } catch {
+            st => {
+                grpc.Channel.release(mut sess.ch, r2)
+                return .Err("parallel stream 2 recv failed (${st.code}): ${st.message}")
+            }
+        } {
+            .Some(payload) => c2.push(move payload)
+            .None => break
+        }
+    }
+    grpc.Channel.release(mut sess.ch, r2)
+
+    .Ok((decode_partial_result_sets(c1, cols1), decode_partial_result_sets(c2, cols2)))
+}
+
+/// Pipelines THREE independent `ExecuteStreamingSql` RPCs concurrently over ONE persistent
+/// HTTP/2 `grpc.Channel`, completing all three in 1 single WAN RTT!
+pub fn v1_query_three_parallel(
+    mut sess: SpannerV1Session,
+    req1: [u8],
+    cols1: u64,
+    req2: [u8],
+    cols2: u64,
+    req3: [u8],
+    cols3: u64,
+) -> Result<(Vec<Vec<str>>, Vec<Vec<str>>, Vec<Vec<str>>), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let o1 = spanner_call_options(sess.token, sess.db_res, 60_000u64, false)?
+    let r1 = try {
+        grpc.Channel.server_stream(mut sess.ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", req1, move o1)?
+    } catch { st => return .Err("parallel3 stream 1 open failed (${st.code}): ${st.message}") }
+    let o2 = match spanner_call_options(sess.token, sess.db_res, 60_000u64, false) {
+        .Ok(o) => move o
+        .Err(e) => { grpc.Channel.release(mut sess.ch, r1); return .Err(e) }
+    }
+    let r2 = try {
+        grpc.Channel.server_stream(mut sess.ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", req2, move o2)?
+    } catch { st => { grpc.Channel.release(mut sess.ch, r1); return .Err("parallel3 stream 2 open failed (${st.code}): ${st.message}") } }
+    let o3 = match spanner_call_options(sess.token, sess.db_res, 60_000u64, false) {
+        .Ok(o) => move o
+        .Err(e) => { grpc.Channel.release(mut sess.ch, r1); grpc.Channel.release(mut sess.ch, r2); return .Err(e) }
+    }
+    let r3 = try {
+        grpc.Channel.server_stream(mut sess.ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", req3, move o3)?
+    } catch { st => { grpc.Channel.release(mut sess.ch, r1); grpc.Channel.release(mut sess.ch, r2); return .Err("parallel3 stream 3 open failed (${st.code}): ${st.message}") } }
+
+    let c1: Vec<Vec<u8>> = []
+    while true {
+        match try { grpc.Channel.recv(mut sess.ch, r1)? } catch {
+            st => {
+                grpc.Channel.release(mut sess.ch, r1); grpc.Channel.release(mut sess.ch, r2); grpc.Channel.release(mut sess.ch, r3)
+                return .Err("parallel3 stream 1 recv failed (${st.code}): ${st.message}")
+            }
+        } {
+            .Some(payload) => c1.push(move payload)
+            .None => break
+        }
+    }
+    grpc.Channel.release(mut sess.ch, r1)
+
+    let c2: Vec<Vec<u8>> = []
+    while true {
+        match try { grpc.Channel.recv(mut sess.ch, r2)? } catch {
+            st => {
+                grpc.Channel.release(mut sess.ch, r2); grpc.Channel.release(mut sess.ch, r3)
+                return .Err("parallel3 stream 2 recv failed (${st.code}): ${st.message}")
+            }
+        } {
+            .Some(payload) => c2.push(move payload)
+            .None => break
+        }
+    }
+    grpc.Channel.release(mut sess.ch, r2)
+
+    let c3: Vec<Vec<u8>> = []
+    while true {
+        match try { grpc.Channel.recv(mut sess.ch, r3)? } catch {
+            st => {
+                grpc.Channel.release(mut sess.ch, r3)
+                return .Err("parallel3 stream 3 recv failed (${st.code}): ${st.message}")
+            }
+        } {
+            .Some(payload) => c3.push(move payload)
+            .None => break
+        }
+    }
+    grpc.Channel.release(mut sess.ch, r3)
+
+    .Ok((decode_partial_result_sets(c1, cols1), decode_partial_result_sets(c2, cols2), decode_partial_result_sets(c3, cols3)))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Upstream-Compatible `schema.spanner.sql` Writer Push & Incremental Sync
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct V1PushStats {
+    pub database: str
+    pub files_pushed: u32
+    pub files_deleted: u32
+    pub unchanged: u32
+    pub nodes_pushed: u32
+    pub edges_pushed: u32
+    pub edges_restored: u32
+    pub rpcs: u32
+    pub created_db: bool
+    pub push_ms: u64
+}
+
+priv fn v1_clamp_str(s: str, max_bytes: u64) -> str {
+    let b: [u8] = s
+    if b.len() <= max_bytes { return s.clone() }
+    let cut = max_bytes
+    while cut > 0u64 && (b[cut] & 0xc0u8) == 0x80u8 { cut -= 1u64 }
+    std.text.from_utf8_lossy(b[0..cut])
+}
+
+priv fn v1_push_val_null(mut lv: std.bytes.Bytes) {
+    // ListValue.values (1) -> Value { null_value (1) = 0 }
+    lv.push_byte(0x0au8)
+    lv.push_byte(2u8)
+    lv.push_byte(0x08u8)
+    lv.push_byte(0u8)
+}
+
+priv fn v1_push_opt_str(mut lv: std.bytes.Bytes, s: str) {
+    if s.is_empty() { v1_push_val_null(mut lv) } else { pb_lv_push_str(mut lv, s) }
+}
+
+priv fn v1_flush_groups(
+    mut ch: grpc.Channel,
+    session_name: str,
+    db_res: str,
+    token: str,
+    groups: Vec<Vec<u8>>,
+    stage_tag: str,
+) -> Result<u32, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if groups.is_empty() { return .Ok(0u32) }
+    let total_rpcs: u32 = 0u32
+    let idx: u64 = 0u64
+    let max_per_rpc: u64 = 16u64
+    let max_rpc_bytes: u64 = 3_000_000u64
+    while idx < groups.len() {
+        let batch_keys: Vec<str> = []
+        let batch_vals: Vec<Vec<u8>> = []
+        let acc_bytes: u64 = 0u64
+        while idx < groups.len() && batch_vals.len() < max_per_rpc {
+            let gsz = groups[idx].len()
+            if !batch_vals.is_empty() && acc_bytes + gsz > max_rpc_bytes { break }
+            batch_keys.push("$stage_tag:$idx")
+            batch_vals.push(groups[idx].clone())
+            acc_bytes += gsz
+            idx += 1u64
+        }
+        let (_, rpcs) = spanner_batch_write_with_retry(mut ch, session_name, db_res, token, batch_keys, batch_vals, 4u32, false)?
+        total_rpcs += rpcs
+    }
+    .Ok(total_rpcs)
+}
+
+priv fn v1_flush_write_table(
+    mut groups: Vec<Vec<u8>>,
+    table: str,
+    cols: Vec<str>,
+    mut rows_buf: std.bytes.Bytes,
+) {
+    if rows_buf.is_empty() { return }
+    let w = std.bytes.Bytes.with_capacity(rows_buf.len() + 256u64)
+    write_hdr_columns(mut w, table, cols)
+    w.push_bytes(rows_buf.view_of())
+    let grp = std.bytes.Bytes.with_capacity(w.len() + 16u64)
+    pb_grp_push_write(mut grp, 3u32, w.view_of()) // insert_or_update (idempotent)
+    groups.push(std.bytes.Bytes.into_vec(move grp))
+    rows_buf.clear()
+}
+
+priv fn v1_push_delete_key_group(
+    mut groups: Vec<Vec<u8>>,
+    table: str,
+    keys_buf: [u8],
+) {
+    if keys_buf.is_empty() { return }
+    // Mutation.Delete { table (1), key_set (2) { keys (1) = ListValue... } }
+    let ks = std.bytes.Bytes.with_capacity(keys_buf.len() + 8u64)
+    ks.push_bytes(keys_buf)
+    let del = std.bytes.Bytes.with_capacity(table.len() + ks.len() + 16u64)
+    pb_push_str_field(mut del, 1u32, table)
+    pb_push_bytes_msg(mut del, 2u32, ks.view_of())
+    let grp = std.bytes.Bytes.with_capacity(del.len() + 16u64)
+    pb_grp_push_delete(mut grp, del.view_of())
+    groups.push(std.bytes.Bytes.into_vec(move grp))
+}
+
+/// Pushes a locally indexed graph into an upstream-compatible `schema.spanner.sql` (`v1`) database.
+/// - Cold push: 2-wave coarse-grouped `BatchWrite` (Wave 1: `nodes`+`name_segment_vocab`+`files`+`project_metadata`,
+///   Wave 2: interleaved `edges`+`file_contents`), minimizing emulator transactions and WAN RTTs.
+/// - Incremental push: coordinate-free in-place diff! Because Blood node IDs do not embed line numbers,
+///   line-shift edits have 0 dead node IDs -> ZERO node deletes, ZERO `nodes_search` teardown, ZERO incoming
+///   cross-file edge cascade/restore, and 1-RPC `BatchWrite` commit when all parent keys already exist!
+pub fn spanner_v1_push_graph(
+    profile: ConnectionProfile,
+    root: str,
+    store_source: bool,
+) -> Result<V1PushStats, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Fs
+} {
+    let t0 = std.perf.now_ns()
+    let bcg_p = "${resolve_data_dir(root)}/graph.bcg"
+    let g = load_binary_graph(bcg_p)?
+    let tok = resolve_access_token(profile)?
+    let db_res = spanner_database_resource(profile, false)
+    let ch = open_spanner_channel(profile)?
+    let total_rpcs: u32 = 0u32
+    let created_db = false
+
+    let sname = match spanner_create_session(mut ch, db_res, tok) {
+        .Ok(s) => { total_rpcs += 1u32; s }
+        .Err(_) => {
+            let ddl = spanner_v1_schema_ddl()
+            let db_res_try = spanner_create_database(mut ch, profile.project_id, profile.instance_id, profile.database_id, ddl, tok)
+            match db_res_try {
+                .Ok(c) => { created_db = c; total_rpcs += 1u32 }
+                .Err(e1) => {
+                    if profile.backend == "omni" {
+                        let _ = spanner_create_instance(mut ch, profile.project_id, profile.instance_id, tok)
+                        total_rpcs += 1u32
+                        match spanner_create_database(mut ch, profile.project_id, profile.instance_id, profile.database_id, ddl, tok) {
+                            .Ok(c2) => { created_db = c2; total_rpcs += 1u32 }
+                            .Err(e2) => { grpc.Channel.close(move ch); return .Err(e2) }
+                        }
+                    } else {
+                        grpc.Channel.close(move ch)
+                        return .Err(e1)
+                    }
+                }
+            }
+            match spanner_create_session(mut ch, db_res, tok) {
+                .Ok(s) => { total_rpcs += 1u32; s }
+                .Err(e) => { grpc.Channel.close(move ch); return .Err(e) }
+            }
+        }
+    }
+
+    let sess = SpannerV1Session { profile: profile.clone(), db_res: db_res.clone(), token: tok.clone(), session_name: sname.clone(), ch }
+
+    // 1. Pull remote `files` inventory (1 RPC; skipped if brand-new DB!)
+    let remote_hashes: Map<str, str> = Map.new()
+    if !created_db {
+        let frows = match v1_query_rows(mut sess, "SELECT path, content_hash, COALESCE(scip_doc_hash, '') FROM files", [], [], [], 3u64) {
+            .Ok(r) => { total_rpcs += 1u32; r }
+            .Err(e) => { v1_close_session(move sess); return .Err(e) }
+        }
+        for ri in 0..frows.len() {
+            if frows[ri].len() >= 3u64 {
+                remote_hashes.insert(frows[ri][0].clone(), "${frows[ri][1]}|${frows[ri][2]}")
+            }
+        }
+    }
+
+    // 2. Compute exact changed / removed / unchanged sets
+    let local_paths: Set<str> = Set.with_capacity<str>(g.files.len() + 8u64)
+    let changed_set: Set<str> = Set.new()
+    let changed_files: Vec<u64> = []
+    let unchanged_cnt: u32 = 0u32
+    let has_brand_new_file = false
+    for fi in 0..g.files.len() {
+        let f = g.files[fi]
+        local_paths.insert(f.path.clone())
+        let sig = "${f.content_hash}|${f.scip_doc_hash}"
+        match remote_hashes.lookup(f.path) {
+            .Some(prev) => {
+                if prev == sig {
+                    unchanged_cnt += 1u32
+                } else {
+                    changed_set.insert(f.path.clone())
+                    changed_files.push(fi)
+                }
+            }
+            .None => {
+                changed_set.insert(f.path.clone())
+                changed_files.push(fi)
+                has_brand_new_file = true
+            }
+        }
+    }
+    let removed_paths: Vec<str> = []
+    let rkeys = remote_hashes.keys_view()
+    for ri in 0..rkeys.len() {
+        if !local_paths.contains(rkeys[ri]) {
+            removed_paths.push(rkeys[ri].clone())
+        }
+    }
+
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    if changed_files.is_empty() && removed_paths.is_empty() {
+        let dt_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        v1_close_session(move sess)
+        return .Ok(V1PushStats {
+            database: profile.database_id.clone(), files_pushed: 0u32, files_deleted: 0u32,
+            unchanged: unchanged_cnt, nodes_pushed: 0u32, edges_pushed: 0u32,
+            edges_restored: 0u32, rpcs: total_rpcs, created_db, push_ms: dt_ms,
+        })
+    }
+
+    // Precompute local node IDs and outgoing edge PKs for changed files (enables in-place diff!)
+    let local_changed_nids: Set<str> = Set.new()
+    for ni in 0..g.nodes.len() {
+        if changed_set.contains(g.nodes[ni].file_path) {
+            local_changed_nids.insert(g.nodes[ni].id.clone())
+        }
+    }
+    let nn = g.nodes.len()
+    let local_changed_epks: Set<str> = Set.new()
+    if !created_db {
+        for ei in 0..g.edges.len() {
+            let e = g.edges[ei]
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si >= nn || di >= nn { continue }
+            if !changed_set.contains(g.nodes[si].file_path) { continue }
+            let kd = edge_kind_from_code(e.kind_code)
+            let epk = "${g.nodes[si].id}\0${g.nodes[di].id}\0$kd\0${e.line}\0${e.col}"
+            local_changed_epks.insert(epk)
+        }
+    }
+
+    // 3. Coordinate-free incremental diff against remote (skip completely on empty remote!)
+    let changed_existing: Vec<str> = []
+    for i in 0..changed_files.len() {
+        let fp = g.files[changed_files[i]].path
+        if remote_hashes.contains(fp) { changed_existing.push(fp.clone()) }
+    }
+    let to_inspect: Vec<str> = []
+    for i in 0..removed_paths.len() { to_inspect.push(removed_paths[i].clone()) }
+    for i in 0..changed_existing.len() { to_inspect.push(changed_existing[i].clone()) }
+
+    let remote_surviving_nids: Set<str> = Set.new()
+    let remote_surviving_epks: Set<str> = Set.new()
+    let dead_nids: Vec<str> = []
+    let dead_nid_set: Set<str> = Set.new()
+    let del_groups: Vec<Vec<u8>> = []
+
+    if !to_inspect.is_empty() {
+        // Pipeline 2 concurrent read streams in 1 WAN RTT: existing node IDs + existing outgoing edges!
+        let req_n = encode_v1_sql_request(
+            sess.session_name,
+            "SELECT id FROM nodes WHERE file_path IN UNNEST(@paths)",
+            [], [], [("paths", to_inspect.clone())],
+        )
+        let req_e = encode_v1_sql_request(
+            sess.session_name,
+            "SELECT id, target, kind, line_key, col_key FROM edges WHERE source_file_path IN UNNEST(@paths)",
+            [], [], [("paths", changed_existing.clone())],
+        )
+        let (rem_node_rows, rem_edge_rows) = if !changed_existing.is_empty() {
+            match v1_query_two_parallel(mut sess, req_n.view_of(), 1u64, req_e.view_of(), 5u64) {
+                .Ok(pair) => { total_rpcs += 2u32; pair }
+                .Err(e) => { v1_close_session(move sess); return .Err(e) }
+            }
+        } else {
+            match v1_query_rows(mut sess, "SELECT id FROM nodes WHERE file_path IN UNNEST(@paths)", [], [], [("paths", to_inspect.clone())], 1u64) {
+                .Ok(nr) => { total_rpcs += 1u32; let empty_er: Vec<Vec<str>> = []; (nr, empty_er) }
+                .Err(e) => { v1_close_session(move sess); return .Err(e) }
+            }
+        }
+
+        for di in 0..rem_node_rows.len() {
+            if !rem_node_rows[di].is_empty() {
+                let nid = rem_node_rows[di][0]
+                if local_changed_nids.contains(nid) {
+                    remote_surviving_nids.insert(nid.clone())
+                } else {
+                    dead_nids.push(nid.clone())
+                    dead_nid_set.insert(nid.clone())
+                }
+            }
+        }
+
+        // Delete ONLY stale outgoing edges from surviving nodes whose PK changed/disappeared
+        let stale_ek_buf = std.bytes.Bytes.new()
+        let stale_ek_cnt: u64 = 0u64
+        for ei in 0..rem_edge_rows.len() {
+            let r = rem_edge_rows[ei]
+            if r.len() < 5u64 { continue }
+            if dead_nid_set.contains(r[0]) { continue } // will cascade when dead node is deleted
+            let epk = "${r[0]}\0${r[1]}\0${r[2]}\0${r[3]}\0${r[4]}"
+            if local_changed_epks.contains(epk) {
+                remote_surviving_epks.insert(epk)
+            } else {
+                let lv = std.bytes.Bytes.with_capacity(128u64)
+                pb_lv_push_str(mut lv, r[0])
+                pb_lv_push_str(mut lv, r[1])
+                pb_lv_push_str(mut lv, r[2])
+                pb_lv_push_str(mut lv, r[3])
+                pb_lv_push_str(mut lv, r[4])
+                pb_push_bytes_msg(mut stale_ek_buf, 1u32, lv.view_of())
+                stale_ek_cnt += 1u64
+                if stale_ek_cnt >= 5000u64 {
+                    v1_push_delete_key_group(mut del_groups, "edges", stale_ek_buf.view_of())
+                    stale_ek_buf.clear(); stale_ek_cnt = 0u64
+                }
+            }
+        }
+        if stale_ek_cnt > 0u64 { v1_push_delete_key_group(mut del_groups, "edges", stale_ek_buf.view_of()) }
+
+        // Only if nodes were actually deleted/renamed do we touch incoming cross-file edges or delete nodes!
+        if !dead_nids.is_empty() {
+            let inc_rows = match v1_query_rows(
+                mut sess,
+                "SELECT id, target, kind, line_key, col_key FROM edges WHERE target IN UNNEST(@ids)",
+                [], [], [("ids", dead_nids.clone())], 5u64,
+            ) {
+                .Ok(r) => { total_rpcs += 1u32; r }
+                .Err(e) => { v1_close_session(move sess); return .Err(e) }
+            }
+            let ek_buf = std.bytes.Bytes.new()
+            let ek_cnt: u64 = 0u64
+            for ei in 0..inc_rows.len() {
+                let r = inc_rows[ei]
+                if r.len() >= 5u64 && !dead_nid_set.contains(r[0]) {
+                    let lv = std.bytes.Bytes.with_capacity(128u64)
+                    pb_lv_push_str(mut lv, r[0])
+                    pb_lv_push_str(mut lv, r[1])
+                    pb_lv_push_str(mut lv, r[2])
+                    pb_lv_push_str(mut lv, r[3])
+                    pb_lv_push_str(mut lv, r[4])
+                    pb_push_bytes_msg(mut ek_buf, 1u32, lv.view_of())
+                    ek_cnt += 1u64
+                    if ek_cnt >= 5000u64 {
+                        v1_push_delete_key_group(mut del_groups, "edges", ek_buf.view_of())
+                        ek_buf.clear(); ek_cnt = 0u64
+                    }
+                }
+            }
+            if ek_cnt > 0u64 { v1_push_delete_key_group(mut del_groups, "edges", ek_buf.view_of()) }
+
+            let nk_buf = std.bytes.Bytes.new()
+            let nk_cnt: u64 = 0u64
+            for di in 0..dead_nids.len() {
+                let lv = std.bytes.Bytes.with_capacity(dead_nids[di].len() + 8u64)
+                pb_lv_push_str(mut lv, dead_nids[di])
+                pb_push_bytes_msg(mut nk_buf, 1u32, lv.view_of())
+                nk_cnt += 1u64
+                if nk_cnt >= 2500u64 {
+                    v1_push_delete_key_group(mut del_groups, "nodes", nk_buf.view_of())
+                    nk_buf.clear(); nk_cnt = 0u64
+                }
+            }
+            if nk_cnt > 0u64 { v1_push_delete_key_group(mut del_groups, "nodes", nk_buf.view_of()) }
+        }
+        if !removed_paths.is_empty() {
+            let fk_buf = std.bytes.Bytes.new()
+            for pi in 0..removed_paths.len() {
+                let lv = std.bytes.Bytes.with_capacity(removed_paths[pi].len() + 8u64)
+                pb_lv_push_str(mut lv, removed_paths[pi])
+                pb_push_bytes_msg(mut fk_buf, 1u32, lv.view_of())
+            }
+            v1_push_delete_key_group(mut del_groups, "files", fk_buf.view_of())
+        }
+    }
+
+    // 4. Build Wave 1 (parent tables: `nodes` + new `name_segment_vocab` + `files` + `project_metadata`)
+    let node_cols: Vec<str> = [
+        "id", "kind", "name", "qualified_name", "file_path", "language",
+        "start_line", "end_line", "start_column", "end_column",
+        "docstring", "signature", "visibility",
+        "is_exported", "is_async", "is_static", "is_abstract",
+        "decorators", "type_parameters", "return_type", "file_seq", "updated_at",
+    ]
+    let vocab_cols: Vec<str> = ["segment", "name"]
+    let file_cols: Vec<str> = [
+        "path", "content_hash", "scip_doc_hash", "extractor_version",
+        "language", "size", "modified_at", "indexed_at", "node_count", "errors",
+    ]
+    let fc_cols: Vec<str> = ["path", "content", "content_hash"]
+    let meta_cols: Vec<str> = ["key", "value", "updated_at"]
+
+    let wave1_groups: Vec<Vec<u8>> = []
+    let n_buf = std.bytes.Bytes.with_capacity(65536u64)
+    let n_in_grp: u64 = 0u64
+    let nodes_pushed: u32 = 0u32
+    let v_buf = std.bytes.Bytes.with_capacity(32768u64)
+    let v_in_grp: u64 = 0u64
+    let vocab_seen: Set<str> = Set.new()
+    let seen_node_ids: Set<str> = Set.new()
+    let file_seq_map: Map<str, i64> = Map.new()
+    let has_brand_new_node = false
+
+    for ni in 0..g.nodes.len() {
+        let nd = g.nodes[ni]
+        if !changed_set.contains(nd.file_path) { continue }
+        if seen_node_ids.contains(nd.id) { continue }
+        seen_node_ids.insert(nd.id.clone())
+        let is_existing_node = remote_surviving_nids.contains(nd.id)
+        if !is_existing_node { has_brand_new_node = true }
+        let seq = file_seq_map.lookup(nd.file_path) ?? 0i64
+        file_seq_map.insert(nd.file_path.clone(), seq + 1i64)
+
+        let nm_c = v1_clamp_str(nd.name, 2000u64)
+        let qn_c = v1_clamp_str(nd.qualified_name, 2000u64)
+        let fp_c = v1_clamp_str(nd.file_path, 2000u64)
+        let lv = std.bytes.Bytes.with_capacity(256u64)
+        pb_lv_push_str(mut lv, nd.id)
+        pb_lv_push_str(mut lv, nd.kind)
+        pb_lv_push_str(mut lv, nm_c)
+        pb_lv_push_str(mut lv, qn_c)
+        pb_lv_push_str(mut lv, fp_c)
+        pb_lv_push_str(mut lv, nd.language)
+        pb_lv_push_i64(mut lv, nd.start_line.to_i64())
+        pb_lv_push_i64(mut lv, nd.end_line.to_i64())
+        pb_lv_push_i64(mut lv, nd.start_col.to_i64())
+        pb_lv_push_i64(mut lv, nd.end_col.to_i64())
+        v1_push_opt_str(mut lv, nd.docstring)
+        v1_push_opt_str(mut lv, nd.signature)
+        v1_push_opt_str(mut lv, nd.visibility)
+        pb_lv_push_bool(mut lv, nd.is_exported)
+        pb_lv_push_bool(mut lv, nd.is_async)
+        pb_lv_push_bool(mut lv, nd.is_static)
+        pb_lv_push_bool(mut lv, nd.is_abstract)
+        let dec_json = if nd.decorators.is_empty() { "" } else { std.json.encode(nd.decorators) }
+        v1_push_opt_str(mut lv, dec_json)
+        v1_push_opt_str(mut lv, nd.type_parameters)
+        v1_push_opt_str(mut lv, nd.return_type)
+        pb_lv_push_i64(mut lv, seq)
+        pb_lv_push_i64(mut lv, now_ms)
+        pb_push_bytes_msg(mut n_buf, 3u32, lv.view_of())
+        n_in_grp += 1u64
+        nodes_pushed += 1u32
+        if n_in_grp >= 350u64 || n_buf.len() >= 1_000_000u64 {
+            v1_flush_write_table(mut wave1_groups, "nodes", node_cols, mut n_buf)
+            n_in_grp = 0u64
+        }
+
+        // Skip redundant `name_segment_vocab` writes for already-existing node IDs!
+        if !is_existing_node && nd.kind != "file" && !nm_c.is_empty() {
+            let segs = split_identifier_segments(nm_c)
+            for si in 0..segs.len() {
+                let sg = segs[si]
+                if sg.len() < 2u64 { continue }
+                let vk = "$sg|$nm_c"
+                if !vocab_seen.contains(vk) {
+                    vocab_seen.insert(vk)
+                    let vlv = std.bytes.Bytes.with_capacity(sg.len() + nm_c.len() + 16u64)
+                    pb_lv_push_str(mut vlv, sg)
+                    pb_lv_push_str(mut vlv, nm_c)
+                    pb_push_bytes_msg(mut v_buf, 3u32, vlv.view_of())
+                    v_in_grp += 1u64
+                    if v_in_grp >= 1500u64 || v_buf.len() >= 1_000_000u64 {
+                        v1_flush_write_table(mut wave1_groups, "name_segment_vocab", vocab_cols, mut v_buf)
+                        v_in_grp = 0u64
+                    }
+                }
+            }
+        }
+    }
+    v1_flush_write_table(mut wave1_groups, "nodes", node_cols, mut n_buf)
+    v1_flush_write_table(mut wave1_groups, "name_segment_vocab", vocab_cols, mut v_buf)
+
+    // `files` and `project_metadata` are top-level parent tables — pack straight into Wave 1!
+    let f_buf = std.bytes.Bytes.with_capacity(32768u64)
+    let f_in_grp: u64 = 0u64
+    for ci in 0..changed_files.len() {
+        let f = g.files[changed_files[ci]]
+        let fp_c = v1_clamp_str(f.path, 2000u64)
+        let lv = std.bytes.Bytes.with_capacity(192u64)
+        pb_lv_push_str(mut lv, fp_c)
+        pb_lv_push_str(mut lv, f.content_hash)
+        v1_push_opt_str(mut lv, f.scip_doc_hash)
+        pb_lv_push_str(mut lv, "$EXTRACTION_VERSION")
+        pb_lv_push_str(mut lv, f.language)
+        pb_lv_push_i64(mut lv, f.size.to_i64())
+        pb_lv_push_i64(mut lv, (f.mtime_ns / 1_000_000u64).to_i64())
+        pb_lv_push_i64(mut lv, now_ms)
+        pb_lv_push_i64(mut lv, f.node_count.to_i64())
+        v1_push_opt_str(mut lv, f.errors)
+        pb_push_bytes_msg(mut f_buf, 3u32, lv.view_of())
+        f_in_grp += 1u64
+        if f_in_grp >= 500u64 || f_buf.len() >= 1_000_000u64 {
+            v1_flush_write_table(mut wave1_groups, "files", file_cols, mut f_buf)
+            f_in_grp = 0u64
+        }
+    }
+    v1_flush_write_table(mut wave1_groups, "files", file_cols, mut f_buf)
+
+    let m_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let m_pairs: Vec<(str, str)> = [
+        ("schema_version", "1"),
+        ("indexed_at", "$now_ms"),
+        ("extractor_version", "$EXTRACTION_VERSION"),
+    ]
+    for mi in 0..m_pairs.len() {
+        let lv = std.bytes.Bytes.with_capacity(64u64)
+        pb_lv_push_str(mut lv, m_pairs[mi].0)
+        pb_lv_push_str(mut lv, m_pairs[mi].1)
+        pb_lv_push_i64(mut lv, now_ms)
+        pb_push_bytes_msg(mut m_buf, 3u32, lv.view_of())
+    }
+    v1_flush_write_table(mut wave1_groups, "project_metadata", meta_cols, mut m_buf)
+
+    // 5. Build Wave 2 (interleaved child tables: `edges` + optional `file_contents`)
+    let edge_cols: Vec<str> = [
+        "id", "target", "kind", "line_key", "col_key", "line", "col", "provenance", "metadata", "source_file_path",
+    ]
+    let wave2_groups: Vec<Vec<u8>> = []
+    let e_buf = std.bytes.Bytes.with_capacity(65536u64)
+    let e_in_grp: u64 = 0u64
+    let edges_pushed: u32 = 0u32
+    let edges_restored: u32 = 0u32
+    let seen_epk: Set<str> = Set.new()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si >= nn || di >= nn { continue }
+        let src_nd = g.nodes[si]
+        let dst_nd = g.nodes[di]
+        let src_chg = changed_set.contains(src_nd.file_path)
+        // Incoming cross-file edges only need restore if their target was deleted (not for surviving IDs!)
+        let dst_deleted_and_recreated = changed_set.contains(dst_nd.file_path) && dead_nid_set.contains(dst_nd.id)
+        if !src_chg && !dst_deleted_and_recreated { continue }
+        let kd = edge_kind_from_code(e.kind_code)
+        let lk = e.line.to_i64()
+        let ck = e.col.to_i64()
+        let epk = "${src_nd.id}\0${dst_nd.id}\0$kd\0$lk\0$ck"
+        if seen_epk.contains(epk) { continue }
+        seen_epk.insert(epk.clone())
+        if src_chg && remote_surviving_epks.contains(epk) { continue } // identical PK already in Spanner!
+
+        let lv = std.bytes.Bytes.with_capacity(160u64)
+        pb_lv_push_str(mut lv, src_nd.id)
+        pb_lv_push_str(mut lv, dst_nd.id)
+        pb_lv_push_str(mut lv, kd)
+        pb_lv_push_i64(mut lv, lk)
+        pb_lv_push_i64(mut lv, ck)
+        pb_lv_push_i64(mut lv, lk)
+        pb_lv_push_i64(mut lv, ck)
+        let prov = prov_from_code(e.prov_code)
+        v1_push_opt_str(mut lv, prov)
+        v1_push_val_null(mut lv)
+        pb_lv_push_str(mut lv, v1_clamp_str(src_nd.file_path, 2000u64))
+        pb_push_bytes_msg(mut e_buf, 3u32, lv.view_of())
+        e_in_grp += 1u64
+        if src_chg { edges_pushed += 1u32 } else { edges_restored += 1u32 }
+        if e_in_grp >= 1200u64 || e_buf.len() >= 1_000_000u64 {
+            v1_flush_write_table(mut wave2_groups, "edges", edge_cols, mut e_buf)
+            e_in_grp = 0u64
+        }
+    }
+    v1_flush_write_table(mut wave2_groups, "edges", edge_cols, mut e_buf)
+
+    if store_source {
+        let fc_buf = std.bytes.Bytes.with_capacity(65536u64)
+        let fc_in_grp: u64 = 0u64
+        for ci in 0..changed_files.len() {
+            let f = g.files[changed_files[ci]]
+            if f.size > MAX_FILE_SIZE_BYTES { continue }
+            if read_text_opt("$root/${f.path}") is .Some(body) {
+                let lv = std.bytes.Bytes.with_capacity(body.len() + f.path.len() + 96u64)
+                pb_lv_push_str(mut lv, v1_clamp_str(f.path, 2000u64))
+                pb_lv_push_str(mut lv, body)
+                pb_lv_push_str(mut lv, f.content_hash)
+                pb_push_bytes_msg(mut fc_buf, 3u32, lv.view_of())
+                fc_in_grp += 1u64
+                if fc_in_grp >= 128u64 || fc_buf.len() >= 1_200_000u64 {
+                    v1_flush_write_table(mut wave2_groups, "file_contents", fc_cols, mut fc_buf)
+                    fc_in_grp = 0u64
+                }
+            }
+        }
+        v1_flush_write_table(mut wave2_groups, "file_contents", fc_cols, mut fc_buf)
+    }
+
+    // 6. Commit cleanly!
+    // Fast path: when all parent rows (`nodes` & `files`) ALREADY EXIST in Spanner and no nodes were deleted
+    // (e.g. +28-line shift or body edit), pack deletes + wave1 + wave2 into ONE SINGLE `BatchWrite` RPC!
+    if !created_db && dead_nids.is_empty() && !has_brand_new_node && !has_brand_new_file {
+        let all_groups: Vec<Vec<u8>> = []
+        for i in 0..del_groups.len() { all_groups.push(del_groups[i].clone()) }
+        for i in 0..wave1_groups.len() { all_groups.push(wave1_groups[i].clone()) }
+        for i in 0..wave2_groups.len() { all_groups.push(wave2_groups[i].clone()) }
+        match v1_flush_groups(mut sess.ch, sess.session_name, sess.db_res, sess.token, all_groups, "v1inc") {
+            .Ok(rp) => total_rpcs += rp
+            .Err(e) => { v1_close_session(move sess); return .Err(e) }
+        }
+    } else {
+        if !del_groups.is_empty() {
+            match v1_flush_groups(mut sess.ch, sess.session_name, sess.db_res, sess.token, del_groups, "v1del") {
+                .Ok(rp) => total_rpcs += rp
+                .Err(e) => { v1_close_session(move sess); return .Err(e) }
+            }
+        }
+        match v1_flush_groups(mut sess.ch, sess.session_name, sess.db_res, sess.token, wave1_groups, "v1w1") {
+            .Ok(rp) => total_rpcs += rp
+            .Err(e) => { v1_close_session(move sess); return .Err(e) }
+        }
+        match v1_flush_groups(mut sess.ch, sess.session_name, sess.db_res, sess.token, wave2_groups, "v1w2") {
+            .Ok(rp) => total_rpcs += rp
+            .Err(e) => { v1_close_session(move sess); return .Err(e) }
+        }
+    }
+
+    let dt_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    v1_close_session(move sess)
+    .Ok(V1PushStats {
+        database: profile.database_id.clone(),
+        files_pushed: changed_files.len().to_u32(),
+        files_deleted: removed_paths.len().to_u32(),
+        unchanged: unchanged_cnt,
+        nodes_pushed,
+        edges_pushed,
+        edges_restored,
+        rpcs: total_rpcs,
+        created_db,
+        push_ms: dt_ms,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 5. Minimal-RTT Live Direct Spanner Serving (`SEARCH()` + `GRAPH cg_graph` GQL)
+// ---------------------------------------------------------------------------
+
+priv fn v1_sanitize_rquery(q: str) -> str {
+    let b: [u8] = q
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    for i in 0..b.len() {
+        let c = b[i]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ' ' {
+            out.push_byte(c)
+        } else {
+            out.push_byte(' ')
+        }
+    }
+    let s = (bytes_into_str_opt(move out) ?? "").trim().clone()
+    if s.is_empty() { q.trim().clone() } else { s }
+}
+
+priv fn v1_slice_lines(body: str, start_line: i64, end_line: i64, max_lines: u64) -> str {
+    if body.is_empty() { return "" }
+    let lines = body.lines()
+    if lines.is_empty() { return "" }
+    let s0: u64 = if start_line > 1i64 { (start_line - 1i64).to_u64() } else { 0u64 }
+    let e0: u64 = if end_line >= start_line && end_line > 0i64 { end_line.to_u64() } else { s0 + 1u64 }
+    if s0 >= lines.len() { return "" }
+    let capped_e = if e0 > lines.len() { lines.len() } else { e0 }
+    if capped_e > s0 + max_lines { capped_e = s0 + max_lines }
+    let out: Vec<str> = []
+    for i in s0..capped_e {
+        out.push("${i + 1u64}\t${lines[i]}")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn v1_looks_like_node_id(sym: str) -> bool {
+    sym.contains(":")
+}
+
+/// 1-RPC Spanner status (`files`, `nodes`, `edges` counts).
+pub fn v1_tool_status(mut sess: SpannerV1Session) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rows = v1_query_rows(
+        mut sess,
+        "SELECT (SELECT COUNT(*) FROM files), (SELECT COUNT(*) FROM nodes), (SELECT COUNT(*) FROM edges)",
+        [], [], [], 3u64,
+    )?
+    if rows.is_empty() || rows[0].len() < 3u64 {
+        return .Ok("backend=spanner_v1 database=${sess.profile.database_id} files=0 nodes=0 edges=0")
+    }
+    .Ok("backend=spanner_v1 database=${sess.profile.database_id} files=${rows[0][0]} nodes=${rows[0][1]} edges=${rows[0][2]}")
+}
+
+/// 1-RPC live Spanner full-text + exact search using `SEARCH(name_tokens, @rq)` (`idx_nodes_lower_name` + `nodes_search`).
+pub fn v1_tool_search(mut sess: SpannerV1Session, query: str, limit: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lim = if limit > 0i64 && limit <= 100i64 { limit } else { 10i64 }
+    let qtrim = query.trim().clone()
+    let rq = v1_sanitize_rquery(qtrim)
+    let qlow = ascii_lower(qtrim)
+    let sql = "SELECT id, kind, name, qualified_name, file_path, start_line, COALESCE(signature, ''), CASE WHEN name = @q THEN 1000 WHEN name_lower = @qlow THEN 900 WHEN STARTS_WITH(name_lower, @qlow) THEN 600 ELSE 100 END AS rank_score FROM nodes WHERE name_lower = @qlow OR SEARCH(name_tokens, @rq) OR SEARCH(qname_tokens, @rq) ORDER BY rank_score DESC, name ASC LIMIT $lim"
+    let rows = v1_query_rows(mut sess, sql, [("q", qtrim), ("qlow", qlow), ("rq", rq)], [], [], 8u64)?
+    if rows.is_empty() { return .Ok("No results for \"$query\".") }
+    let out: Vec<str> = ["**Search Results (${rows.len()} found)**", ""]
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.len() >= 7u64 {
+            let sig = if !r[6].is_empty() { " `${r[6]}`" } else { "" }
+            out.push("**${r[2]}** (${r[1]}) ${r[4]}:${r[5]}$sig")
+        }
+    }
+    .Ok(std.text.join(out, "\n"))
+}
+
+/// 1-RPC live Spanner node lookup (direct `idx_nodes_name` or PK seek + `LEFT JOIN file_contents` — symbol + source in 1 RTT!).
+pub fn v1_tool_node(mut sess: SpannerV1Session, symbol: str, include_code: bool) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sym = symbol.trim().clone()
+    let by_id = v1_looks_like_node_id(sym)
+    let pred = if by_id { "n.id = @sym" } else { "n.name = @sym" }
+    let sql = if include_code {
+        "SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.language, n.start_line, n.end_line, COALESCE(n.signature, ''), COALESCE(fc.content, '') FROM nodes n LEFT JOIN file_contents fc ON fc.path = n.file_path WHERE $pred LIMIT 5"
+    } else {
+        "SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.language, n.start_line, n.end_line, COALESCE(n.signature, ''), '' FROM nodes n WHERE $pred LIMIT 5"
+    }
+    let rows = v1_query_rows(mut sess, sql, [("sym", sym)], [], [], 10u64)?
+    if rows.is_empty() { return .Ok("Symbol not found: $symbol") }
+    let r = rows[0]
+    if r.len() < 10u64 { return .Ok("Symbol not found: $symbol") }
+    let out: Vec<str> = [
+        "**${r[2]}** (${r[1]})",
+        "**Location:** ${r[4]}:${r[6]}-${r[7]}",
+    ]
+    if !r[8].is_empty() { out.push("**Signature:** `${r[8]}`") }
+    if include_code && !r[9].is_empty() {
+        let sl = parse_i64_opt(r[6]) ?? 1i64
+        let el = parse_i64_opt(r[7]) ?? sl
+        let snip = v1_slice_lines(r[9], sl, el, 80u64)
+        if !snip.is_empty() {
+            out.push("```${r[5]}\n$snip\n```")
+        }
+    }
+    .Ok(std.text.join(out, "\n"))
+}
+
+/// 1-RPC live Spanner callers join (LIMIT pushed onto indexed `edges` scan BEFORE joining `nodes`).
+pub fn v1_tool_callers(mut sess: SpannerV1Session, symbol: str, limit: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lim = if limit > 0i64 && limit <= 100i64 { limit } else { 20i64 }
+    let sym = symbol.trim().clone()
+    let pred = if v1_looks_like_node_id(sym) { "id = @sym" } else { "name = @sym" }
+    let sql = "WITH roots AS (SELECT id FROM nodes WHERE $pred LIMIT 8), es AS (SELECT e.id AS src_id, e.kind, e.line FROM roots r JOIN edges e ON e.target = r.id WHERE e.kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'imports') LIMIT $lim) SELECT src.name, src.kind, src.file_path, src.start_line, es.kind, COALESCE(es.line, src.start_line) FROM es JOIN nodes src ON src.id = es.src_id"
+    let rows = v1_query_rows(mut sess, sql, [("sym", sym)], [], [], 6u64)?
+    if rows.is_empty() { return .Ok("No callers found for $symbol.") }
+    let out: Vec<str> = ["**Callers of $symbol (${rows.len()} found)**", ""]
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.len() >= 6u64 {
+            out.push("- ${r[0]} (${r[1]}) - ${r[2]}:${r[3]} — via ${r[4]}@${r[5]}")
+        }
+    }
+    .Ok(std.text.join(out, "\n"))
+}
+
+/// 1-RPC live Spanner callees join (LIMIT pushed onto interleaved `edges` scan BEFORE joining `nodes`).
+pub fn v1_tool_callees(mut sess: SpannerV1Session, symbol: str, limit: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lim = if limit > 0i64 && limit <= 100i64 { limit } else { 20i64 }
+    let sym = symbol.trim().clone()
+    let pred = if v1_looks_like_node_id(sym) { "id = @sym" } else { "name = @sym" }
+    let sql = "WITH roots AS (SELECT id, start_line FROM nodes WHERE $pred LIMIT 8), es AS (SELECT e.target AS dst_id, e.kind, COALESCE(e.line, r.start_line) AS eline FROM roots r JOIN edges e ON e.id = r.id WHERE e.kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'imports') LIMIT $lim) SELECT dst.name, dst.kind, dst.file_path, dst.start_line, es.kind, es.eline FROM es JOIN nodes dst ON dst.id = es.dst_id"
+    let rows = v1_query_rows(mut sess, sql, [("sym", sym)], [], [], 6u64)?
+    if rows.is_empty() { return .Ok("No callees found for $symbol.") }
+    let out: Vec<str> = ["**Callees of $symbol (${rows.len()} found)**", ""]
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.len() >= 6u64 {
+            out.push("- ${r[0]} (${r[1]}) - ${r[2]}:${r[3]} — via ${r[4]}@${r[5]}")
+        }
+    }
+    .Ok(std.text.join(out, "\n"))
+}
+
+/// 1-RPC live Spanner bounded blast-radius (bounded h1 LIMIT 60 before h2 prevents hub explosion).
+pub fn v1_tool_impact(mut sess: SpannerV1Session, symbol: str, depth: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dep = if depth >= 1i64 && depth <= 5i64 { depth } else { 2i64 }
+    let sym = symbol.trim().clone()
+    let pred = if v1_looks_like_node_id(sym) { "id = @sym" } else { "name = @sym" }
+    let sql = if dep == 1i64 {
+        "WITH roots AS (SELECT id FROM nodes WHERE $pred LIMIT 8), h1 AS (SELECT DISTINCT e.id AS dep_id FROM roots r JOIN edges e ON e.target = r.id WHERE e.kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'imports') LIMIT 100) SELECT d.id, d.kind, d.name, d.file_path, d.start_line FROM h1 JOIN nodes d ON d.id = h1.dep_id WHERE d.id NOT IN (SELECT id FROM roots) LIMIT 100"
+    } else if dep == 2i64 {
+        "WITH roots AS (SELECT id FROM nodes WHERE $pred LIMIT 8), h1 AS (SELECT DISTINCT e.id AS dep_id FROM roots r JOIN edges e ON e.target = r.id WHERE e.kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'imports') LIMIT 60), h2 AS (SELECT DISTINCT e.id AS dep_id FROM h1 JOIN edges e ON e.target = h1.dep_id WHERE e.kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'imports') LIMIT 100), all_deps AS (SELECT dep_id FROM h1 UNION DISTINCT SELECT dep_id FROM h2) SELECT d.id, d.kind, d.name, d.file_path, d.start_line FROM all_deps a JOIN nodes d ON d.id = a.dep_id WHERE d.id NOT IN (SELECT id FROM roots) LIMIT 100"
+    } else {
+        "GRAPH cg_graph MATCH ANY (root:Symbol WHERE root.$pred)<-[e:Ref WHERE e.kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'imports')]-{1,$dep}(d:Symbol) RETURN DISTINCT d.id, d.kind, d.name, d.file_path, d.start_line LIMIT 100"
+    }
+    let rows = v1_query_rows(mut sess, sql, [("sym", sym)], [], [], 5u64)?
+    if rows.is_empty() { return .Ok("**Impact: \"$symbol\" affects 0 symbols**") }
+    let out: Vec<str> = ["**Impact: \"$symbol\" affects ${rows.len()} symbols**", ""]
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.len() >= 5u64 {
+            out.push("- **${r[3]}:** ${r[2]} (${r[1]}):${r[4]}")
+        }
+    }
+    .Ok(std.text.join(out, "\n"))
+}
+
+/// 1-RPC live Spanner files list.
+pub fn v1_tool_files(mut sess: SpannerV1Session, pattern: str, limit: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lim = if limit > 0i64 && limit <= 200i64 { limit } else { 50i64 }
+    let rows = if pattern.trim().is_empty() {
+        v1_query_rows(mut sess, "SELECT path, language, COALESCE(node_count, 0) FROM files ORDER BY path LIMIT $lim", [], [], [], 3u64)?
+    } else {
+        v1_query_rows(mut sess, "SELECT path, language, COALESCE(node_count, 0) FROM files WHERE STRPOS(path, @pat) > 0 ORDER BY path LIMIT $lim", [("pat", pattern.trim().clone())], [], [], 3u64)?
+    }
+    if rows.is_empty() { return .Ok("No matching files.") }
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.len() >= 3u64 { out.push("${r[0]} (${r[1]}, ${r[2]} nodes)") }
+    }
+    .Ok(std.text.join(out, "\n"))
+}
+
+priv fn v1_is_test_path(p: str) -> bool {
+    let lo = ascii_lower(p)
+    lo.contains("_test.") || lo.contains(".test.") || lo.contains(".spec.") || lo.contains("/tests/") || lo.contains("/__tests__/") || lo.contains("/test/")
+}
+
+priv fn v1_is_envelope_kind(k: str) -> bool {
+    k == "file" || k == "module" || k == "class" || k == "struct" || k == "interface" || k == "enum" || k == "namespace" || k == "trait" || k == "protocol" || k == "component"
+}
+
+priv struct ExploreFileSpan {
+    pub start_line: i64
+    pub end_line: i64
+    pub name: str
+    pub kind: str
+    pub priority: u8
+}
+
+/// Renders clustered or whole-file line-numbered verbatim source (`<n>\t<line>`) directly into
+/// a single `std.bytes.Bytes` buffer via zero-alloc `std.bytes.next_line` (ZERO `body.lines()` Vec<str>!).
+priv fn v1_render_file_source_section(
+    fp: str,
+    lang: str,
+    body: str,
+    outline: [str],
+    spans: [ExploreFileSpan],
+    file_char_budget: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(if body.len() < file_char_budget { body.len() + 256u64 } else { file_char_budget + 256u64 })
+    out.push_str("### `")
+    out.push_str(fp)
+    out.push_str("` (")
+    let ocap = if outline.len() > 10u64 { 10u64 } else { outline.len() }
+    for i in 0..ocap {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(outline[i])
+    }
+    if outline.len() > 10u64 {
+        out.push_str(", +")
+        out.push_u64(outline.len() - 10u64)
+        out.push_str(" more")
+    }
+    out.push_str(")\n\n")
+    if body.is_empty() { return std.bytes.Bytes.into_str(move out) ?? "" }
+
+    // Index line byte-spans in one zero-alloc pass with `std.bytes.next_line`
+    let b: [u8] = body
+    let l_starts: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let l_ends: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let at: u64 = 0u64
+    while at < b.len() {
+        let ls = at
+        let le = std.bytes.next_line(b, mut at)
+        l_starts.push(ls.to_u32())
+        l_ends.push(le.to_u32())
+    }
+    let n_lines = l_starts.len()
+    if n_lines == 0u64 { return std.bytes.Bytes.into_str(move out) ?? "" }
+
+    // Small / central file: emit the WHOLE file verbatim with 1-based line numbers
+    if n_lines <= 280u64 && body.len() <= file_char_budget {
+        out.push_str("```")
+        out.push_str(lang)
+        out.push_byte('\n')
+        for i in 0..n_lines {
+            out.push_u64(i + 1u64)
+            out.push_byte('\t')
+            out.push_bytes(b[l_starts[i].to_u64()..l_ends[i].to_u64()])
+            out.push_byte('\n')
+        }
+        out.push_str("```\n")
+        return std.bytes.Bytes.into_str(move out) ?? ""
+    }
+
+    // Large file: filter out >50%-file container envelopes, sort (start, end, priority), merge gaps <= 12 lines
+    let f_starts: Vec<i64> = []
+    let f_ends: Vec<i64> = []
+    let f_prios: Vec<u8> = []
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        let span_len = if sp.end_line >= sp.start_line { (sp.end_line - sp.start_line + 1i64).to_u64() } else { 1u64 }
+        if v1_is_envelope_kind(sp.kind) && span_len * 2u64 > n_lines { continue }
+        if sp.start_line > 0i64 {
+            f_starts.push(sp.start_line)
+            f_ends.push(if sp.end_line >= sp.start_line { sp.end_line } else { sp.start_line })
+            f_prios.push(sp.priority)
+        }
+    }
+    if f_starts.is_empty() {
+        let cap = if n_lines < 60u64 { n_lines } else { 60u64 }
+        out.push_str("```")
+        out.push_str(lang)
+        out.push_byte('\n')
+        for i in 0..cap {
+            out.push_u64(i + 1u64)
+            out.push_byte('\t')
+            out.push_bytes(b[l_starts[i].to_u64()..l_ends[i].to_u64()])
+            out.push_byte('\n')
+        }
+        out.push_str("```\n")
+        return std.bytes.Bytes.into_str(move out) ?? ""
+    }
+
+    for i in 1..f_starts.len() {
+        let ks = f_starts[i]
+        let ke = f_ends[i]
+        let kp = f_prios[i]
+        let j = i
+        while j > 0u64 && f_starts[j - 1u64] > ks {
+            f_starts[j] = f_starts[j - 1u64]
+            f_ends[j] = f_ends[j - 1u64]
+            f_prios[j] = f_prios[j - 1u64]
+            j -= 1u64
+        }
+        f_starts[j] = ks
+        f_ends[j] = ke
+        f_prios[j] = kp
+    }
+
+    let c_starts: Vec<i64> = []
+    let c_ends: Vec<i64> = []
+    let c_prio: Vec<u8> = []
+    let cur_s = f_starts[0]
+    let cur_e = f_ends[0]
+    let cur_p = f_prios[0]
+    for i in 1..f_starts.len() {
+        let s = f_starts[i]
+        let e = f_ends[i]
+        if s <= cur_e + 12i64 {
+            if e > cur_e { cur_e = e }
+            if f_prios[i] > cur_p { cur_p = f_prios[i] }
+        } else {
+            c_starts.push(cur_s); c_ends.push(cur_e); c_prio.push(cur_p)
+            cur_s = s; cur_e = e; cur_p = f_prios[i]
+        }
+    }
+    c_starts.push(cur_s); c_ends.push(cur_e); c_prio.push(cur_p)
+
+    let chosen: Vec<bool> = Vec.filled<bool>(c_starts.len(), false)
+    let used_chars: u64 = 0u64
+    let picked_any = false
+    for pass_p in 0..2u8 {
+        let want_hi = pass_p == 0u8
+        for ci in 0..c_starts.len() {
+            if chosen[ci] { continue }
+            if want_hi && c_prio[ci] < 2u8 { continue }
+            let s0: u64 = if c_starts[ci] > 4i64 { (c_starts[ci] - 4i64).to_u64() } else { 0u64 }
+            let e0: u64 = if c_ends[ci] + 3i64 > 0i64 { (c_ends[ci] + 3i64).to_u64() } else { s0 + 1u64 }
+            if e0 > n_lines { e0 = n_lines }
+            if e0 > s0 + 120u64 { e0 = s0 + 120u64 }
+            let est = (e0 - s0) * 65u64
+            if !picked_any || used_chars + est <= file_char_budget {
+                chosen[ci] = true
+                used_chars += est
+                picked_any = true
+            }
+        }
+    }
+
+    let wrote_any = false
+    for ci in 0..c_starts.len() {
+        if !chosen[ci] { continue }
+        if !wrote_any {
+            out.push_str("```")
+            out.push_str(lang)
+            out.push_byte('\n')
+            wrote_any = true
+        } else {
+            out.push_str("\n... (gap) ...\n\n")
+        }
+        let s0: u64 = if c_starts[ci] > 4i64 { (c_starts[ci] - 4i64).to_u64() } else { 0u64 }
+        let e0: u64 = if c_ends[ci] + 3i64 > 0i64 { (c_ends[ci] + 3i64).to_u64() } else { s0 + 1u64 }
+        if e0 > n_lines { e0 = n_lines }
+        if e0 > s0 + 120u64 { e0 = s0 + 120u64 }
+        for li in s0..e0 {
+            out.push_u64(li + 1u64)
+            out.push_byte('\t')
+            out.push_bytes(b[l_starts[li].to_u64()..l_ends[li].to_u64()])
+            out.push_byte('\n')
+        }
+    }
+    if wrote_any { out.push_str("```\n") }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Shared rich `explore` report formatter (1:1 structural parity with `orig`, zero Map.lookup clones!).
+priv fn v1_format_rich_explore(
+    query: str,
+    seed_count: u64,
+    file_order: Vec<str>,
+    file_lang: Map<str, str>,
+    file_body: Map<str, str>,
+    file_outlines: Map<str, Vec<str>>,
+    file_spans: Map<str, Vec<ExploreFileSpan>>,
+    in_lines: Vec<str>,
+    out_lines: Vec<str>,
+    poly_lines: Vec<str>,
+    blast_by_file: Map<str, Vec<str>>,
+    blast_total: u64,
+    affected_tests: Vec<str>,
+) -> str {
+    let out: Vec<str> = [
+        "**Exploration: $query**",
+        "Found $seed_count symbols across ${file_order.len()} files.",
+        "",
+    ]
+
+    if !in_lines.is_empty() || !out_lines.is_empty() || !poly_lines.is_empty() {
+        out.push("**Flow — callers, callees & dynamic dispatch**")
+        let cap_in = if in_lines.len() > 20u64 { 20u64 } else { in_lines.len() }
+        for i in 0..cap_in { out.push("- <- ${in_lines[i]}") }
+        let cap_out = if out_lines.len() > 20u64 { 20u64 } else { out_lines.len() }
+        for i in 0..cap_out { out.push("- -> ${out_lines[i]}") }
+        if !poly_lines.is_empty() {
+            out.push("")
+            out.push("**Polymorphism & implementations (${poly_lines.len()} links)**")
+            let cap_p = if poly_lines.len() > 15u64 { 15u64 } else { poly_lines.len() }
+            for i in 0..cap_p { out.push("- ${poly_lines[i]}") }
+        }
+        out.push("")
+    }
+
+    if blast_total > 0u64 {
+        out.push("**Blast radius — what depends on these ($blast_total symbols across ${blast_by_file.len()} files)**")
+        let bkeys = blast_by_file.keys_view()
+        let cap_bf = if bkeys.len() > 25u64 { 25u64 } else { bkeys.len() }
+        for bi in 0..cap_bf {
+            let fp = bkeys[bi]
+            if blast_by_file.get_view(fp) is .Some(syms) {
+                out.push("- `$fp`: ${std.text.join(syms, ", ")}")
+            }
+        }
+        if !affected_tests.is_empty() {
+            out.push("")
+            out.push("**Affected tests (${affected_tests.len()} files):** ${std.text.join(affected_tests, ", ")}")
+        }
+        out.push("")
+    }
+
+    let empty_s: str = ""
+    let empty_ol: Vec<str> = []
+    let empty_sp: Vec<ExploreFileSpan> = []
+    let total_budget: u64 = 32_000u64
+    let used_chars: u64 = 0u64
+    let rendered_files: u64 = 0u64
+    let not_shown: Vec<str> = []
+    for fi in 0..file_order.len() {
+        let fp = file_order[fi]
+        let rem = if total_budget > used_chars + 400u64 { total_budget - used_chars } else { 0u64 }
+        if rendered_files >= 6u64 || rem < 1200u64 {
+            not_shown.push(fp.clone())
+            continue
+        }
+        let per_file = if rem < 8000u64 { rem } else { 8000u64 }
+        let ev: view str = empty_s[0..0]
+        let lg: view str = match file_lang.get_view(fp) { .Some(v) => v, .None => ev }
+        let bd: view str = match file_body.get_view(fp) { .Some(v) => v, .None => ev }
+        let ol = match file_outlines.get_view(fp) { .Some(v) => v.view_of(), .None => empty_ol.view_of() }
+        let sp = match file_spans.get_view(fp) { .Some(v) => v.view_of(), .None => empty_sp.view_of() }
+        let sec = v1_render_file_source_section(fp, lg, bd, ol, sp, per_file)
+        used_chars += sec.len()
+        rendered_files += 1u64
+        out.push(sec)
+    }
+
+    if !not_shown.is_empty() {
+        out.push("**Not shown above:** ${std.text.join(not_shown, ", ")}")
+    }
+    out.push("> Verbatim line-numbered source for $rendered_files files is included above.")
+    truncate_mcp_output(std.text.join(out, "\n"), 36_000u64)
+}
+
+/// 2-Wave (2 WAN RTTs total!) 1:1-rich live Spanner `explore`:
+/// - Wave 1 (1 RPC): `SEARCH()` + exact/prefix top-12 seeds WITH `LEFT JOIN file_contents` (source bodies ride free!).
+/// - Wave 2 (3 concurrent RPCs pipelined on ONE HTTP/2 channel = 1 WAN RTT!):
+///     Stream A: 1-hop incoming + outgoing edges (incl. dynamic dispatch `registers`/`routes_to`/`renders`)
+///     Stream B: Deduplicated 2-hop blast-radius (`idx_edges_target_kind` CTE -> blast radius + affected tests!)
+///     Stream C: Polymorphism (`extends`/`implements` links) + same-file sibling outlines/glue spans (`UNION ALL`)!
+pub fn v1_tool_explore(mut sess: SpannerV1Session, query: str) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let qtrim = query.trim().clone()
+    let rq = v1_sanitize_rquery(qtrim)
+    let qlow = ascii_lower(qtrim)
+
+    // Wave 1 (1 RPC): Top 8 seeds + full verbatim file contents in one round trip
+    let sql_seeds = "SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.language, n.start_line, n.end_line, COALESCE(n.signature, ''), COALESCE(fc.content, ''), CASE WHEN n.name = @q THEN 1000 WHEN n.name_lower = @qlow THEN 900 WHEN STARTS_WITH(n.name_lower, @qlow) THEN 600 ELSE 100 END AS rank_score FROM nodes n LEFT JOIN file_contents fc ON fc.path = n.file_path WHERE n.name_lower = @qlow OR SEARCH(n.name_tokens, @rq) OR SEARCH(n.qname_tokens, @rq) ORDER BY rank_score DESC, n.name ASC LIMIT 8"
+    let seeds = v1_query_rows(mut sess, sql_seeds, [("q", qtrim), ("qlow", qlow), ("rq", rq)], [], [], 11u64)?
+    if seeds.is_empty() { return .Ok("No matching symbols found for \"$query\".") }
+
+    let seed_ids: Vec<str> = []
+    let file_order: Vec<str> = []
+    let file_seen: Set<str> = Set.new()
+    let file_lang: Map<str, str> = Map.new()
+    let file_body: Map<str, str> = Map.new()
+    let file_spans: Map<str, Vec<ExploreFileSpan>> = Map.new()
+    let file_outlines: Map<str, Vec<str>> = Map.new()
+
+    for i in 0..seeds.len() {
+        let r = seeds[i]
+        if r.len() < 10u64 { continue }
+        seed_ids.push(r[0].clone())
+        let fp = r[4]
+        if !file_seen.contains(fp) {
+            file_seen.insert(fp.clone())
+            file_order.push(fp.clone())
+            file_lang.insert(fp.clone(), r[5].clone())
+            file_body.insert(fp.clone(), r[9].clone())
+        }
+        file_spans.push_entry(fp.clone(), ExploreFileSpan {
+            start_line: parse_i64_opt(r[6]) ?? 1i64,
+            end_line: parse_i64_opt(r[7]) ?? 1i64,
+            name: r[2].clone(),
+            kind: r[1].clone(),
+            priority: 3u8,
+        })
+    }
+
+    // Wave 2 (3 streams pipelined concurrently over 1 HTTP/2 channel = 1 WAN RTT, with LIMIT pushed before joins!)
+    // Note: `implements`/`extends` are already inside `sql_nbrs`, so `sql_ctx` only scans `nodes` by `file_path` (zero duplicate `edges` scans!).
+    let sql_nbrs = "WITH ein AS (SELECT e.id AS nbr_id, e.target AS seed_id, e.kind FROM edges e WHERE e.target IN UNNEST(@ids) AND e.kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'imports', 'registers', 'routes_to', 'renders', 'dispatches') LIMIT 40), eout AS (SELECT e.target AS nbr_id, e.id AS seed_id, e.kind FROM edges e WHERE e.id IN UNNEST(@ids) AND e.kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'imports', 'registers', 'routes_to', 'renders', 'dispatches') LIMIT 40) SELECT 'in' AS dir, ein.seed_id, src.name, src.kind, src.file_path, src.start_line, ein.kind FROM ein JOIN nodes src ON src.id = ein.nbr_id UNION ALL SELECT 'out' AS dir, eout.seed_id, dst.name, dst.kind, dst.file_path, dst.start_line, eout.kind FROM eout JOIN nodes dst ON dst.id = eout.nbr_id"
+    let sql_blast = "WITH h1 AS (SELECT DISTINCT e.id AS dep_id FROM edges e WHERE e.target IN UNNEST(@ids) AND e.kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'registers', 'routes_to', 'renders') LIMIT 50), h2 AS (SELECT DISTINCT e.id AS dep_id FROM h1 JOIN edges e ON e.target = h1.dep_id WHERE e.kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'registers', 'routes_to', 'renders') LIMIT 80), all_deps AS (SELECT dep_id FROM h1 UNION DISTINCT SELECT dep_id FROM h2) SELECT dep.name, dep.kind, dep.file_path, dep.start_line FROM all_deps a JOIN nodes dep ON dep.id = a.dep_id WHERE dep.id NOT IN UNNEST(@ids) LIMIT 80"
+    let sql_ctx = "SELECT 'sym' AS tag, n.name, n.kind, n.file_path, CAST(n.start_line AS STRING), CAST(n.end_line AS STRING), '' FROM nodes n WHERE n.file_path IN UNNEST(@files) AND n.kind NOT IN ('file', 'import', 'export') LIMIT 200"
+
+    let req1 = encode_v1_sql_request(sess.session_name, sql_nbrs, [], [], [("ids", seed_ids.clone())])
+    let req2 = encode_v1_sql_request(sess.session_name, sql_blast, [], [], [("ids", seed_ids)])
+    let req3 = encode_v1_sql_request(sess.session_name, sql_ctx, [], [], [("files", file_order.clone())])
+    let (nbrs, blast, ctx_rows) = v1_query_three_parallel(mut sess, req1.view_of(), 7u64, req2.view_of(), 4u64, req3.view_of(), 7u64)?
+
+    let in_lines: Vec<str> = []
+    let out_lines: Vec<str> = []
+    let poly_lines: Vec<str> = []
+    for ni in 0..nbrs.len() {
+        let r = nbrs[ni]
+        if r.len() >= 7u64 {
+            let line_s = "${r[2]} (${r[3]}) `${r[4]}:${r[5]}` [${r[6]}]"
+            if r[0] == "in" {
+                in_lines.push(line_s)
+                if r[6] == "implements" || r[6] == "extends" {
+                    poly_lines.push("implemented/extended by **${r[2]}** (${r[3]}) `${r[4]}:${r[5]}` [${r[6]}]")
+                }
+            } else {
+                out_lines.push(line_s)
+                if r[6] == "implements" || r[6] == "extends" {
+                    poly_lines.push("implements/extends **${r[2]}** (${r[3]}) `${r[4]}:${r[5]}` [${r[6]}]")
+                }
+            }
+            // Glue caller/callee living inside a surfaced file earns a cluster span too!
+            if file_seen.contains(r[4]) {
+                let sl = parse_i64_opt(r[5]) ?? 1i64
+                file_spans.push_entry(r[4].clone(), ExploreFileSpan { start_line: sl, end_line: sl + 15i64, name: r[2].clone(), kind: r[3].clone(), priority: 2u8 })
+            }
+        }
+    }
+
+    for ci in 0..ctx_rows.len() {
+        let r = ctx_rows[ci]
+        if r.len() < 7u64 { continue }
+        if r[0] == "sym" {
+            file_outlines.push_entry(r[3].clone(), "${r[1]}(${r[2]})")
+            file_spans.push_entry(r[3].clone(), ExploreFileSpan {
+                start_line: parse_i64_opt(r[4]) ?? 1i64,
+                end_line: parse_i64_opt(r[5]) ?? 1i64,
+                name: r[1].clone(),
+                kind: r[2].clone(),
+                priority: 1u8,
+            })
+        }
+    }
+
+    let blast_by_file: Map<str, Vec<str>> = Map.new()
+    let test_seen: Set<str> = Set.new()
+    let affected_tests: Vec<str> = []
+    for bi in 0..blast.len() {
+        let r = blast[bi]
+        if r.len() < 4u64 { continue }
+        let fp = r[2]
+        let cur_len = match blast_by_file.get_view(fp) { .Some(v) => v.len(), .None => 0u64 }
+        if cur_len < 6u64 {
+            blast_by_file.push_entry(fp.clone(), "${r[0]}:${r[3]}")
+        }
+        if v1_is_test_path(fp) && !test_seen.contains(fp) {
+            test_seen.insert(fp.clone())
+            affected_tests.push(fp.clone())
+        }
+    }
+
+    .Ok(v1_format_rich_explore(
+        query,
+        seeds.len(),
+        file_order,
+        file_lang,
+        file_body,
+        file_outlines,
+        file_spans,
+        in_lines,
+        out_lines,
+        poly_lines,
+        blast_by_file,
+        blast.len(),
+        affected_tests,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Zero-Bloat Streaming Packed CSR Hydrated from Live Spanner (1 WAN RTT Attach!)
+//     - Streams `PartialResultSet` chunks directly into flat SoA arenas (ZERO buffered
+//       `chunks`/`flat`/`rows` string tables!).
+//     - Packs nodes into flat UTF-8 `name_buf` + `sig_buf` + interned `files` (~4.4 MB / 81k nodes).
+//     - Packs edges into 8-byte CSR (`u32 target`, `u32 (line << 4 | kind_code)` — ZERO edge strings!).
+//     - Replaces all 4 `Map<str, Vec<u32>>` hash tables with flat sorted `(u64 hash, u32 idx)` arrays
+//       + 2-pass counting-sort `file_off/file_nodes` CSR (~3.4 MB total, O(log N) lookup!).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash)
+pub struct IdKey128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+@inline @overflow(wrap)
+pub fn v1_hash_id128_bytes(b: [u8]) -> IdKey128 {
+    let h1: u64 = 14695981039346656037u64
+    let h2: u64 = 1099511628211u64 ^ 0x9e3779b97f4a7c15u64
+    for i in 0..b.len() {
+        let c = b[i].to_u64()
+        h1 = (h1 ^ c) * 1099511628211u64
+        h2 = (h2 ^ (c + i)) * 0xbf58476d1ce4e5b9u64
+    }
+    IdKey128 { hi: h1, lo: h2 ^ b.len() }
+}
+
+@inline @overflow(wrap)
+pub fn v1_hash_lower32_bytes(b: [u8]) -> u32 {
+    let h: u32 = 2166136261u32
+    for i in 0..b.len() {
+        let c = b[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        h = (h ^ lc.to_u32()) * 16777619u32
+    }
+    h
+}
+
+@inline @overflow(wrap)
+pub fn v1_hash_lower32(s: str) -> u32 {
+    let b: [u8] = s
+    v1_hash_lower32_bytes(b)
+}
+
+@inline @overflow(wrap)
+pub fn v1_parse_u32_bytes(b: [u8]) -> u32 {
+    let acc: u64 = 0u64
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            acc = acc * 10u64 + (c - '0').to_u64()
+            if acc > 268_435_455u64 { return 268_435_455u32 }
+        } else if i > 0u64 {
+            break
+        }
+    }
+    acc.to_u32()
+}
+
+@inline
+pub fn v1_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@inline
+pub fn v1_bytes_eq_lower(a: [u8], b_lower: [u8]) -> bool {
+    if a.len() != b_lower.len() { return false }
+    for i in 0..a.len() {
+        let ca = a[i]
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        if la != b_lower[i] { return false }
+    }
+    true
+}
+
+@inline
+pub fn v1_bytes_contains_lower(hay: [u8], needle_lower: [u8]) -> bool {
+    let nl = needle_lower.len()
+    if nl == 0u64 { return true }
+    if hay.len() < nl { return false }
+    let first = needle_lower[0]
+    let max_i = hay.len() - nl + 1u64
+    for i in 0..max_i {
+        let c = hay[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc == first {
+            let ok = true
+            for j in 1u64..nl {
+                let cj = hay[i + j]
+                let lj = if cj >= 'A' && cj <= 'Z' { cj + 32u8 } else { cj }
+                if lj != needle_lower[j] { ok = false; break }
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+@inline
+pub fn v1_node_kind_code_bytes(b: [u8]) -> u8 {
+    let n = b.len()
+    if n == 4u64 {
+        if v1_bytes_eq(b, "file") { return 0u8 }
+        if v1_bytes_eq(b, "enum") { return 8u8 }
+        return 21u8
+    }
+    if n == 5u64 {
+        if v1_bytes_eq(b, "class") { return 3u8 }
+        if v1_bytes_eq(b, "trait") { return 6u8 }
+        if v1_bytes_eq(b, "route") { return 16u8 }
+        return 21u8
+    }
+    if n == 6u64 {
+        if v1_bytes_eq(b, "method") { return 2u8 }
+        if v1_bytes_eq(b, "struct") { return 4u8 }
+        if v1_bytes_eq(b, "import") { return 13u8 }
+        if v1_bytes_eq(b, "export") { return 14u8 }
+        if v1_bytes_eq(b, "module") { return 17u8 }
+        return 21u8
+    }
+    if n == 8u64 {
+        if v1_bytes_eq(b, "function") { return 1u8 }
+        if v1_bytes_eq(b, "protocol") { return 7u8 }
+        if v1_bytes_eq(b, "constant") { return 10u8 }
+        if v1_bytes_eq(b, "variable") { return 11u8 }
+        if v1_bytes_eq(b, "property") { return 12u8 }
+        return 21u8
+    }
+    if n == 9u64 {
+        if v1_bytes_eq(b, "interface") { return 5u8 }
+        if v1_bytes_eq(b, "component") { return 15u8 }
+        if v1_bytes_eq(b, "namespace") { return 18u8 }
+        return 21u8
+    }
+    if n == 10u64 && v1_bytes_eq(b, "type_alias") { return 9u8 }
+    if n == 11u64 {
+        if v1_bytes_eq(b, "enum_member") { return 19u8 }
+        if v1_bytes_eq(b, "constructor") { return 20u8 }
+    }
+    21u8
+}
+
+@inline
+pub fn v1_csr_edge_code_bytes(b: [u8]) -> u8 {
+    let n = b.len()
+    if n == 5u64 && v1_bytes_eq(b, "calls") { return 1u8 }
+    if n == 7u64 {
+        if v1_bytes_eq(b, "imports") { return 2u8 }
+        if v1_bytes_eq(b, "extends") { return 4u8 }
+        if v1_bytes_eq(b, "renders") { return 14u8 }
+        return 6u8
+    }
+    if n == 9u64 {
+        if v1_bytes_eq(b, "registers") { return 12u8 }
+        if v1_bytes_eq(b, "routes_to") { return 13u8 }
+        return 6u8
+    }
+    if n == 10u64 {
+        if v1_bytes_eq(b, "implements") { return 5u8 }
+        if v1_bytes_eq(b, "references") { return 6u8 }
+        if v1_bytes_eq(b, "dispatches") { return 15u8 }
+        return 6u8
+    }
+    if n == 12u64 && v1_bytes_eq(b, "instantiates") { return 9u8 }
+    6u8
+}
+
+/// Zero-alloc camelCase + snake_case/delimiter identifier segment hasher over raw UTF-8 `[u8]`!
+/// Emits the exact same >=2-byte lowercase segment hashes as `split_identifier_segments` without
+/// allocating a single `Vec<str>` or `str`!
+@inline
+priv fn v1_is_ident_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn v1_push_seg_hashes_bytes(b: [u8], idx: u32, mut seg_hashes: Vec<u32>, mut seg_nodes: Vec<u32>) {
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && !v1_is_ident_alnum(b[i]) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        i += 1u64
+        while i < n && v1_is_ident_alnum(b[i]) {
+            let prev = b[i - 1u64]
+            let cur = b[i]
+            let prev_lower = prev >= 'a' && prev <= 'z'
+            let prev_digit = prev >= '0' && prev <= '9'
+            let cur_upper = cur >= 'A' && cur <= 'Z'
+            let next_lower = (i + 1u64) < n && b[i + 1u64] >= 'a' && b[i + 1u64] <= 'z'
+            let prev_upper = prev >= 'A' && prev <= 'Z'
+            if (prev_lower || prev_digit) && cur_upper { break }
+            if prev_upper && cur_upper && next_lower { break }
+            i += 1u64
+        }
+        if i - start >= 2u64 {
+            seg_hashes.push(v1_hash_lower32_bytes(b[start..i]))
+            seg_nodes.push(idx)
+        }
+    }
+}
+
+/// Extracts a zero-copy `(start, end, true)` slice span for `google.protobuf.Value.string_value`
+/// (field 3, wire type 2) directly inside `sub: [u8]` — ZERO heap allocation!
+@inline
+pub fn v1_pb_value_str_span(sub: [u8]) -> (u64, u64, bool) {
+    let p: u64 = 0u64
+    let n = sub.len()
+    while p < n {
+        let .Some(tag) = sp_read_varint(sub, mut p) else { return (0u64, 0u64, false) }
+        let f = tag >> 3u64
+        let wt = tag & 7u64
+        if f == 3u64 && wt == 2u64 {
+            let .Some(ln) = sp_read_varint(sub, mut p) else { return (0u64, 0u64, false) }
+            if ln <= n - p { return (p, p + ln, true) }
+            return (0u64, 0u64, false)
+        } else if !sp_skip_field(sub, mut p, wt) {
+            return (0u64, 0u64, false)
+        }
+    }
+    (0u64, 0u64, false)
+}
+
+/// Single-pass tag-skipping pre-scan over one `PartialResultSet` frame: updates `ncols` if
+/// metadata is present and returns `(total_field2_values, frame_chunked_value)` with ZERO allocs!
+pub fn v1_scan_prs_frame(d: [u8], mut ncols: u64) -> (u64, bool) {
+    let p: u64 = 0u64
+    let n = d.len()
+    let val_cnt: u64 = 0u64
+    let chunked = false
+    while p < n {
+        let .Some(tag) = sp_read_varint(d, mut p) else { break }
+        let f = tag >> 3u64
+        let wt = tag & 7u64
+        if f == 1u64 && wt == 2u64 {
+            let .Some(ln) = sp_read_varint(d, mut p) else { break }
+            if ln > n - p { break }
+            let mc = sp_count_metadata_cols(d[p..(p + ln)])
+            if mc > 0u64 { ncols = mc }
+            p += ln
+        } else if f == 2u64 && wt == 2u64 {
+            let .Some(ln) = sp_read_varint(d, mut p) else { break }
+            if ln > n - p { break }
+            val_cnt += 1u64
+            p += ln
+        } else if f == 3u64 && wt == 0u64 {
+            let .Some(cv) = sp_read_varint(d, mut p) else { break }
+            chunked = cv != 0u64
+        } else if !sp_skip_field(d, mut p, wt) {
+            break
+        }
+    }
+    (val_cnt, chunked)
+}
+
+priv fn v1_node_kind_str(c: u8) -> str {
+    match c {
+        0u8 => "file"
+        1u8 => "function"
+        2u8 => "method"
+        3u8 => "class"
+        4u8 => "struct"
+        5u8 => "interface"
+        6u8 => "trait"
+        7u8 => "protocol"
+        8u8 => "enum"
+        9u8 => "type_alias"
+        10u8 => "constant"
+        11u8 => "variable"
+        12u8 => "property"
+        13u8 => "import"
+        14u8 => "export"
+        15u8 => "component"
+        16u8 => "route"
+        17u8 => "module"
+        18u8 => "namespace"
+        19u8 => "enum_member"
+        20u8 => "constructor"
+        _ => "symbol"
+    }
+}
+
+priv fn v1_csr_edge_str(c: u8) -> str {
+    match c {
+        1u8 => "calls"
+        2u8 => "imports"
+        4u8 => "extends"
+        5u8 => "implements"
+        6u8 => "references"
+        9u8 => "instantiates"
+        12u8 => "registers"
+        13u8 => "routes_to"
+        14u8 => "renders"
+        15u8 => "dispatches"
+        _ => "references"
+    }
+}
+
+/// Iterative in-place quicksort over parallel `(keys: Vec<u32>, vals: Vec<u32>)` arrays.
+/// Zero recursion depth risk, zero extra heap allocations, half the cache footprint of `u64` keys!
+pub fn v1_sort_u32_u32(mut keys: Vec<u32>, mut vals: Vec<u32>) {
+    let n = keys.len()
+    if n <= 1u64 { return }
+    let lo_stk: Vec<u64> = [0u64]
+    let hi_stk: Vec<u64> = [n - 1u64]
+    while !lo_stk.is_empty() {
+        let lo = try { lo_stk.pop()? } catch { std.NotFound => break }
+        let hi = try { hi_stk.pop()? } catch { std.NotFound => break }
+        if hi <= lo { continue }
+        if hi - lo <= 16u64 {
+            for i in (lo + 1u64)..(hi + 1u64) {
+                let kk = keys[i]
+                let kv = vals[i]
+                let j = i
+                while j > lo && keys[j - 1u64] > kk {
+                    keys[j] = keys[j - 1u64]
+                    vals[j] = vals[j - 1u64]
+                    j -= 1u64
+                }
+                keys[j] = kk
+                vals[j] = kv
+            }
+            continue
+        }
+        let mid = lo + ((hi - lo) >> 1u64)
+        let piv = keys[mid]
+        let i = lo
+        let j = hi
+        while i <= j {
+            while keys[i] < piv { i += 1u64 }
+            while keys[j] > piv {
+                if j == 0u64 { break }
+                j -= 1u64
+            }
+            if i <= j {
+                let tk = keys[i]; keys[i] = keys[j]; keys[j] = tk
+                let tv = vals[i]; vals[i] = vals[j]; vals[j] = tv
+                i += 1u64
+                if j == 0u64 { break }
+                j -= 1u64
+            }
+        }
+        if lo < j { lo_stk.push(lo); hi_stk.push(j) }
+        if i < hi { lo_stk.push(i); hi_stk.push(hi) }
+    }
+}
+
+@inline
+pub fn v1_lower_bound_u32(keys: Vec<u32>, target: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if keys[mid] < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn v1_compact_u32(move v: Vec<u32>) -> Vec<u32> {
+    if v.cap() <= v.len() + (v.len() >> 3u64) { return move v }
+    let out: Vec<u32> = Vec.with_capacity<u32>(v.len())
+    out.append_copy(v)
+    out
+}
+
+priv fn v1_compact_u8(move v: Vec<u8>) -> Vec<u8> {
+    if v.cap() <= v.len() + (v.len() >> 3u64) { return move v }
+    let out: Vec<u8> = Vec.with_capacity<u8>(v.len())
+    out.append_copy(v)
+    out
+}
+
+pub struct RemoteCsrCache {
+    pub node_count: u32
+    pub file_count: u32
+    pub edge_count: u32
+    // Interned files (3.4k entries instead of 81k copies!)
+    pub files: Vec<str>
+    pub file_langs: Vec<str>
+    pub file_path_to_id: Map<str, u32>
+    // Compact SoA node table + flat UTF-8 arenas (zero per-node str heap allocations!)
+    pub node_file: Vec<u32>
+    pub node_kind: Vec<u8>
+    pub node_start: Vec<u32>
+    pub node_end: Vec<u32>
+    pub name_off: Vec<u32>
+    pub name_buf: Vec<u8>
+    pub sig_off: Vec<u32>
+    pub sig_buf: Vec<u8>
+    // Flat sorted/CSR lookup indexes (zero Map<str, Vec<u32>> bloat!)
+    pub file_off: Vec<u32>
+    pub file_nodes: Vec<u32>
+    pub name_hashes: Vec<u32>
+    pub name_nodes: Vec<u32>
+    pub seg_hashes: Vec<u32>
+    pub seg_nodes: Vec<u32>
+    // 8-byte packed CSR adjacency (`meta = (line << 4) | kind_code`, zero edge strings!)
+    pub out_off: Vec<u32>
+    pub out_dst: Vec<u32>
+    pub out_meta: Vec<u32>
+    pub in_off: Vec<u32>
+    pub in_src: Vec<u32>
+    pub in_meta: Vec<u32>
+    // On-demand `file_contents` cache
+    pub file_cache: Map<str, str>
+}
+
+priv fn csr_node_name(cache: RemoteCsrCache, idx: u64) -> str {
+    let s = cache.name_off[idx].to_u64()
+    let e = cache.name_off[idx + 1u64].to_u64()
+    if e <= s || e > cache.name_buf.len() { return "" }
+    utf8_slice_opt(cache.name_buf.view_of()[s..e]) ?? ""
+}
+
+priv fn csr_node_sig(cache: RemoteCsrCache, idx: u64) -> str {
+    let s = cache.sig_off[idx].to_u64()
+    let e = cache.sig_off[idx + 1u64].to_u64()
+    if e <= s || e > cache.sig_buf.len() { return "" }
+    utf8_slice_opt(cache.sig_buf.view_of()[s..e]) ?? ""
+}
+
+/// Zero-alloc streaming node column consumer: feeds one complete column `[u8]` directly into
+/// flat UTF-8 arenas + `Map<Vec<u8>, u32>.index_of_slice_opt` file interning + `[u8]` segment hasher!
+priv fn v1_consume_node_col(
+    val: [u8],
+    mut col: u64,
+    ncols: u64,
+    mut row_id: IdKey128,
+    mut row_kind: u8,
+    mut row_file_id: u32,
+    mut row_file_is_new: bool,
+    mut row_start: u32,
+    mut row_end: u32,
+    mut files: Vec<str>,
+    mut file_langs: Vec<str>,
+    mut file_path_to_id: Map<str, u32>,
+    mut file_bytes_to_id: Map<Vec<u8>, u32>,
+    mut node_file: Vec<u32>,
+    mut node_kind: Vec<u8>,
+    mut node_start: Vec<u32>,
+    mut node_end: Vec<u32>,
+    mut name_off: Vec<u32>,
+    mut name_bytes: std.bytes.Bytes,
+    mut sig_off: Vec<u32>,
+    mut sig_bytes: std.bytes.Bytes,
+    mut name_hashes: Vec<u32>,
+    mut name_nodes: Vec<u32>,
+    mut seg_hashes: Vec<u32>,
+    mut seg_nodes: Vec<u32>,
+    mut id_to_idx: Map<IdKey128, u32>,
+) {
+    let idx = node_kind.len().to_u32()
+    if col == 0u64 {
+        row_id = v1_hash_id128_bytes(val)
+    } else if col == 1u64 {
+        row_kind = v1_node_kind_code_bytes(val)
+    } else if col == 2u64 {
+        name_off.push(name_bytes.len().to_u32())
+        if !val.is_empty() {
+            name_bytes.push_bytes(val)
+            name_hashes.push(v1_hash_lower32_bytes(val))
+            name_nodes.push(idx)
+            if row_kind != 0u8 && row_kind != 13u8 && row_kind != 14u8 {
+                v1_push_seg_hashes_bytes(val, idx, mut seg_hashes, mut seg_nodes)
+            }
+        }
+    } else if col == 3u64 {
+        match file_bytes_to_id.index_of_slice_opt(val) {
+            .Some(slot) => {
+                row_file_id = file_bytes_to_id.values_view()[slot]
+                row_file_is_new = false
+            }
+            .None => {
+                let nf = files.len().to_u32()
+                let fp_str = utf8_slice_opt(val) ?? ""
+                let fp_vec: Vec<u8> = Vec.with_capacity<u8>(val.len())
+                fp_vec.push_bytes(val)
+                files.push(fp_str.clone())
+                file_langs.push("")
+                file_path_to_id.insert(move fp_str, nf)
+                file_bytes_to_id.insert(move fp_vec, nf)
+                row_file_id = nf
+                row_file_is_new = true
+            }
+        }
+    } else if col == 4u64 {
+        if row_file_is_new && !val.is_empty() {
+            file_langs[row_file_id.to_u64()] = utf8_slice_opt(val) ?? ""
+        }
+    } else if col == 5u64 {
+        let sl = v1_parse_u32_bytes(val)
+        row_start = if sl > 0u32 { sl } else { 1u32 }
+    } else if col == 6u64 {
+        let el = v1_parse_u32_bytes(val)
+        row_end = if el > 0u32 { el } else { row_start }
+    } else if col == 7u64 {
+        sig_off.push(sig_bytes.len().to_u32())
+        if !val.is_empty() { sig_bytes.push_bytes(val) }
+        id_to_idx.insert(row_id, idx)
+        node_file.push(row_file_id)
+        node_kind.push(row_kind)
+        node_start.push(row_start)
+        node_end.push(row_end)
+    }
+    col += 1u64
+    if col >= ncols { col = 0u64 }
+}
+
+/// Zero-alloc streaming edge column consumer: hashes `src`/`dst` IDs and parses `kind`/`line`
+/// straight from `[u8]` slices inside the gRPC frame (ZERO string allocs across all 933k columns!).
+priv fn v1_consume_edge_col(
+    val: [u8],
+    mut col: u64,
+    ncols: u64,
+    mut row_src: IdKey128,
+    mut row_dst: IdKey128,
+    mut row_ek: u8,
+    id_to_idx: Map<IdKey128, u32>,
+    mut esrc: Vec<u32>,
+    mut edst: Vec<u32>,
+    mut emeta: Vec<u32>,
+    mut out_deg: Vec<u32>,
+    mut in_deg: Vec<u32>,
+) {
+    if col == 0u64 {
+        row_src = v1_hash_id128_bytes(val)
+    } else if col == 1u64 {
+        row_dst = v1_hash_id128_bytes(val)
+    } else if col == 2u64 {
+        row_ek = v1_csr_edge_code_bytes(val)
+    } else if col == 3u64 {
+        if id_to_idx.lookup(row_src) is .Some(si) && id_to_idx.lookup(row_dst) is .Some(di) {
+            let ln_u = v1_parse_u32_bytes(val)
+            esrc.push(si)
+            edst.push(di)
+            emeta.push((ln_u << 4u32) | (row_ek.to_u32() & 15u32))
+            out_deg[si.to_u64()] += 1u32
+            in_deg[di.to_u64()] += 1u32
+        }
+    }
+    col += 1u64
+    if col >= ncols { col = 0u64 }
+}
+
+/// Streams `nodes` and `edges` concurrently over ONE HTTP/2 channel (1 WAN RTT!) directly from
+/// `[u8]` protobuf slices into compact flat UTF-8 arenas + 8-byte packed CSR + sorted hash arrays!
+/// Zero intermediate `Vec<str>` rows; drops transient maps immediately and trims heap to OS!
+pub fn v1_hydrate_remote_csr(mut sess: SpannerV1Session) -> Result<RemoteCsrCache, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sql_n = "SELECT id, kind, name, file_path, language, start_line, end_line, COALESCE(signature, '') FROM nodes"
+    let sql_e = "SELECT id, target, kind, COALESCE(line, 0) FROM edges WHERE kind IN ('calls', 'references', 'instantiates', 'implements', 'extends', 'imports', 'registers', 'routes_to', 'renders', 'dispatches')"
+    let req1 = encode_v1_sql_request(sess.session_name, sql_n, [], [], [])
+    let req2 = encode_v1_sql_request(sess.session_name, sql_e, [], [], [])
+
+    // Open BOTH streams simultaneously -> 1 WAN RTT!
+    let o1 = spanner_call_options(sess.token, sess.db_res, 120_000u64, false)?
+    let r1 = try {
+        grpc.Channel.server_stream(mut sess.ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", req1.view_of(), move o1)?
+    } catch { st => return .Err("csr stream nodes failed (${st.code}): ${st.message}") }
+    let o2 = match spanner_call_options(sess.token, sess.db_res, 120_000u64, false) {
+        .Ok(o) => move o
+        .Err(e) => { grpc.Channel.release(mut sess.ch, r1); return .Err(e) }
+    }
+    let r2 = try {
+        grpc.Channel.server_stream(mut sess.ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", req2.view_of(), move o2)?
+    } catch { st => { grpc.Channel.release(mut sess.ch, r1); return .Err("csr stream edges failed (${st.code}): ${st.message}") } }
+
+    // 1. Stream `nodes` straight from `[u8]` protobuf slices into flat arenas (ZERO `Vec<str>`!)
+    let files: Vec<str> = []
+    let file_langs: Vec<str> = []
+    let file_path_to_id: Map<str, u32> = Map.new()
+    let file_bytes_to_id: Map<Vec<u8>, u32> = Map.with_capacity<Vec<u8>, u32>(1024u64)
+    let node_file: Vec<u32> = Vec.with_capacity<u32>(16384u64)
+    let node_kind: Vec<u8> = Vec.with_capacity<u8>(16384u64)
+    let node_start: Vec<u32> = Vec.with_capacity<u32>(16384u64)
+    let node_end: Vec<u32> = Vec.with_capacity<u32>(16384u64)
+    let name_off: Vec<u32> = Vec.with_capacity<u32>(16384u64)
+    let name_bytes = std.bytes.Bytes.with_capacity(262144u64)
+    let sig_off: Vec<u32> = Vec.with_capacity<u32>(16384u64)
+    let sig_bytes = std.bytes.Bytes.with_capacity(262144u64)
+    let name_hashes: Vec<u32> = Vec.with_capacity<u32>(16384u64)
+    let name_nodes: Vec<u32> = Vec.with_capacity<u32>(16384u64)
+    let seg_hashes: Vec<u32> = Vec.with_capacity<u32>(32768u64)
+    let seg_nodes: Vec<u32> = Vec.with_capacity<u32>(32768u64)
+    let id_to_idx: Map<IdKey128, u32> = Map.with_capacity<IdKey128, u32>(16384u64)
+
+    let n_cols: u64 = 8u64
+    let n_col: u64 = 0u64
+    let n_has_carry = false
+    let n_carry_buf = std.bytes.Bytes.with_capacity(256u64)
+    let row_id = IdKey128 { hi: 0u64, lo: 0u64 }
+    let row_kind: u8 = 0u8
+    let row_file_id: u32 = 0u32
+    let row_file_is_new = false
+    let row_start: u32 = 1u32
+    let row_end: u32 = 1u32
+    let empty_bytes: Vec<u8> = []
+
+    while true {
+        match try { grpc.Channel.recv(mut sess.ch, r1)? } catch {
+            st => {
+                grpc.Channel.release(mut sess.ch, r1); grpc.Channel.release(mut sess.ch, r2)
+                return .Err("csr nodes recv failed (${st.code}): ${st.message}")
+            }
+        } {
+            .Some(payload) => {
+                let d = payload.view_of()
+                let (total_vals, frame_chunked) = v1_scan_prs_frame(d, mut n_cols)
+                let p: u64 = 0u64
+                let n = d.len()
+                let vi: u64 = 0u64
+                while p < n {
+                    let .Some(tag) = sp_read_varint(d, mut p) else { break }
+                    let f = tag >> 3u64
+                    let wt = tag & 7u64
+                    if f == 2u64 && wt == 2u64 {
+                        let .Some(ln) = sp_read_varint(d, mut p) else { break }
+                        if ln > n - p { break }
+                        let sub = d[p..(p + ln)]
+                        p += ln
+                        let (vs, ve, is_s) = v1_pb_value_str_span(sub)
+                        let vslice = if is_s { sub[vs..ve] } else { empty_bytes.view_of() }
+                        if vi == 0u64 && n_has_carry {
+                            if is_s { n_carry_buf.push_bytes(vslice) }
+                            if total_vals == 1u64 && frame_chunked {
+                                // Still split across 3+ frames
+                            } else {
+                                v1_consume_node_col(
+                                    n_carry_buf.view_of(), mut n_col, n_cols,
+                                    mut row_id, mut row_kind, mut row_file_id, mut row_file_is_new, mut row_start, mut row_end,
+                                    mut files, mut file_langs, mut file_path_to_id, mut file_bytes_to_id,
+                                    mut node_file, mut node_kind, mut node_start, mut node_end,
+                                    mut name_off, mut name_bytes, mut sig_off, mut sig_bytes,
+                                    mut name_hashes, mut name_nodes, mut seg_hashes, mut seg_nodes, mut id_to_idx,
+                                )
+                                n_carry_buf.clear()
+                                n_has_carry = false
+                            }
+                        } else if vi + 1u64 == total_vals && frame_chunked {
+                            n_carry_buf.clear()
+                            if is_s { n_carry_buf.push_bytes(vslice) }
+                            n_has_carry = true
+                        } else {
+                            v1_consume_node_col(
+                                vslice, mut n_col, n_cols,
+                                mut row_id, mut row_kind, mut row_file_id, mut row_file_is_new, mut row_start, mut row_end,
+                                mut files, mut file_langs, mut file_path_to_id, mut file_bytes_to_id,
+                                mut node_file, mut node_kind, mut node_start, mut node_end,
+                                mut name_off, mut name_bytes, mut sig_off, mut sig_bytes,
+                                mut name_hashes, mut name_nodes, mut seg_hashes, mut seg_nodes, mut id_to_idx,
+                            )
+                        }
+                        vi += 1u64
+                    } else if !sp_skip_field(d, mut p, wt) {
+                        break
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    grpc.Channel.release(mut sess.ch, r1)
+    // Free transient byte-key intern table immediately (do NOT `.clear()` which retains capacity!)
+    file_bytes_to_id = Map.new()
+    name_off.push(name_bytes.len().to_u32())
+    sig_off.push(sig_bytes.len().to_u32())
+
+    let n_cnt = node_kind.len()
+    let out_deg: Vec<u32> = Vec.filled<u32>(n_cnt, 0u32)
+    let in_deg: Vec<u32> = Vec.filled<u32>(n_cnt, 0u32)
+
+    // 2. Stream `edges` straight from `[u8]` protobuf slices into 12-byte temp triples (ZERO `str` allocs!)
+    let esrc: Vec<u32> = Vec.with_capacity<u32>(32768u64)
+    let edst: Vec<u32> = Vec.with_capacity<u32>(32768u64)
+    let emeta: Vec<u32> = Vec.with_capacity<u32>(32768u64)
+    let e_cols: u64 = 4u64
+    let e_col: u64 = 0u64
+    let e_has_carry = false
+    let e_carry_buf = std.bytes.Bytes.with_capacity(128u64)
+    let row_src = IdKey128 { hi: 0u64, lo: 0u64 }
+    let row_dst = IdKey128 { hi: 0u64, lo: 0u64 }
+    let row_ek: u8 = 6u8
+
+    while true {
+        match try { grpc.Channel.recv(mut sess.ch, r2)? } catch {
+            st => {
+                grpc.Channel.release(mut sess.ch, r2)
+                return .Err("csr edges recv failed (${st.code}): ${st.message}")
+            }
+        } {
+            .Some(payload) => {
+                let d = payload.view_of()
+                let (total_vals, frame_chunked) = v1_scan_prs_frame(d, mut e_cols)
+                let p: u64 = 0u64
+                let n = d.len()
+                let vi: u64 = 0u64
+                while p < n {
+                    let .Some(tag) = sp_read_varint(d, mut p) else { break }
+                    let f = tag >> 3u64
+                    let wt = tag & 7u64
+                    if f == 2u64 && wt == 2u64 {
+                        let .Some(ln) = sp_read_varint(d, mut p) else { break }
+                        if ln > n - p { break }
+                        let sub = d[p..(p + ln)]
+                        p += ln
+                        let (vs, ve, is_s) = v1_pb_value_str_span(sub)
+                        let vslice = if is_s { sub[vs..ve] } else { empty_bytes.view_of() }
+                        if vi == 0u64 && e_has_carry {
+                            if is_s { e_carry_buf.push_bytes(vslice) }
+                            if total_vals == 1u64 && frame_chunked {
+                                // Still split across 3+ frames
+                            } else {
+                                v1_consume_edge_col(
+                                    e_carry_buf.view_of(), mut e_col, e_cols,
+                                    mut row_src, mut row_dst, mut row_ek,
+                                    id_to_idx, mut esrc, mut edst, mut emeta, mut out_deg, mut in_deg,
+                                )
+                                e_carry_buf.clear()
+                                e_has_carry = false
+                            }
+                        } else if vi + 1u64 == total_vals && frame_chunked {
+                            e_carry_buf.clear()
+                            if is_s { e_carry_buf.push_bytes(vslice) }
+                            e_has_carry = true
+                        } else {
+                            v1_consume_edge_col(
+                                vslice, mut e_col, e_cols,
+                                mut row_src, mut row_dst, mut row_ek,
+                                id_to_idx, mut esrc, mut edst, mut emeta, mut out_deg, mut in_deg,
+                            )
+                        }
+                        vi += 1u64
+                    } else if !sp_skip_field(d, mut p, wt) {
+                        break
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    grpc.Channel.release(mut sess.ch, r2)
+    // Deallocate transient ID hash table BEFORE allocating CSR arrays!
+    id_to_idx = Map.new()
+
+    // 3. Build 8-byte packed CSR adjacency (`out` + `in`)
+    let m = esrc.len()
+    let out_off: Vec<u32> = Vec.with_capacity<u32>(n_cnt + 1u64)
+    let in_off: Vec<u32> = Vec.with_capacity<u32>(n_cnt + 1u64)
+    let o_acc: u32 = 0u32
+    let i_acc: u32 = 0u32
+    for u in 0..n_cnt {
+        out_off.push(o_acc); o_acc += out_deg[u]
+        in_off.push(i_acc); i_acc += in_deg[u]
+    }
+    out_off.push(o_acc)
+    in_off.push(i_acc)
+    out_deg = []
+    in_deg = []
+
+    let out_cur = out_off.clone()
+    let in_cur = in_off.clone()
+    let out_dst: Vec<u32> = Vec.filled<u32>(m, 0u32)
+    let out_meta: Vec<u32> = Vec.filled<u32>(m, 0u32)
+    let in_src: Vec<u32> = Vec.filled<u32>(m, 0u32)
+    let in_meta: Vec<u32> = Vec.filled<u32>(m, 0u32)
+    for i in 0..m {
+        let si = esrc[i].to_u64()
+        let di = edst[i].to_u64()
+        let op = out_cur[si].to_u64(); out_cur[si] += 1u32
+        out_dst[op] = edst[i]; out_meta[op] = emeta[i]
+        let ip = in_cur[di].to_u64(); in_cur[di] += 1u32
+        in_src[ip] = esrc[i]; in_meta[ip] = emeta[i]
+    }
+    esrc = []; edst = []; emeta = []; out_cur = []; in_cur = []
+
+    // 4. Build flat 2-pass counting-sort `file -> nodes` CSR (`327 KB` vs 10+ MB Map!)
+    let nf = files.len()
+    let fdeg: Vec<u32> = Vec.filled<u32>(nf, 0u32)
+    for u in 0..n_cnt { fdeg[node_file[u].to_u64()] += 1u32 }
+    let file_off: Vec<u32> = Vec.with_capacity<u32>(nf + 1u64)
+    let facc: u32 = 0u32
+    for fi in 0..nf { file_off.push(facc); facc += fdeg[fi] }
+    file_off.push(facc)
+    fdeg = []
+    let fcur = file_off.clone()
+    let file_nodes: Vec<u32> = Vec.filled<u32>(n_cnt, 0u32)
+    for u in 0..n_cnt {
+        let fi = node_file[u].to_u64()
+        let fp = fcur[fi].to_u64(); fcur[fi] += 1u32
+        file_nodes[fp] = u.to_u32()
+    }
+    fcur = []
+
+    // 5. Sort flat `(u32 hash, u32 node_idx)` lookup arrays ONCE (in-place, zero extra heap alloc!)
+    v1_sort_u32_u32(mut name_hashes, mut name_nodes)
+    v1_sort_u32_u32(mut seg_hashes, mut seg_nodes)
+
+    // 6. Compact geometric-growth slack (~25–45% wasted capacity) and return freed pages to OS!
+    node_file = v1_compact_u32(move node_file)
+    node_kind = v1_compact_u8(move node_kind)
+    node_start = v1_compact_u32(move node_start)
+    node_end = v1_compact_u32(move node_end)
+    name_off = v1_compact_u32(move name_off)
+    sig_off = v1_compact_u32(move sig_off)
+    name_hashes = v1_compact_u32(move name_hashes)
+    name_nodes = v1_compact_u32(move name_nodes)
+    seg_hashes = v1_compact_u32(move seg_hashes)
+    seg_nodes = v1_compact_u32(move seg_nodes)
+    let name_buf = v1_compact_u8(std.bytes.Bytes.into_vec(move name_bytes))
+    let sig_buf = v1_compact_u8(std.bytes.Bytes.into_vec(move sig_bytes))
+    let _ = std.mem.trim_heap()
+
+    .Ok(RemoteCsrCache {
+        node_count: n_cnt.to_u32(),
+        file_count: nf.to_u32(),
+        edge_count: m.to_u32(),
+        files, file_langs, file_path_to_id,
+        node_file, node_kind, node_start, node_end,
+        name_off, name_buf,
+        sig_off, sig_buf,
+        file_off, file_nodes,
+        name_hashes, name_nodes,
+        seg_hashes, seg_nodes,
+        out_off, out_dst, out_meta,
+        in_off, in_src, in_meta,
+        file_cache: Map.new(),
+    })
+}
+
+priv fn csr_ensure_files(
+    mut sess: SpannerV1Session,
+    mut cache: RemoteCsrCache,
+    paths: Vec<str>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let missing: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if !cache.file_cache.contains(p) && !seen.contains(p) {
+            seen.insert(p.clone())
+            missing.push(p.clone())
+        }
+    }
+    if missing.is_empty() { return .Ok(()) }
+    let rows = v1_query_rows(
+        mut sess,
+        "SELECT path, COALESCE(content, '') FROM file_contents WHERE path IN UNNEST(@paths)",
+        [], [], [("paths", missing.clone())], 2u64,
+    )?
+    for i in 0..rows.len() {
+        if rows[i].len() >= 2u64 {
+            cache.file_cache.insert(rows[i][0].clone(), rows[i][1].clone())
+        }
+    }
+    for i in 0..missing.len() {
+        if !cache.file_cache.contains(missing[i]) { cache.file_cache.insert(missing[i].clone(), "") }
+    }
+    .Ok(())
+}
+
+priv fn csr_find_roots(cache: RemoteCsrCache, sym: str) -> Vec<u32> {
+    let s = sym.trim()
+    let sb: [u8] = s
+    let h = v1_hash_lower32_bytes(sb)
+    let lo_s = ascii_lower(s)
+    let lob: [u8] = lo_s
+    let nb = cache.name_buf.view_of()
+    let pos = v1_lower_bound_u32(cache.name_hashes, h)
+    let exact: Vec<u32> = []
+    let ci_hits: Vec<u32> = []
+    while pos < cache.name_hashes.len() && cache.name_hashes[pos] == h {
+        let idx = cache.name_nodes[pos]
+        let u = idx.to_u64()
+        let ns = cache.name_off[u].to_u64()
+        let ne = cache.name_off[u + 1u64].to_u64()
+        if ne >= ns && ne <= nb.len() {
+            let nslice = nb[ns..ne]
+            if v1_bytes_eq(nslice, sb) { exact.push(idx) }
+            else if v1_bytes_eq_lower(nslice, lob) { ci_hits.push(idx) }
+        }
+        pos += 1u64
+    }
+    if !exact.is_empty() { exact } else { ci_hits }
+}
+
+priv fn csr_search_idxs(cache: RemoteCsrCache, query: str, limit: u64) -> Vec<u32> {
+    let qtrim = query.trim()
+    let qb: [u8] = qtrim
+    let qlow = ascii_lower(qtrim)
+    let qlb: [u8] = qlow
+    let nb = cache.name_buf.view_of()
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+
+    // 1. Exact & case-insensitive O(log N) binary search (ZERO string allocations!)
+    let h = v1_hash_lower32_bytes(qb)
+    let pos = v1_lower_bound_u32(cache.name_hashes, h)
+    let ci_buf: Vec<u32> = []
+    while pos < cache.name_hashes.len() && cache.name_hashes[pos] == h {
+        let idx = cache.name_nodes[pos]
+        let u = idx.to_u64()
+        let ns = cache.name_off[u].to_u64()
+        let ne = cache.name_off[u + 1u64].to_u64()
+        if ne >= ns && ne <= nb.len() {
+            let nslice = nb[ns..ne]
+            if v1_bytes_eq(nslice, qb) {
+                if !seen.contains(idx) { seen.insert(idx); out.push(idx) }
+                if out.len() >= limit { return out }
+            } else if v1_bytes_eq_lower(nslice, qlb) {
+                ci_buf.push(idx)
+            }
+        }
+        pos += 1u64
+    }
+    for i in 0..ci_buf.len() {
+        if out.len() >= limit { return out }
+        if !seen.contains(ci_buf[i]) { seen.insert(ci_buf[i]); out.push(ci_buf[i]) }
+    }
+
+    // 2. Segment posting O(log S) binary search (verified against name bytes to eliminate 32-bit collisions!)
+    let segs = split_identifier_segments(qtrim)
+    for si in 0..segs.len() {
+        if segs[si].len() < 2u64 { continue }
+        let s_lo = ascii_lower(segs[si])
+        let s_lob: [u8] = s_lo
+        let sh = v1_hash_lower32(segs[si])
+        let sp = v1_lower_bound_u32(cache.seg_hashes, sh)
+        while sp < cache.seg_hashes.len() && cache.seg_hashes[sp] == sh {
+            if out.len() >= limit { return out }
+            let idx = cache.seg_nodes[sp]
+            if !seen.contains(idx) {
+                let u = idx.to_u64()
+                let ns = cache.name_off[u].to_u64()
+                let ne = cache.name_off[u + 1u64].to_u64()
+                if ne >= ns && ne <= nb.len() && v1_bytes_contains_lower(nb[ns..ne], s_lob) {
+                    seen.insert(idx); out.push(idx)
+                }
+            }
+            sp += 1u64
+        }
+    }
+
+    // 3. Zero-alloc byte-slice substring fallback
+    if out.len() < limit {
+        let nn = cache.node_count.to_u64()
+        for i in 0..nn {
+            if out.len() >= limit { break }
+            let idx = i.to_u32()
+            if !seen.contains(idx) {
+                let ns = cache.name_off[i].to_u64()
+                let ne = cache.name_off[i + 1u64].to_u64()
+                if ne >= ns && ne <= nb.len() && v1_bytes_contains_lower(nb[ns..ne], qlb) {
+                    seen.insert(idx); out.push(idx)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn csr_tool_search(cache: RemoteCsrCache, query: str, limit: u64) -> str {
+    let hits = csr_search_idxs(cache, query, limit)
+    if hits.is_empty() { return "No results for \"$query\"." }
+    let out: Vec<str> = ["**Search Results (${hits.len()} found)**", ""]
+    for i in 0..hits.len() {
+        let u = hits[i].to_u64()
+        let nm = csr_node_name(cache, u)
+        let kd = v1_node_kind_str(cache.node_kind[u])
+        let fp = cache.files[cache.node_file[u].to_u64()]
+        let sg = csr_node_sig(cache, u)
+        let sig_s = if !sg.is_empty() { " `$sg`" } else { "" }
+        out.push("**$nm** ($kd) $fp:${cache.node_start[u]}$sig_s")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn csr_tool_node(
+    mut sess: SpannerV1Session,
+    mut cache: RemoteCsrCache,
+    symbol: str,
+    include_code: bool,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let roots = csr_find_roots(cache, symbol)
+    if roots.is_empty() { return .Ok("Symbol not found: $symbol") }
+    let u = roots[0].to_u64()
+    let nm = csr_node_name(cache, u)
+    let kd = v1_node_kind_str(cache.node_kind[u])
+    let fi = cache.node_file[u].to_u64()
+    let fp = cache.files[fi]
+    let lg = cache.file_langs[fi]
+    let sl = cache.node_start[u].to_i64()
+    let el = cache.node_end[u].to_i64()
+    let sg = csr_node_sig(cache, u)
+    let out: Vec<str> = [
+        "**$nm** ($kd)",
+        "**Location:** $fp:$sl-$el",
+    ]
+    if !sg.is_empty() { out.push("**Signature:** `$sg`") }
+    if include_code {
+        csr_ensure_files(mut sess, mut cache, [fp.clone()])?
+        if cache.file_cache.get_view(fp) is .Some(body) {
+            let snip = v1_slice_lines(body, sl, el, 80u64)
+            if !snip.is_empty() { out.push("```$lg\n$snip\n```") }
+        }
+    }
+    .Ok(std.text.join(out, "\n"))
+}
+
+priv fn csr_tool_callers(cache: RemoteCsrCache, symbol: str, limit: u64) -> str {
+    let roots = csr_find_roots(cache, symbol)
+    let out: Vec<str> = []
+    for ri in 0..roots.len() {
+        let u = roots[ri].to_u64()
+        let lo = cache.in_off[u].to_u64()
+        let hi = cache.in_off[u + 1u64].to_u64()
+        for e in lo..hi {
+            if out.len() >= limit { break }
+            let su = cache.in_src[e].to_u64()
+            let meta = cache.in_meta[e]
+            let ek = v1_csr_edge_str((meta & 15u32).to_u8())
+            let eln = meta >> 4u32
+            let snm = csr_node_name(cache, su)
+            let skd = v1_node_kind_str(cache.node_kind[su])
+            let sfp = cache.files[cache.node_file[su].to_u64()]
+            out.push("- $snm ($skd) - $sfp:${cache.node_start[su]} — via $ek@$eln")
+        }
+    }
+    if out.is_empty() { return "No callers found for $symbol." }
+    "**Callers of $symbol (${out.len()} found)**\n\n${std.text.join(out, "\n")}"
+}
+
+priv fn csr_tool_callees(cache: RemoteCsrCache, symbol: str, limit: u64) -> str {
+    let roots = csr_find_roots(cache, symbol)
+    let out: Vec<str> = []
+    for ri in 0..roots.len() {
+        let u = roots[ri].to_u64()
+        let lo = cache.out_off[u].to_u64()
+        let hi = cache.out_off[u + 1u64].to_u64()
+        for e in lo..hi {
+            if out.len() >= limit { break }
+            let du = cache.out_dst[e].to_u64()
+            let meta = cache.out_meta[e]
+            let ek = v1_csr_edge_str((meta & 15u32).to_u8())
+            let eln = meta >> 4u32
+            let dnm = csr_node_name(cache, du)
+            let dkd = v1_node_kind_str(cache.node_kind[du])
+            let dfp = cache.files[cache.node_file[du].to_u64()]
+            out.push("- $dnm ($dkd) - $dfp:${cache.node_start[du]} — via $ek@$eln")
+        }
+    }
+    if out.is_empty() { return "No callees found for $symbol." }
+    "**Callees of $symbol (${out.len()} found)**\n\n${std.text.join(out, "\n")}"
+}
+
+priv fn csr_tool_impact(cache: RemoteCsrCache, symbol: str, depth: u32) -> str {
+    let roots = csr_find_roots(cache, symbol)
+    if roots.is_empty() { return "**Impact: \"$symbol\" affects 0 symbols**" }
+    let vis: Set<u32> = Set.new()
+    let frontier: Vec<u32> = []
+    for i in 0..roots.len() { vis.insert(roots[i]); frontier.push(roots[i]) }
+    let impacted: Vec<u32> = []
+    let max_d = if depth >= 1u32 && depth <= 5u32 { depth } else { 2u32 }
+    for _ in 0..max_d {
+        let next_f: Vec<u32> = []
+        for fi in 0..frontier.len() {
+            let u = frontier[fi].to_u64()
+            let lo = cache.in_off[u].to_u64()
+            let hi = cache.in_off[u + 1u64].to_u64()
+            for e in lo..hi {
+                let s = cache.in_src[e]
+                if !vis.contains(s) {
+                    vis.insert(s)
+                    impacted.push(s)
+                    next_f.push(s)
+                    if impacted.len() >= 100u64 { break }
+                }
+            }
+            if impacted.len() >= 100u64 { break }
+        }
+        frontier = move next_f
+        if frontier.is_empty() || impacted.len() >= 100u64 { break }
+    }
+    if impacted.is_empty() { return "**Impact: \"$symbol\" affects 0 symbols**" }
+    let out: Vec<str> = ["**Impact: \"$symbol\" affects ${impacted.len()} symbols**", ""]
+    for i in 0..impacted.len() {
+        let u = impacted[i].to_u64()
+        let fp = cache.files[cache.node_file[u].to_u64()]
+        let nm = csr_node_name(cache, u)
+        let kd = v1_node_kind_str(cache.node_kind[u])
+        out.push("- **$fp:** $nm ($kd):${cache.node_start[u]}")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn csr_tool_explore(
+    mut sess: SpannerV1Session,
+    mut cache: RemoteCsrCache,
+    query: str,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let seeds = csr_search_idxs(cache, query, 12u64)
+    if seeds.is_empty() { return .Ok("No matching symbols found for \"$query\".") }
+
+    let file_order: Vec<str> = []
+    let file_seen: Set<str> = Set.new()
+    let file_lang: Map<str, str> = Map.new()
+    let file_spans: Map<str, Vec<ExploreFileSpan>> = Map.new()
+    let file_outlines: Map<str, Vec<str>> = Map.new()
+    for i in 0..seeds.len() {
+        let u = seeds[i].to_u64()
+        let fi = cache.node_file[u].to_u64()
+        let fp = cache.files[fi]
+        if !file_seen.contains(fp) {
+            file_seen.insert(fp.clone())
+            file_order.push(fp.clone())
+            file_lang.insert(fp.clone(), cache.file_langs[fi].clone())
+        }
+        file_spans.push_entry(fp.clone(), ExploreFileSpan {
+            start_line: cache.node_start[u].to_i64(),
+            end_line: cache.node_end[u].to_i64(),
+            name: csr_node_name(cache, u),
+            kind: v1_node_kind_str(cache.node_kind[u]),
+            priority: 3u8,
+        })
+    }
+    // Only fetch the top 6 files that `v1_format_rich_explore` can render (cuts wire bytes & file_cache RAM!)
+    let fetch_paths: Vec<str> = []
+    let fetch_cap = if file_order.len() > 6u64 { 6u64 } else { file_order.len() }
+    for i in 0..fetch_cap { fetch_paths.push(file_order[i].clone()) }
+    csr_ensure_files(mut sess, mut cache, fetch_paths)?
+    for i in 0..fetch_cap {
+        let fp = file_order[i]
+        if cache.file_path_to_id.lookup(fp) is .Some(fid) {
+            let flo = cache.file_off[fid.to_u64()].to_u64()
+            let fhi = cache.file_off[fid.to_u64() + 1u64].to_u64()
+            let ol: Vec<str> = []
+            for j in flo..fhi {
+                let su = cache.file_nodes[j].to_u64()
+                let kc = cache.node_kind[su]
+                if kc == 0u8 || kc == 13u8 || kc == 14u8 { continue }
+                let snm = csr_node_name(cache, su)
+                let skd = v1_node_kind_str(kc)
+                ol.push("$snm($skd)")
+                file_spans.push_entry(fp.clone(), ExploreFileSpan {
+                    start_line: cache.node_start[su].to_i64(),
+                    end_line: cache.node_end[su].to_i64(),
+                    name: snm,
+                    kind: skd,
+                    priority: 1u8,
+                })
+            }
+            file_outlines.insert(fp.clone(), ol)
+        }
+    }
+
+    let vis: Set<u32> = Set.new()
+    let frontier: Vec<u32> = []
+    for i in 0..seeds.len() { vis.insert(seeds[i]); frontier.push(seeds[i]) }
+    let blast_by_file: Map<str, Vec<str>> = Map.new()
+    let test_seen: Set<str> = Set.new()
+    let affected_tests: Vec<str> = []
+    let blast_total: u64 = 0u64
+    for _ in 0..2u32 {
+        let nf: Vec<u32> = []
+        for fi in 0..frontier.len() {
+            let u = frontier[fi].to_u64()
+            let lo = cache.in_off[u].to_u64()
+            let hi = cache.in_off[u + 1u64].to_u64()
+            for e in lo..hi {
+                let s = cache.in_src[e]
+                if !vis.contains(s) {
+                    vis.insert(s); nf.push(s); blast_total += 1u64
+                    let su = s.to_u64()
+                    let sfp = cache.files[cache.node_file[su].to_u64()]
+                    let cur_len = match blast_by_file.get_view(sfp) { .Some(v) => v.len(), .None => 0u64 }
+                    if cur_len < 6u64 {
+                        blast_by_file.push_entry(sfp.clone(), "${csr_node_name(cache, su)}:${cache.node_start[su]}")
+                    }
+                    if v1_is_test_path(sfp) && !test_seen.contains(sfp) {
+                        test_seen.insert(sfp.clone())
+                        affected_tests.push(sfp.clone())
+                    }
+                    if blast_total >= 100u64 { break }
+                }
+            }
+            if blast_total >= 100u64 { break }
+        }
+        frontier = move nf
+        if frontier.is_empty() || blast_total >= 100u64 { break }
+    }
+
+    let in_lines: Vec<str> = []
+    let out_lines: Vec<str> = []
+    let poly_lines: Vec<str> = []
+    for si in 0..seeds.len() {
+        let u = seeds[si].to_u64()
+        let ilo = cache.in_off[u].to_u64(); let ihi = cache.in_off[u + 1u64].to_u64()
+        for e in ilo..ihi {
+            let su = cache.in_src[e].to_u64()
+            let ekc = (cache.in_meta[e] & 15u32).to_u8()
+            let ek = v1_csr_edge_str(ekc)
+            let snm = csr_node_name(cache, su)
+            let skd = v1_node_kind_str(cache.node_kind[su])
+            let sfp = cache.files[cache.node_file[su].to_u64()]
+            if (ekc == 4u8 || ekc == 5u8) && poly_lines.len() < 15u64 {
+                poly_lines.push("implemented/extended by **$snm** ($skd) `$sfp:${cache.node_start[su]}` [$ek]")
+            }
+            if in_lines.len() < 20u64 {
+                in_lines.push("$snm ($skd) `$sfp:${cache.node_start[su]}` [$ek]")
+            }
+            if file_seen.contains(sfp) {
+                file_spans.push_entry(sfp.clone(), ExploreFileSpan { start_line: cache.node_start[su].to_i64(), end_line: cache.node_end[su].to_i64(), name: snm, kind: skd, priority: 2u8 })
+            }
+        }
+        let olo = cache.out_off[u].to_u64(); let ohi = cache.out_off[u + 1u64].to_u64()
+        for e in olo..ohi {
+            let du = cache.out_dst[e].to_u64()
+            let ekc = (cache.out_meta[e] & 15u32).to_u8()
+            let ek = v1_csr_edge_str(ekc)
+            let dnm = csr_node_name(cache, du)
+            let dkd = v1_node_kind_str(cache.node_kind[du])
+            let dfp = cache.files[cache.node_file[du].to_u64()]
+            if (ekc == 4u8 || ekc == 5u8) && poly_lines.len() < 15u64 {
+                poly_lines.push("implements/extends **$dnm** ($dkd) `$dfp:${cache.node_start[du]}` [$ek]")
+            }
+            if out_lines.len() < 20u64 {
+                out_lines.push("$dnm ($dkd) `$dfp:${cache.node_start[du]}` [$ek]")
+            }
+            if file_seen.contains(dfp) {
+                file_spans.push_entry(dfp.clone(), ExploreFileSpan { start_line: cache.node_start[du].to_i64(), end_line: cache.node_end[du].to_i64(), name: dnm, kind: dkd, priority: 2u8 })
+            }
+        }
+    }
+
+    .Ok(v1_format_rich_explore(
+        query,
+        seeds.len(),
+        file_order,
+        file_lang,
+        cache.file_cache,
+        file_outlines,
+        file_spans,
+        in_lines,
+        out_lines,
+        poly_lines,
+        blast_by_file,
+        blast_total,
+        affected_tests,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// 6. Live Remote Spanner Stdio MCP Server (Stateless Pure-Spanner OR 1-RTT CSR Cache)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_remote_mcp_tool(
+    mut sess: SpannerV1Session,
+    mut csr_opt: Option<RemoteCsrCache>,
+    allow_env: str,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let name = call.name
+    if !mcp_tool_allowed(allow_env, name) {
+        return mcp.Tool.Result.error("Tool '$name' is disabled by SPANNERCG_MCP_TOOLS")
+    }
+
+    // If `--cache` CSR mode is active, serve graph/search straight from hydrated CSR (+ 1-RPC on-demand `file_contents`)!
+    if csr_opt is .Some(_) {
+        let taken = std.mem.replace<Option<RemoteCsrCache>>(mut csr_opt, .None)
+        if move taken is .Some(cache) {
+            let res = if name == "spannercg_status" {
+                mcp.Tool.Result.text("backend=spanner_v1_csr database=${sess.profile.database_id} files=${cache.file_count} nodes=${cache.node_count} edges=${cache.edge_count}")
+            } else if name == "spannercg_search" || name == "spannercg_query" {
+                match try call.decode<McpQueryArgs>() {
+                    .Ok(a) => {
+                        if validate_mcp_input_limit("query", a.query, 4096u64, true) is .Err(e) { mcp.Tool.Result.error(e) }
+                        else {
+                            let lim = if a.limit > 0u32 { a.limit.to_u64() } else { 10u64 }
+                            mcp.Tool.Result.text(csr_tool_search(cache, a.query, lim))
+                        }
+                    }
+                    .Err(bad) => mcp.Tool.Result.error(bad.format())
+                }
+            } else if name == "spannercg_node" {
+                match try call.decode<McpNodeArgs>() {
+                    .Ok(a) => {
+                        let sym = if !a.symbol.is_empty() { a.symbol } else if !a.name.is_empty() { a.name } else { a.path }
+                        if validate_mcp_input_limit("symbol", sym, 1024u64, true) is .Err(e) { mcp.Tool.Result.error(e) }
+                        else {
+                            match csr_tool_node(mut sess, mut cache, sym, a.includeCode) {
+                                .Ok(t) => mcp.Tool.Result.text(t)
+                                .Err(e) => mcp.Tool.Result.error(e)
+                            }
+                        }
+                    }
+                    .Err(bad) => mcp.Tool.Result.error(bad.format())
+                }
+            } else if name == "spannercg_callers" {
+                match try call.decode<McpSymbolArgs>() {
+                    .Ok(a) => {
+                        if validate_mcp_input_limit("symbol", a.symbol, 1024u64, true) is .Err(e) { mcp.Tool.Result.error(e) }
+                        else {
+                            let lim = if a.limit > 0u32 { a.limit.to_u64() } else { 20u64 }
+                            mcp.Tool.Result.text(csr_tool_callers(cache, a.symbol, lim))
+                        }
+                    }
+                    .Err(bad) => mcp.Tool.Result.error(bad.format())
+                }
+            } else if name == "spannercg_callees" {
+                match try call.decode<McpSymbolArgs>() {
+                    .Ok(a) => {
+                        if validate_mcp_input_limit("symbol", a.symbol, 1024u64, true) is .Err(e) { mcp.Tool.Result.error(e) }
+                        else {
+                            let lim = if a.limit > 0u32 { a.limit.to_u64() } else { 20u64 }
+                            mcp.Tool.Result.text(csr_tool_callees(cache, a.symbol, lim))
+                        }
+                    }
+                    .Err(bad) => mcp.Tool.Result.error(bad.format())
+                }
+            } else if name == "spannercg_impact" {
+                match try call.decode<McpSymbolArgs>() {
+                    .Ok(a) => {
+                        if validate_mcp_input_limit("symbol", a.symbol, 1024u64, true) is .Err(e) { mcp.Tool.Result.error(e) }
+                        else { mcp.Tool.Result.text(csr_tool_impact(cache, a.symbol, a.depth)) }
+                    }
+                    .Err(bad) => mcp.Tool.Result.error(bad.format())
+                }
+            } else if name == "spannercg_explore" {
+                match try call.decode<McpQueryArgs>() {
+                    .Ok(a) => {
+                        if validate_mcp_input_limit("query", a.query, 4096u64, true) is .Err(e) { mcp.Tool.Result.error(e) }
+                        else {
+                            match csr_tool_explore(mut sess, mut cache, a.query) {
+                                .Ok(t) => mcp.Tool.Result.text(t)
+                                .Err(e) => mcp.Tool.Result.error(e)
+                            }
+                        }
+                    }
+                    .Err(bad) => mcp.Tool.Result.error(bad.format())
+                }
+            } else {
+                mcp.Tool.Result.error("Unsupported remote CSR tool: $name")
+            }
+            csr_opt = .Some(move cache)
+            return res
+        }
+    }
+
+    if name == "spannercg_status" {
+        return match v1_tool_status(mut sess) {
+            .Ok(t) => mcp.Tool.Result.text(t)
+            .Err(e) => mcp.Tool.Result.error(e)
+        }
+    }
+    if name == "spannercg_search" || name == "spannercg_query" {
+        return match try call.decode<McpQueryArgs>() {
+            .Ok(a) => {
+                if validate_mcp_input_limit("query", a.query, 4096u64, true) is .Err(e) { return mcp.Tool.Result.error(e) }
+                let lim: i64 = if a.limit > 0u32 { a.limit.to_i64() } else { 10i64 }
+                match v1_tool_search(mut sess, a.query, lim) {
+                    .Ok(t) => mcp.Tool.Result.text(t)
+                    .Err(e) => mcp.Tool.Result.error(e)
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "spannercg_node" {
+        return match try call.decode<McpNodeArgs>() {
+            .Ok(a) => {
+                let sym = if !a.symbol.is_empty() { a.symbol } else if !a.name.is_empty() { a.name } else { a.path }
+                if validate_mcp_input_limit("symbol", sym, 1024u64, true) is .Err(e) { return mcp.Tool.Result.error(e) }
+                match v1_tool_node(mut sess, sym, a.includeCode) {
+                    .Ok(t) => mcp.Tool.Result.text(t)
+                    .Err(e) => mcp.Tool.Result.error(e)
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "spannercg_callers" {
+        return match try call.decode<McpSymbolArgs>() {
+            .Ok(a) => {
+                if validate_mcp_input_limit("symbol", a.symbol, 1024u64, true) is .Err(e) { return mcp.Tool.Result.error(e) }
+                let lim: i64 = if a.limit > 0u32 { a.limit.to_i64() } else { 20i64 }
+                match v1_tool_callers(mut sess, a.symbol, lim) {
+                    .Ok(t) => mcp.Tool.Result.text(t)
+                    .Err(e) => mcp.Tool.Result.error(e)
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "spannercg_callees" {
+        return match try call.decode<McpSymbolArgs>() {
+            .Ok(a) => {
+                if validate_mcp_input_limit("symbol", a.symbol, 1024u64, true) is .Err(e) { return mcp.Tool.Result.error(e) }
+                let lim: i64 = if a.limit > 0u32 { a.limit.to_i64() } else { 20i64 }
+                match v1_tool_callees(mut sess, a.symbol, lim) {
+                    .Ok(t) => mcp.Tool.Result.text(t)
+                    .Err(e) => mcp.Tool.Result.error(e)
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "spannercg_impact" {
+        return match try call.decode<McpSymbolArgs>() {
+            .Ok(a) => {
+                if validate_mcp_input_limit("symbol", a.symbol, 1024u64, true) is .Err(e) { return mcp.Tool.Result.error(e) }
+                let dep: i64 = if a.depth > 0u32 { a.depth.to_i64() } else { 2i64 }
+                match v1_tool_impact(mut sess, a.symbol, dep) {
+                    .Ok(t) => mcp.Tool.Result.text(t)
+                    .Err(e) => mcp.Tool.Result.error(e)
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "spannercg_files" || name == "spannercg_file" {
+        return match try call.decode<McpFilesArgs>() {
+            .Ok(a) => {
+                let lim: i64 = if a.limit > 0u32 { a.limit.to_i64() } else { 50i64 }
+                let pat = if !a.pattern.is_empty() { a.pattern } else { a.path }
+                match v1_tool_files(mut sess, pat, lim) {
+                    .Ok(t) => mcp.Tool.Result.text(t)
+                    .Err(e) => mcp.Tool.Result.error(e)
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "spannercg_explore" {
+        return match try call.decode<McpQueryArgs>() {
+            .Ok(a) => {
+                if validate_mcp_input_limit("query", a.query, 4096u64, true) is .Err(e) { return mcp.Tool.Result.error(e) }
+                match v1_tool_explore(mut sess, a.query) {
+                    .Ok(t) => mcp.Tool.Result.text(t)
+                    .Err(e) => mcp.Tool.Result.error(e)
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    mcp.Tool.Result.error("Unsupported remote Spanner tool: $name")
+}
+
+/// Runs a persistent stdio MCP server directly against live Cloud Spanner / Omni (`schema.spanner.sql`),
+/// reusing ONE persistent HTTP/2 channel + ONE Spanner session across all tool calls.
+/// When `use_csr_cache` is true, hydrates an in-memory CSR + inverted segment index on attach in 1 WAN RTT.
+pub fn run_remote_mcp_server(profile: ConnectionProfile, use_csr_cache: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.TlsRoots, std.sys.Process
+} {
+    let sess = match v1_open_session(profile) {
+        .Ok(s) => move s
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: failed to attach to Spanner v1 database: $e")
+            return 1u8
+        }
+    }
+    let csr_opt: Option<RemoteCsrCache> = if use_csr_cache {
+        match v1_hydrate_remote_csr(mut sess) {
+            .Ok(c) => .Some(move c)
+            .Err(e) => {
+                v1_close_session(move sess)
+                std.sys.Stdio.eprintln("error: failed to hydrate remote CSR from Spanner: $e")
+                return 1u8
+            }
+        }
+    } else {
+        .None
+    }
+    let allow_env = std.sys.Env.var("SPANNERCG_MCP_TOOLS") ?? ""
+    let mcp_sess = match build_mcp_session(allow_env, false) {
+        .Ok(s) => move s
+        .Err(e) => {
+            v1_close_session(move sess)
+            std.sys.Stdio.eprintln("spannercg-blood mcp --remote: $e")
+            return 1u8
+        }
+    }
+
+    let code = try {
+        let framer = mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES)?
+        let read_buf = std.bytes.Bytes.new()
+        let read_pos: u64 = 0u64
+        let line_buf = std.bytes.Bytes.new()
+        loop {
+            if read_pos < read_buf.len() {
+                let step = framer.feed(read_buf.view_range(read_pos, read_buf.len()), mut line_buf)
+                match step {
+                    .Line(consumed) => {
+                        read_pos += consumed
+                        if read_pos >= read_buf.len() { read_buf.clear(); read_pos = 0u64 }
+                        let ev = mcp_sess.feed(line_buf.view_of())
+                        if !flush_session_outbound(mut mcp_sess) { break }
+                        if move ev is .Some(.CallTool(call)) {
+                            let cid = call.id
+                            let res = dispatch_remote_mcp_tool(mut sess, mut csr_opt, allow_env, call)
+                            let _ = mcp_sess.reply_tool(cid, move res)
+                            if !flush_session_outbound(mut mcp_sess) { break }
+                        }
+                        continue
+                    }
+                    .TooLong(consumed) => {
+                        read_pos += consumed
+                        if read_pos >= read_buf.len() { read_buf.clear(); read_pos = 0u64 }
+                        mcp_sess.reject_oversized()
+                        if !flush_session_outbound(mut mcp_sess) { break }
+                        continue
+                    }
+                    .NeedMore => {
+                        read_buf.clear()
+                        read_pos = 0u64
+                    }
+                }
+            }
+            read_buf.clear()
+            read_pos = 0u64
+            let n = try { std.sys.Stdio.read_in_max(mut read_buf, mcp.stdio.DEFAULT_READ_CHUNK_BYTES)? } catch {
+                std.sys.IoError { .. } => break
+            }
+            if n == 0u64 {
+                match framer.finish_into(mut line_buf) {
+                    .Line => {
+                        let ev = mcp_sess.feed(line_buf.view_of())
+                        let _ = flush_session_outbound(mut mcp_sess)
+                        if move ev is .Some(.CallTool(call)) {
+                            let cid = call.id
+                            let res = dispatch_remote_mcp_tool(mut sess, mut csr_opt, allow_env, call)
+                            let _ = mcp_sess.reply_tool(cid, move res)
+                            let _ = flush_session_outbound(mut mcp_sess)
+                        }
+                    }
+                    .TooLong => {
+                        mcp_sess.reject_oversized()
+                        let _ = flush_session_outbound(mut mcp_sess)
+                    }
+                    .Empty => ()
+                }
+                break
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("spannercg-blood mcp --remote: $message"); 1u8 }
+    }
+
+    v1_close_session(move sess)
+    code
+}

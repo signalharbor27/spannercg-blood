@@ -31,10 +31,12 @@ pub fn git_common_dir(dir: str) -> Option<str> needs { std.sys.Process } {
         cmd.args.push("-C")
         cmd.args.push(dir.clone())
         cmd.args.push("rev-parse")
+        cmd.args.push("--path-format=absolute")
         cmd.args.push("--git-common-dir")
         let out = std.sys.Process.run(cmd)?
         let s = out.stdout.trim().clone()
-        if s.is_empty() { .None } else { .Some(s) }
+        if s.is_empty() { return .None }
+        if s.starts_with("/") { .Some(s) } else { .Some(std.path.normalize("$dir/$s")) }
     } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { .. } => .None }
 }
 
@@ -42,13 +44,35 @@ pub fn git_common_dir(dir: str) -> Option<str> needs { std.sys.Process } {
 // 2. Idempotent Git Sync Hooks (`post-commit`, `post-merge`, `post-checkout`)
 // ---------------------------------------------------------------------------
 
+priv fn git_config_get(root: str, key: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command("git")
+        cmd.args.push("-C")
+        cmd.args.push(root.clone())
+        cmd.args.push("config")
+        cmd.args.push("--get")
+        cmd.args.push(key.clone())
+        let out = std.sys.Process.run(cmd)?
+        let s = out.stdout.trim().clone()
+        if s.is_empty() { .None } else { .Some(s) }
+    } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { .. } => .None }
+}
+
 priv fn git_hooks_dir(root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
-    if git_common_dir(root) is .Some(cd) {
+    let cd_opt = git_common_dir(root)
+    if cd_opt is .None && !fs_exists_quiet("$root/.git") {
+        return .Err("not a git repository: $root")
+    }
+    if git_config_get(root, "core.hooksPath") is .Some(hp) {
+        if hp.starts_with("/") { return .Ok(hp) }
+        let base = git_worktree_root(root) ?? root
+        return .Ok(std.path.normalize("$base/$hp"))
+    }
+    if cd_opt is .Some(cd) {
         let full = if cd.starts_with("/") { cd } else { std.path.normalize("$root/$cd") }
         return .Ok("$full/hooks")
     }
-    if fs_exists_quiet("$root/.git") { return .Ok("$root/.git/hooks") }
-    .Err("not a git repository: $root")
+    .Ok("$root/.git/hooks")
 }
 
 pub fn install_git_sync_hook(root: str, binary_cmd: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
@@ -174,7 +198,7 @@ pub fn installer_config_path(target: str, home: str) -> Result<str, str> {
         "cursor" => .Ok("$home/.cursor/mcp.json"),
         "codex" => .Ok("$home/.codex/config.toml"),
         "opencode" => .Ok("$home/.config/opencode/opencode.json"),
-        "hermes" => .Ok("$home/.hermes/mcp.json"),
+        "hermes" => .Ok("$home/.hermes/config.yaml"),
         "gemini" => .Ok("$home/.gemini/settings.json"),
         "antigravity" => .Ok("$home/.gemini/antigravity/mcp_config.json"),
         "kiro" => .Ok("$home/.kiro/settings/mcp.json"),
@@ -182,12 +206,225 @@ pub fn installer_config_path(target: str, home: str) -> Result<str, str> {
     }
 }
 
+priv fn json_entry_for_target(t_low: str, bin: str) -> str {
+    let bin_q = std.json.encode(bin)
+    if t_low == "opencode" {
+        return "{\"type\":\"local\",\"command\":[$bin_q,\"serve\",\"--mcp\"],\"enabled\":true}"
+    }
+    "{\"command\":$bin_q,\"args\":[\"serve\",\"--mcp\"]}"
+}
+
 pub fn render_agent_mcp_snippet(target: str, binary_cmd: str) -> str {
     let bin = if binary_cmd.is_empty() { "spannercg-blood" } else { binary_cmd }
-    if ascii_lower(target) == "codex" {
+    let t_low = ascii_lower(target)
+    if t_low == "codex" {
         return "[mcp_servers.spannercg]\ncommand = \"$bin\"\nargs = [\"serve\", \"--mcp\"]\n"
     }
-    "{\n  \"mcpServers\": {\n    \"spannercg\": {\n      \"command\": \"$bin\",\n      \"args\": [\"serve\", \"--mcp\"]\n    }\n  }\n}\n"
+    if t_low == "hermes" {
+        return "mcp_servers:\n  spannercg:\n    command: \"$bin\"\n    args:\n      - \"serve\"\n      - \"--mcp\"\n"
+    }
+    let top_key = if t_low == "opencode" { "mcp" } else { "mcpServers" }
+    let entry = json_entry_for_target(t_low, bin)
+    let compact = "{\"$top_key\":{\"spannercg\":$entry}}"
+    let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+    "$pretty\n"
+}
+
+priv fn merge_json_mcp_config(existing: str, top_key: str, entry_json: str) -> Option<(bool, str)> {
+    let parsed = try { std.json.Value.parse(existing)? } catch { std.json.Bad { .. } => return .None }
+    if !parsed.is_object() { return .None }
+    if parsed.get_view(top_key) is .Some(ms) {
+        if ms.get_view("spannercg") is .Some(_) {
+            return .Some((false, existing.clone()))
+        }
+    }
+    if parsed is .Object { keys, values } {
+        let out = std.bytes.Bytes.with_capacity(existing.len() + 256u64)
+        out.push_byte('{')
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        let wrote_top = false
+        let first_top = true
+        for i in 0..n {
+            if !first_top { out.push_byte(',') }
+            first_top = false
+            std.json.push_str(mut out, keys[i])
+            out.push_byte(':')
+            if keys[i] == top_key {
+                wrote_top = true
+                if values[i] is .Object { keys: sk, values: sv } {
+                    out.push_byte('{')
+                    let sn = if sk.len() < sv.len() { sk.len() } else { sv.len() }
+                    let first_s = true
+                    for j in 0..sn {
+                        if !first_s { out.push_byte(',') }
+                        first_s = false
+                        std.json.push_str(mut out, sk[j])
+                        out.push_byte(':')
+                        out.push_str(sv[j].encode())
+                    }
+                    if !first_s { out.push_byte(',') }
+                    out.push_str("\"spannercg\":")
+                    out.push_str(entry_json)
+                    out.push_byte('}')
+                } else {
+                    out.push_str("{\"spannercg\":")
+                    out.push_str(entry_json)
+                    out.push_byte('}')
+                }
+            } else {
+                out.push_str(values[i].encode())
+            }
+        }
+        if !wrote_top {
+            if !first_top { out.push_byte(',') }
+            std.json.push_str(mut out, top_key)
+            out.push_str(":{\"spannercg\":")
+            out.push_str(entry_json)
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+        let compact = bytes_into_str_opt(move out) ?? ""
+        let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+        return .Some((true, "$pretty\n"))
+    }
+    .None
+}
+
+priv fn remove_json_mcp_config(existing: str, top_key: str) -> Option<str> {
+    let parsed = try { std.json.Value.parse(existing)? } catch { std.json.Bad { .. } => return .None }
+    let has_sc = if parsed.get_view(top_key) is .Some(ms) {
+        ms.get_view("spannercg") is .Some(_)
+    } else { false }
+    if !has_sc { return .None }
+    if parsed is .Object { keys, values } {
+        let out = std.bytes.Bytes.with_capacity(existing.len())
+        out.push_byte('{')
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        let first_top = true
+        for i in 0..n {
+            if !first_top { out.push_byte(',') }
+            first_top = false
+            std.json.push_str(mut out, keys[i])
+            out.push_byte(':')
+            if keys[i] == top_key {
+                if values[i] is .Object { keys: sk, values: sv } {
+                    out.push_byte('{')
+                    let sn = if sk.len() < sv.len() { sk.len() } else { sv.len() }
+                    let first_s = true
+                    for j in 0..sn {
+                        if sk[j] == "spannercg" { continue }
+                        if !first_s { out.push_byte(',') }
+                        first_s = false
+                        std.json.push_str(mut out, sk[j])
+                        out.push_byte(':')
+                        out.push_str(sv[j].encode())
+                    }
+                    out.push_byte('}')
+                } else {
+                    out.push_str(values[i].encode())
+                }
+            } else {
+                out.push_str(values[i].encode())
+            }
+        }
+        out.push_byte('}')
+        let compact = bytes_into_str_opt(move out) ?? ""
+        let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+        return .Some("$pretty\n")
+    }
+    .None
+}
+
+priv fn remove_codex_toml_section(existing: str) -> Option<str> {
+    if !existing.contains("[mcp_servers.spannercg]") { return .None }
+    let ls = existing.lines()
+    let out = std.bytes.Bytes.with_capacity(existing.len())
+    let skipping = false
+    for i in 0..ls.len() {
+        let t = ls[i].trim()
+        if t == "[mcp_servers.spannercg]" {
+            skipping = true
+            continue
+        }
+        if skipping {
+            if t.starts_with("[") {
+                skipping = false
+            } else {
+                continue
+            }
+        }
+        out.push_str(ls[i])
+        out.push_byte('\n')
+    }
+    let res = bytes_into_str_opt(move out) ?? ""
+    if res.trim().is_empty() { return .Some("") }
+    .Some(res)
+}
+
+priv fn yaml_leading_spaces(line: str) -> u64 {
+    let b: [u8] = line
+    let i: u64 = 0u64
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') {
+        i += 1u64
+    }
+    i
+}
+
+priv fn merge_hermes_yaml_config(existing: str, bin: str) -> (bool, str) {
+    let ls = existing.lines()
+    for i in 0..ls.len() {
+        let t = ls[i].trim()
+        if t == "spannercg:" || t.starts_with("spannercg:") {
+            return (false, existing.clone())
+        }
+    }
+    let block = "  spannercg:\n    command: \"$bin\"\n    args:\n      - \"serve\"\n      - \"--mcp\"\n"
+    let out = std.bytes.Bytes.with_capacity(existing.len() + block.len() + 32u64)
+    let inserted = false
+    for i in 0..ls.len() {
+        out.push_str(ls[i])
+        out.push_byte('\n')
+        if !inserted && ls[i].trim() == "mcp_servers:" {
+            out.push_str(block)
+            inserted = true
+        }
+    }
+    if !inserted {
+        if !existing.trim().is_empty() { out.push_byte('\n') }
+        out.push_str("mcp_servers:\n")
+        out.push_str(block)
+    }
+    (true, bytes_into_str_opt(move out) ?? existing.clone())
+}
+
+priv fn remove_hermes_yaml_section(existing: str) -> Option<str> {
+    if !existing.contains("spannercg:") { return .None }
+    let ls = existing.lines()
+    let out = std.bytes.Bytes.with_capacity(existing.len())
+    let skipping = false
+    let skip_indent: u64 = 0u64
+    let removed = false
+    for i in 0..ls.len() {
+        let line = ls[i]
+        let t = line.trim()
+        if !skipping && (t == "spannercg:" || t.starts_with("spannercg:")) {
+            skipping = true
+            skip_indent = yaml_leading_spaces(line)
+            removed = true
+            continue
+        }
+        if skipping {
+            if t.is_empty() { continue }
+            if yaml_leading_spaces(line) > skip_indent { continue }
+            skipping = false
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    if !removed { return .None }
+    let res = bytes_into_str_opt(move out) ?? ""
+    if res.trim() == "mcp_servers:" || res.trim().is_empty() { return .Some("") }
+    .Some(res)
 }
 
 pub fn detect_installed_agent_targets() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
@@ -209,9 +446,11 @@ pub fn detect_installed_agent_targets() -> Vec<str> needs { std.sys.Fs, std.sys.
 pub fn install_agent_target(target: str, binary_cmd: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "."
     let cfg_p = installer_config_path(target, home)?
-    let dir = try { std.path.parent(cfg_p)? } catch { NotFound => "." }
+    let dir = try { std.path.parent(cfg_p)? } catch { std.NotFound => "." }
     let _ = fs_mkdir_quiet(dir)
-    let snippet = render_agent_mcp_snippet(target, binary_cmd)
+    let bin = if binary_cmd.is_empty() { "spannercg-blood" } else { binary_cmd }
+    let t_low = ascii_lower(target)
+    let snippet = render_agent_mcp_snippet(target, bin)
     if !fs_exists_quiet(cfg_p) {
         try { std.sys.write_text(cfg_p, snippet)? } catch {
             std.sys.IoError { .. } => return .Err("failed to write $cfg_p")
@@ -219,32 +458,91 @@ pub fn install_agent_target(target: str, binary_cmd: str) -> Result<str, str> ne
         return .Ok("Installed spannercg MCP config for $target at $cfg_p")
     }
     let existing = (read_text_opt(cfg_p) ?? "")
-    if existing.contains("\"spannercg\"") || existing.contains("[mcp_servers.spannercg]") {
-        return .Ok("spannercg already configured for $target in $cfg_p")
-    }
-    if ascii_lower(target) == "codex" {
-        try { std.sys.write_text(cfg_p, "$existing\n$snippet")? } catch {
+    if t_low == "codex" {
+        if existing.contains("[mcp_servers.spannercg]") {
+            return .Ok("spannercg already configured for $target in $cfg_p")
+        }
+        let sep = if existing.is_empty() || existing.ends_with("\n") { "\n" } else { "\n\n" }
+        try { std.sys.write_text(cfg_p, "$existing$sep$snippet")? } catch {
             std.sys.IoError { .. } => return .Err("failed to update $cfg_p")
         }
         return .Ok("Appended spannercg MCP config for codex in $cfg_p")
     }
-    // Preserve existing file safely by writing a drop-in companion or merging top-level mcpServers
-    let merged = "$cfg_p.spannercg.json"
-    try { std.sys.write_text(merged, snippet)? } catch {
-        std.sys.IoError { .. } => return .Err("failed to write $merged")
+    if t_low == "hermes" {
+        let (changed, next_yaml) = merge_hermes_yaml_config(existing, bin)
+        if !changed {
+            return .Ok("spannercg already configured for $target in $cfg_p")
+        }
+        try { std.sys.write_text(cfg_p, next_yaml)? } catch {
+            std.sys.IoError { .. } => return .Err("failed to update $cfg_p")
+        }
+        return .Ok("Merged spannercg MCP config for hermes in $cfg_p")
     }
-    .Ok("Existing config preserved at $cfg_p; wrote ready-to-merge snippet at $merged")
+    // JSON targets: merge in-place preserving sibling servers and custom fields;
+    // back up corrupted JSON to `<file>.backup` and write a fresh valid config.
+    let top_key = if t_low == "opencode" { "mcp" } else { "mcpServers" }
+    let entry_json = json_entry_for_target(t_low, bin)
+    match merge_json_mcp_config(existing, top_key, entry_json) {
+        .Some((false, _)) => {
+            return .Ok("spannercg already configured for $target in $cfg_p")
+        }
+        .Some((true, next_json)) => {
+            try { std.sys.write_text(cfg_p, next_json)? } catch {
+                std.sys.IoError { .. } => return .Err("failed to update $cfg_p")
+            }
+            return .Ok("Merged spannercg MCP config for $target in $cfg_p")
+        }
+        .None => {
+            let bak = "$cfg_p.backup"
+            let _ = fs_write_text_quiet(bak, existing)
+            try { std.sys.write_text(cfg_p, snippet)? } catch {
+                std.sys.IoError { .. } => return .Err("failed to write $cfg_p")
+            }
+            return .Ok("Backed up corrupted config to $bak and wrote valid spannercg MCP config at $cfg_p")
+        }
+    }
 }
 
 pub fn uninstall_agent_target(target: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "."
     let cfg_p = installer_config_path(target, home)?
+    let t_low = ascii_lower(target)
     let drop_in = "$cfg_p.spannercg.json"
+    let removed_drop = false
     if fs_exists_quiet(drop_in) {
         let _ = fs_remove_quiet(drop_in)
+        removed_drop = true
+    }
+    if fs_exists_quiet(cfg_p) {
+        let existing = (read_text_opt(cfg_p) ?? "")
+        if t_low == "codex" {
+            if remove_codex_toml_section(existing) is .Some(next_toml) {
+                try { std.sys.write_text(cfg_p, next_toml)? } catch {
+                    std.sys.IoError { .. } => return .Err("failed to update $cfg_p")
+                }
+                return .Ok("Removed spannercg MCP config for $target from $cfg_p")
+            }
+        } else if t_low == "hermes" {
+            if remove_hermes_yaml_section(existing) is .Some(next_yaml) {
+                try { std.sys.write_text(cfg_p, next_yaml)? } catch {
+                    std.sys.IoError { .. } => return .Err("failed to update $cfg_p")
+                }
+                return .Ok("Removed spannercg MCP config for $target from $cfg_p")
+            }
+        } else {
+            let top_key = if t_low == "opencode" { "mcp" } else { "mcpServers" }
+            if remove_json_mcp_config(existing, top_key) is .Some(next_json) {
+                try { std.sys.write_text(cfg_p, next_json)? } catch {
+                    std.sys.IoError { .. } => return .Err("failed to update $cfg_p")
+                }
+                return .Ok("Removed spannercg MCP config for $target from $cfg_p")
+            }
+        }
+    }
+    if removed_drop {
         return .Ok("Removed $drop_in for $target")
     }
-    .Ok("No standalone spannercg config drop-in found for $target (inspect $cfg_p manually if hand-edited)")
+    .Ok("No spannercg MCP config found for $target in $cfg_p")
 }
 
 // ---------------------------------------------------------------------------
@@ -258,8 +556,12 @@ pub fn run_connect_command(project: str, instance: str, database: str, omni_endp
         let _ = parse_omni_endpoint(omni_endpoint)?
         cfg.backend = "omni"
         cfg.omni_endpoint = omni_endpoint.clone()
+        cfg.project = ""
+        cfg.instance = ""
+        cfg.database = ""
     } else {
         cfg.backend = "cloud"
+        cfg.omni_endpoint = ""
     }
     if !project.is_empty() { cfg.project = project.clone() }
     if !instance.is_empty() { cfg.instance = instance.clone() }

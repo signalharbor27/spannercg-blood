@@ -62,43 +62,114 @@ pub fn save_global_config(cfg: GlobalConfig) -> Result<(), str> needs { std.sys.
     .Ok(())
 }
 
+priv fn is_loopback_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return false }
+    for i in 0..4u64 {
+        let seg = parts[i]
+        if seg.is_empty() || seg.len() > 3u64 { return false }
+        let sb: [u8] = seg
+        let v: u64 = 0u64
+        for j in 0..sb.len() {
+            let c = sb[j]
+            if c < '0' || c > '9' { return false }
+            v = (v * 10u64) + (c - '0').to_u64()
+        }
+        if v > 255u64 { return false }
+        if i == 0u64 && v != 127u64 { return false }
+    }
+    true
+}
+
+priv fn parse_port_strict(p_str: str) -> Result<u16, str> {
+    if p_str.is_empty() || p_str.len() > 5u64 {
+        return .Err("invalid Omni port: $p_str")
+    }
+    let pb: [u8] = p_str
+    let v: u64 = 0u64
+    for i in 0..pb.len() {
+        let c = pb[i]
+        if c < '0' || c > '9' { return .Err("invalid Omni port: $p_str") }
+        v = (v * 10u64) + (c - '0').to_u64()
+    }
+    if v == 0u64 || v > 65535u64 {
+        return .Err("Omni port out of range (1..65535): $p_str")
+    }
+    .Ok(v.to_u16())
+}
+
 /// Validates and parses an Omni endpoint strictly enforcing loopback hosts only
-/// (`127.0.0.1`, `localhost`, `[::1]`) — parity with `connection-profile.ts:91-207`.
+/// (`127.0.0.0/8`, `localhost`, `::1` / `[::1]`) — parity with `connection-profile.ts:91-207`.
 pub fn parse_omni_endpoint(raw: str) -> Result<(str, u16), str> {
     let s = raw.trim()
     if s.is_empty() { return .Err("empty Omni endpoint") }
-    let stripped = if s.starts_with("http://") {
-        s[7..s.len()].clone()
-    } else if s.starts_with("https://") {
-        return .Err("Omni endpoint must be loopback cleartext (not https): $s")
+    let stripped = if s.contains("://") {
+        if s.starts_with("http://") {
+            s[7..s.len()].clone()
+        } else if s.starts_with("grpc://") {
+            s[7..s.len()].clone()
+        } else {
+            return .Err("Omni endpoint must use loopback cleartext (http:// or grpc://): $s")
+        }
     } else {
         s.clone()
     }
-    let host = stripped.clone()
-    let port: u16 = 9010u16
-    if stripped.starts_with("[::1]") {
-        host = "::1"
-        if stripped.len() > 6u64 && stripped.byte(5u64) == ':' {
-            let p_str = stripped[6..stripped.len()]
-            port = try { std.num.parse_u64(p_str)?.to_u16() } catch { _ => return .Err("invalid Omni port: $p_str") }
+    if stripped.contains("@") || stripped.contains("?") || stripped.contains("#")
+        || stripped.contains(" ") || stripped.contains("\t")
+    {
+        return .Err("Omni endpoint must not contain userinfo, query, fragment, or whitespace: $s")
+    }
+    let slash = try { stripped.find("/")? } catch { std.NotFound => stripped.len() }
+    let authority = if slash < stripped.len() {
+        if slash + 1u64 < stripped.len() {
+            return .Err("Omni endpoint must not contain a non-empty path: $s")
         }
+        stripped[0..slash].clone()
     } else {
-        let colon = try { stripped.rfind(":")? } catch { std.NotFound => stripped.len() }
-        if colon < stripped.len() {
-            host = stripped[0..colon].clone()
-            let p_str = stripped[(colon + 1u64)..stripped.len()]
-            port = try { std.num.parse_u64(p_str)?.to_u16() } catch { _ => return .Err("invalid Omni port: $p_str") }
+        stripped
+    }
+    if authority.is_empty() { return .Err("empty Omni authority") }
+
+    let host = ""
+    let port: u16 = 15000u16
+    if authority.starts_with("[") {
+        let close_b = try { authority.find("]")? } catch {
+            std.NotFound => return .Err("unterminated IPv6 bracket in Omni endpoint: $s")
+        }
+        host = authority[1..close_b].clone()
+        let rest = authority[(close_b + 1u64)..authority.len()]
+        if !rest.is_empty() {
+            if !rest.starts_with(":") {
+                return .Err("invalid IPv6 Omni endpoint: $s")
+            }
+            port = parse_port_strict(rest[1..rest.len()])?
+        }
+    } else if authority == "::1" {
+        host = "::1"
+    } else {
+        let first_c = try { authority.find(":")? } catch { std.NotFound => authority.len() }
+        if first_c < authority.len() {
+            let last_c = try { authority.rfind(":")? } catch { std.NotFound => authority.len() }
+            if first_c != last_c {
+                return .Err("unbracketed IPv6 Omni endpoint must be ::1 or [::1]:port: $s")
+            }
+            host = authority[0..first_c].clone()
+            port = parse_port_strict(authority[(first_c + 1u64)..authority.len()])?
+        } else {
+            host = authority
         }
     }
-    if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-        return .Err("Omni endpoint must be loopback (127.0.0.1, localhost, or ::1); got '$host'")
+    let lo_host = ascii_lower(host)
+    if lo_host == "localhost" {
+        host = "localhost"
+    } else if host != "::1" && !is_loopback_ipv4(host) {
+        return .Err("Omni endpoint must be loopback (127.0.0.0/8, localhost, or ::1); got '$host'")
     }
-    if port == 0u16 { return .Err("Omni port must be non-zero") }
     .Ok((host, port))
 }
 
-/// Resolves Cloud vs Omni vs Emulator profile using strict precedence:
-/// CLI flags > `SPANNERCG_SPANNER_*` / `SPANNER_EMULATOR_HOST` env > `spannercg.json` > `~/.config/spannercg/config.json`.
+/// Resolves Cloud vs Omni profile using strict precedence:
+/// CLI flags > `SPANNERCG_*` env > `spannercg.json` > `~/.config/spannercg/config.json`.
 pub fn resolve_connection_profile(
     root: str,
     cli_project: str,
@@ -111,9 +182,14 @@ pub fn resolve_connection_profile(
     let env_proj = std.sys.Env.var("SPANNERCG_SPANNER_PROJECT") ?? ""
     let env_inst = std.sys.Env.var("SPANNERCG_SPANNER_INSTANCE") ?? ""
     let env_db = std.sys.Env.var("SPANNERCG_SPANNER_DATABASE") ?? ""
-    let env_reg = std.sys.Env.var("SPANNERCG_SPANNER_REGISTRY_DB") ?? ""
-    let env_omni = std.sys.Env.var("SPANNERCG_OMNI_ENDPOINT") ?? ""
-    let env_emu = std.sys.Env.var("SPANNER_EMULATOR_HOST") ?? ""
+    let env_reg_new = std.sys.Env.var("SPANNERCG_REGISTRY_DATABASE") ?? ""
+    let env_reg_old = std.sys.Env.var("SPANNERCG_SPANNER_REGISTRY_DB") ?? ""
+    let env_reg = if !env_reg_new.is_empty() { env_reg_new } else { env_reg_old }
+    let raw_backend = std.sys.Env.var("SPANNERCG_SPANNER_BACKEND") ?? ""
+    let env_backend = ascii_lower(raw_backend.trim())
+    let env_omni_old = std.sys.Env.var("SPANNERCG_OMNI_ENDPOINT") ?? ""
+    let env_ep = std.sys.Env.var("SPANNERCG_SPANNER_ENDPOINT") ?? ""
+    let env_omni = if !env_omni_old.is_empty() { env_omni_old } else { env_ep }
 
     let proj = if !cli_project.is_empty() { cli_project }
         else if !env_proj.is_empty() { env_proj }
@@ -133,26 +209,31 @@ pub fn resolve_connection_profile(
 
     let repo_id = if !pcfg.repo_id.is_empty() { pcfg.repo_id } else { path_basename(std.path.normalize(root)) }
 
-    if !env_emu.is_empty() {
-        let (h, p) = parse_host_port_loose(env_emu, 9010u16)
-        return .Ok(ConnectionProfile {
-            backend: "emulator",
-            project_id: if !proj.is_empty() { proj } else { "local-project" },
-            instance_id: if !inst.is_empty() { inst } else { "local-instance" },
-            database_id: if !db.is_empty() { db } else { "codegraph" },
-            registry_database_id: reg_db,
-            host: h, port: p, use_tls: false, repo_id,
-        })
+    if !env_backend.is_empty() && env_backend != "cloud" && env_backend != "omni" {
+        return .Err("unsupported SPANNERCG_SPANNER_BACKEND: $env_backend")
     }
-    let omni_ep = if !env_omni.is_empty() { env_omni }
-        else if gcfg.backend == "omni" && !gcfg.omni_endpoint.is_empty() { gcfg.omni_endpoint }
-        else { "" }
+    let omni_ep = if env_backend == "omni" {
+        if !env_omni.is_empty() { env_omni }
+        else if !gcfg.omni_endpoint.is_empty() { gcfg.omni_endpoint }
+        else { "localhost:15000" }
+    } else if env_backend == "cloud" {
+        ""
+    } else if !env_omni.is_empty() {
+        env_omni
+    } else if gcfg.backend == "omni" && !gcfg.omni_endpoint.is_empty() {
+        gcfg.omni_endpoint
+    } else {
+        ""
+    }
     if !omni_ep.is_empty() {
         let (h, p) = parse_omni_endpoint(omni_ep)?
+        let use_upstream_omni_defaults = env_omni_old.is_empty() && (!env_ep.is_empty() || env_backend == "omni")
+        let def_proj = if use_upstream_omni_defaults { "default" } else { "omni-local" }
+        let def_inst = if use_upstream_omni_defaults { "default" } else { "omni-instance" }
         return .Ok(ConnectionProfile {
             backend: "omni",
-            project_id: if !proj.is_empty() { proj } else { "omni-local" },
-            instance_id: if !inst.is_empty() { inst } else { "omni-instance" },
+            project_id: if !proj.is_empty() { proj } else { def_proj },
+            instance_id: if !inst.is_empty() { inst } else { def_inst },
             database_id: if !db.is_empty() { db } else { "codegraph" },
             registry_database_id: reg_db,
             host: h, port: p, use_tls: false, repo_id,
@@ -168,17 +249,6 @@ pub fn resolve_connection_profile(
         registry_database_id: reg_db,
         host, port, use_tls: true, repo_id,
     })
-}
-
-priv fn parse_host_port_loose(s: str, default_port: u16) -> (str, u16) {
-    let t = s.trim()
-    let colon = try { t.rfind(":")? } catch { std.NotFound => t.len() }
-    if colon < t.len() {
-        let h = t[0..colon].clone()
-        let p = match parse_u64_opt(t[(colon + 1u64)..t.len()]) { .Some(v) => v.to_u16(), .None => default_port }
-        return (h, p)
-    }
-    (t.clone(), default_port)
 }
 
 pub fn spanner_database_resource(p: ConnectionProfile, use_registry: bool) -> str {
@@ -432,7 +502,12 @@ pub fn check_omni_health(host: str, port: u16) -> Result<bool, str> needs {
     }
     let req = std.bytes.Bytes.new()
     let opts = grpc.CallOptions.default().with_timeout_ms(5_000u64)
-    let ok = (try grpc.Channel.unary(mut ch, "/grpc.health.v1.Health/Check", req.view_of(), move opts)).is_ok()
+    let ok = try {
+        let _ = grpc.Channel.unary(mut ch, "/grpc.health.v1.Health/Check", req.view_of(), move opts)?
+        true
+    } catch {
+        st => st.code == grpc.Code.Unimplemented
+    }
     grpc.Channel.close(move ch)
     .Ok(ok)
 }
@@ -885,17 +960,17 @@ pub fn preflight_spanner(profile: ConnectionProfile) -> Result<str, str> needs {
 // 5. GQL, Spanner FTS, Push Diff, Auto-Push Plan, Hydration & Drop-Repo
 // ---------------------------------------------------------------------------
 
-pub fn build_gql_shortest_path_sql(from_id: str, to_id: str, max_hops: u32) -> str {
+priv fn build_gql_shortest_path_sql(from_id: str, to_id: str, max_hops: u32) -> str {
     let h = if max_hops == 0u32 { 1u32 } else if max_hops > 7u32 { 7u32 } else { max_hops }
     "GRAPH cg_graph MATCH p = ANY SHORTEST (a:Symbol {id: '$from_id'})-[e:Ref]->{1,$h}(b:Symbol {id: '$to_id'}) RETURN TO_JSON(p) AS path_json"
 }
 
-pub fn build_spanner_fts_sql(limit: u64, offset: u64) -> str {
+priv fn build_spanner_fts_sql(limit: u64, offset: u64) -> str {
     "SELECT id, kind, name, qualified_name, file_path, start_line, SCORE(name_tokens, @rq) AS score FROM nodes WHERE SEARCH(name_tokens, @rq) ORDER BY score DESC LIMIT $limit OFFSET $offset"
 }
 
 /// Computes deterministic per-file remote push fingerprint (`S028`).
-pub fn compute_file_fingerprint(f: FileRecord, edges_count: u32) -> str {
+priv fn compute_file_fingerprint(f: FileRecord, edges_count: u32) -> str {
     sha256_hex("${f.path}\0${f.content_hash}\0${f.scip_doc_hash}\0${f.node_count}\0$edges_count\0${f.extractor_version}")
 }
 
@@ -966,8 +1041,13 @@ priv fn assert_live_heartbeat(last_heartbeat_ms: i64, now_ms: i64, ttl_ms: i64) 
 priv fn parse_git_origin_slug(remote_url: str) -> Option<str> {
     let s = remote_url.trim()
     if s.is_empty() { return .None }
-    let stripped = if s.ends_with(".git") { s[0..(s.len() - 4u64)].clone() } else { s.clone() }
-    // Handle `git@host:org/repo` or `https://host/org/repo`
+    let trim_end = s.len()
+    while trim_end > 0u64 && s.byte(trim_end - 1u64) == '/' {
+        trim_end -= 1u64
+    }
+    let base = s[0..trim_end]
+    let stripped = if base.ends_with(".git") { base[0..(base.len() - 4u64)].clone() } else { base.clone() }
+    // Handle `git@host:org/repo`, `https://host/org/repo`, `ssh://git@host/group/subgroup/repo`
     let path_part = if stripped.contains("://") {
         let idx = try { stripped.find("://")? } catch { std.NotFound => 0u64 }
         let after = stripped[(idx + 3u64)..stripped.len()]
@@ -979,8 +1059,20 @@ priv fn parse_git_origin_slug(remote_url: str) -> Option<str> {
     } else {
         stripped
     }
-    let clean = if path_part.starts_with("/") { path_part[1..path_part.len()].clone() } else { path_part }
-    if clean.is_empty() { .None } else { .Some(clean) }
+    let parts = path_part.split("/")
+    let prev_idx: u64 = parts.len()
+    let last_idx: u64 = parts.len()
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            prev_idx = last_idx
+            last_idx = i
+        }
+    }
+    if last_idx == parts.len() { return .None }
+    if prev_idx < parts.len() {
+        return .Some("${parts[prev_idx]}/${parts[last_idx]}")
+    }
+    .Some(parts[last_idx].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -1666,15 +1758,18 @@ pub fn spanner_push_file_delta(
     ex_new.file.node_count = ex_new.nodes.len().to_u32()
 
     // Build new file's outgoing `SemanticEdge`s:
-    // - Fresh intra-file `local_edges` (`contains`, etc.) with exact `occ_ordinal` + `rel_line`
-    // - Retain prior cross-file outgoing edges whose `src_id` survived (their caller-relative `rel_line`
-    //   is shift-invariant across line insertions/deletions above the function!)
+    // - Fresh intra-file `contains` (`kind_code == 0u8`) edges with exact `occ_ordinal`
+    // - Retain prior non-`contains` edges from `old_sem` whose `src_id` survived (their caller-relative
+    //   `rel_line`, `col`, and `prov_code` are shift-invariant across line insertions/deletions above the function!)
+    // - Append any brand-new non-`contains` `local_edges` (e.g. same-file value-reference edges for newly added symbols)
+    //   not already covered by `old_sem` so we never duplicate surviving intra-file edges!
     let new_id_set: Set<str> = Set.with_capacity<str>(ex_new.nodes.len() + 8u64)
     for ni in 0..ex_new.nodes.len() { new_id_set.insert(ex_new.nodes[ni].id.clone()) }
     let new_sem: Vec<SemanticEdge> = Vec.with_capacity<SemanticEdge>(old_sem.len() + ex_new.local_edges.len())
     let ord_map: Map<str, u32> = Map.new()
     for li in 0..ex_new.local_edges.len() {
         let le = ex_new.local_edges[li]
+        if le.kind_code != 0u8 { continue }
         let si = le.src_local.to_u64()
         let di = le.dst_local.to_u64()
         if si < ex_new.nodes.len() && di < ex_new.nodes.len() {
@@ -1683,23 +1778,24 @@ pub fn spanner_push_file_delta(
             let ok_k = "$sid\0$did\0${le.kind_code}"
             let occ = ord_map.lookup(ok_k) ?? 0u32
             ord_map.insert(ok_k, occ + 1u32)
-            let rel_ln: i32 = if le.kind_code == 0u8 { 0i32 } else { le.line - ex_new.nodes[si].start_line.to_i32() }
             new_sem.push(SemanticEdge {
                 src_id: sid.clone(),
                 dst_id: did.clone(),
-                kind_code: le.kind_code,
+                kind_code: 0u8,
                 occ_ordinal: occ,
-                rel_line: rel_ln,
+                rel_line: 0i32,
                 col: 0u16,
                 prov_code: 0u8,
             })
         }
     }
+    let kept_non_contains: Set<str> = Set.new()
     for oi in 0..old_sem.len() {
         let oe = old_sem[oi]
-        // Non-local (cross-file) or already-resolved edges from surviving nodes keep exact caller-relative `rel_line`!
+        // Non-`contains` edges (cross-file and already-resolved intra-file) keep exact caller-relative `rel_line` + `prov_code`!
         if oe.kind_code != 0u8 && new_id_set.contains(oe.src_id) {
             let ok_k = "${oe.src_id}\0${oe.dst_id}\0${oe.kind_code}"
+            kept_non_contains.insert(ok_k.clone())
             let occ = ord_map.lookup(ok_k) ?? 0u32
             ord_map.insert(ok_k, occ + 1u32)
             new_sem.push(SemanticEdge {
@@ -1710,6 +1806,30 @@ pub fn spanner_push_file_delta(
                 rel_line: oe.rel_line,
                 col: oe.col,
                 prov_code: oe.prov_code,
+            })
+        }
+    }
+    for li in 0..ex_new.local_edges.len() {
+        let le = ex_new.local_edges[li]
+        if le.kind_code == 0u8 { continue }
+        let si = le.src_local.to_u64()
+        let di = le.dst_local.to_u64()
+        if si < ex_new.nodes.len() && di < ex_new.nodes.len() {
+            let sid = ex_new.nodes[si].id
+            let did = ex_new.nodes[di].id
+            let ok_k = "$sid\0$did\0${le.kind_code}"
+            if kept_non_contains.contains(ok_k) { continue }
+            let occ = ord_map.lookup(ok_k) ?? 0u32
+            ord_map.insert(ok_k, occ + 1u32)
+            let rel_ln: i32 = le.line - ex_new.nodes[si].start_line.to_i32()
+            new_sem.push(SemanticEdge {
+                src_id: sid.clone(),
+                dst_id: did.clone(),
+                kind_code: le.kind_code,
+                occ_ordinal: occ,
+                rel_line: rel_ln,
+                col: 0u16,
+                prov_code: 0u8,
             })
         }
     }

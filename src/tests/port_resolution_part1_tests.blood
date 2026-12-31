@@ -1,0 +1,1705 @@
+/// Phase 1 TDD Port — Shard S04:
+/// 1:1 behavioral port of:
+/// - `spannercg-orig/__tests__/resolution.test.ts` (lines 1-2500: Name Matcher, Erlang module-only gate,
+///   #999 ubiquitous-name ceiling, Import Resolver, JVM FQN imports, Framework Detection & React,
+///   Integration TS/Python/C++ #1035/TS #825/Go #388/Python #578/Go #583/TS #359/Java #314/C# #381 & #237,
+///   Same-name method disambiguation #1079, Watchdog-safe collision & minified-line skip #1122,
+///   Local-variable receiver-type inference across 17 languages #1108, Typed-parameter disambiguation #1125,
+///   Lua/Luau PascalCase method call #1124, Kind bias for instantiates/decorates, tsconfig baseUrl/paths,
+///   Re-export barrel/renamed/default chains, bare '.' / './', workspace subpaths, Svelte/Astro/Vue #629/#768)
+/// - `spannercg-orig/__tests__/php-property-receiver-resolution.test.ts` (all 14 integration + 1 unit tests)
+/// - `spannercg-orig/__tests__/same-name-disambiguation.test.ts` (#764 NestJS monorepo isolation, callers, callees, impact)
+/// - `spannercg-orig/__tests__/field-name-retrieval.test.ts` (#1196 multi-word field-name query & exact-name seeding)
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// Shared S04 test helpers (`priv fn s04_*`)
+// ---------------------------------------------------------------------------
+
+priv fn s04_mk_node(
+    id: str,
+    kind: str,
+    name: str,
+    qn: str,
+    fp: str,
+    lang: str,
+    sl: u32,
+    el: u32,
+    exp: bool,
+) -> GraphNode {
+    GraphNode {
+        id: id.clone(),
+        kind: kind.clone(),
+        name: name.clone(),
+        qualified_name: qn.clone(),
+        file_path: fp.clone(),
+        language: lang.clone(),
+        start_line: sl,
+        end_line: el,
+        start_col: 0u32,
+        end_col: 0u32,
+        docstring: "",
+        signature: "",
+        visibility: "public",
+        is_exported: exp,
+        is_async: false,
+        return_type: "",
+    }
+}
+
+priv fn s04_mk_file(fp: str, lang: str, ncnt: u32, src: str) -> FileRecord {
+    FileRecord {
+        path: fp.clone(),
+        content_hash: "",
+        language: lang.clone(),
+        size: src.len(),
+        node_count: ncnt,
+        scip_doc_hash: "",
+        source_content: src.clone(),
+    }
+}
+
+priv fn s04_index_and_load(tmp: str) -> Option<CodeGraphData> needs { std.sys.Fs, std.tasks.Tasks } {
+    if run_index(tmp, [], false) is .Err(_) { return .None }
+    match load_binary_graph("$tmp/.spannercg-blood/graph.bcg") {
+        .Ok(g) => .Some(move g)
+        .Err(_) => .None
+    }
+}
+
+priv fn s04_resolve_extracted(
+    move exs: Vec<ExtractedFile>,
+    go_prefix: str,
+) -> (Vec<GraphNode>, Vec<CompactEdge>) needs { std.tasks.Tasks } {
+    let files: Vec<FileRecord> = []
+    let nodes: Vec<GraphNode> = []
+    let base_ns: Vec<u32> = []
+    let all_imports: Vec<Vec<FileImport>> = []
+    let all_unresolved: Vec<Vec<UnresolvedRef>> = []
+    let all_field_types: Vec<Vec<(str, str)>> = []
+    let local_all: Vec<CompactEdge> = []
+
+    for ex in move exs {
+        let base = nodes.len().to_u32()
+        base_ns.push(base)
+        files.push(ex.file)
+        for nd in move ex.nodes { nodes.push(move nd) }
+        for li in 0..ex.local_edges.len() {
+            let le = ex.local_edges[li]
+            local_all.push(CompactEdge {
+                src_idx: base + le.src_local,
+                dst_idx: base + le.dst_local,
+                line: le.line,
+                col: 0u16,
+                kind_code: le.kind_code,
+                prov_code: 0u8,
+            })
+        }
+        all_imports.push(move ex.imports)
+        all_unresolved.push(move ex.unresolved)
+        all_field_types.push(move ex.field_types)
+    }
+
+    let (res_edges, _, _) = resolve_references_flat_with_failed(
+        files, nodes, base_ns, all_imports, all_unresolved, all_field_types,
+        Set.new(), go_prefix, false,
+    )
+    for ei in 0..res_edges.len() {
+        local_all.push(res_edges[ei])
+    }
+    (move nodes, move local_all)
+}
+
+priv fn s04_has_edge(
+    g: CodeGraphData,
+    src_name: str,
+    dst_name: str,
+    dst_file_sub: str,
+    kind_code: u8,
+) -> bool {
+    let nn = g.nodes.len()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code != kind_code { continue }
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si >= nn || di >= nn { continue }
+        let sn = g.nodes[si]
+        let dn = g.nodes[di]
+        if sn.name == src_name && dn.name == dst_name {
+            if dst_file_sub.is_empty() || dn.file_path.contains(dst_file_sub) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn s04_has_edge_kind_dst(
+    g: CodeGraphData,
+    src_name: str,
+    dst_kind: str,
+    dst_name: str,
+    dst_file_sub: str,
+    kind_code: u8,
+) -> bool {
+    let nn = g.nodes.len()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code != kind_code { continue }
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si >= nn || di >= nn { continue }
+        let sn = g.nodes[si]
+        let dn = g.nodes[di]
+        if sn.name == src_name && dn.kind == dst_kind && dn.name == dst_name {
+            if dst_file_sub.is_empty() || dn.file_path.contains(dst_file_sub) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn s04_count_edges_from(g: CodeGraphData, src_name: str, kind_code: u8) -> u64 {
+    let nn = g.nodes.len()
+    let cnt: u64 = 0u64
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code != kind_code { continue }
+        let si = e.src_idx.to_u64()
+        if si < nn && g.nodes[si].name == src_name {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+priv fn s04_count_incoming_edges(g: CodeGraphData, dst_kind: str, dst_name: str, kind_code: u8) -> u64 {
+    let nn = g.nodes.len()
+    let cnt: u64 = 0u64
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code != kind_code { continue }
+        let di = e.dst_idx.to_u64()
+        if di < nn && g.nodes[di].kind == dst_kind && g.nodes[di].name == dst_name {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+priv fn s04_has_caller_from_file(
+    g: CodeGraphData,
+    caller_file_sub: str,
+    dst_kind: str,
+    dst_name: str,
+    dst_file_sub: str,
+) -> bool {
+    let nn = g.nodes.len()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code != 1u8 && e.kind_code != 9u8 && e.kind_code != 10u8 && e.kind_code != 6u8 {
+            continue
+        }
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si >= nn || di >= nn { continue }
+        let sn = g.nodes[si]
+        let dn = g.nodes[di]
+        if sn.file_path.contains(caller_file_sub)
+            && (dst_kind.is_empty() || dn.kind == dst_kind)
+            && dn.name == dst_name
+            && (dst_file_sub.is_empty() || dn.file_path.contains(dst_file_sub))
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s04_has_call_to_owner_method(
+    g: CodeGraphData,
+    src_name: str,
+    owner_name: str,
+    method_name: str,
+) -> bool {
+    let nn = g.nodes.len()
+    let dot_pat = "$owner_name.$method_name"
+    let col_pat = "$owner_name::$method_name"
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code != 1u8 { continue }
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si >= nn || di >= nn { continue }
+        let sn = g.nodes[si]
+        let dn = g.nodes[di]
+        if sn.name == src_name && dn.kind == "method" && dn.name == method_name {
+            let qn = dn.qualified_name
+            if qn == dot_pat || qn == col_pat
+                || qn.ends_with("::$dot_pat") || qn.ends_with(".$dot_pat")
+                || qn.ends_with("::$col_pat") || qn.ends_with(".$col_pat")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn s04_has_method_call_named(g: CodeGraphData, src_name: str, method_name: str) -> bool {
+    let nn = g.nodes.len()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code != 1u8 { continue }
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si >= nn || di >= nn { continue }
+        let sn = g.nodes[si]
+        let dn = g.nodes[di]
+        if sn.name == src_name && dn.kind == "method" && dn.name == method_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s04_count_method_calls_from(g: CodeGraphData, src_name: str) -> u64 {
+    let nn = g.nodes.len()
+    let cnt: u64 = 0u64
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code != 1u8 { continue }
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si >= nn || di >= nn { continue }
+        if g.nodes[si].name == src_name && g.nodes[di].kind == "method" {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+priv fn s04_find_method_with_callers(g: CodeGraphData, method_lower: str) -> (bool, bool) {
+    let nn = g.nodes.len()
+    let found_method = false
+    let has_caller = false
+    for ni in 0..nn {
+        let nd = g.nodes[ni]
+        if nd.kind == "method" && ascii_lower(nd.name) == method_lower {
+            found_method = true
+            let nidx = ni.to_u32()
+            for ei in 0..g.edges.len() {
+                let e = g.edges[ei]
+                if e.dst_idx == nidx && e.kind_code == 1u8 {
+                    has_caller = true
+                    break
+                }
+            }
+        }
+    }
+    (found_method, has_caller)
+}
+
+priv fn s04_check_local_var_case(tag: str, rel_file: str, src: str) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let tmp = p_mk_tmp(tag)
+    p_write("$tmp/$rel_file", src)
+    let .Some(g) = s04_index_and_load(tmp) else { assert(false); p_rm_rf(tmp); return }
+    let (found_m, has_c) = s04_find_method_with_callers(g, "log")
+    assert(found_m)
+    assert(has_c)
+    p_rm_rf(tmp)
+}
+
+priv fn s04_check_typed_param_case(
+    tag: str,
+    rel_file: str,
+    src: str,
+    method_name: str,
+    caller_a: str,
+    caller_b: str,
+) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let tmp = p_mk_tmp(tag)
+    p_write("$tmp/$rel_file", src)
+    let .Some(g) = s04_index_and_load(tmp) else { assert(false); p_rm_rf(tmp); return }
+    assert(s04_has_call_to_owner_method(g, caller_a, "Logger", method_name))
+    assert(!s04_has_call_to_owner_method(g, caller_b, "Logger", method_name))
+    assert(s04_has_call_to_owner_method(g, caller_b, "Other", method_name))
+    assert(!s04_has_call_to_owner_method(g, caller_a, "Other", method_name))
+    p_rm_rf(tmp)
+}
+
+// ---------------------------------------------------------------------------
+// Section A: `resolution.test.ts` (lines 1-2500)
+// ---------------------------------------------------------------------------
+
+test "port/s04: name matcher exact match, qualified User.save, and same-module preference" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // 1. Exact name match (`myFunction` in test.ts called from main.ts)
+        let f_def = s04_mk_file("test.ts", "typescript", 2u32, "")
+        let f_call = s04_mk_file("main.ts", "typescript", 2u32, "")
+        let n_exact: Vec<GraphNode> = [
+            s04_mk_node("file:test.ts", "file", "test.ts", "test.ts", "test.ts", "typescript", 1u32, 20u32, true),
+            s04_mk_node("func:test.ts:myFunction:10", "function", "myFunction", "test.ts::myFunction", "test.ts", "typescript", 10u32, 20u32, true),
+            s04_mk_node("file:main.ts", "file", "main.ts", "main.ts", "main.ts", "typescript", 1u32, 10u32, true),
+            s04_mk_node("caller:main.ts:caller:5", "function", "caller", "main.ts::caller", "main.ts", "typescript", 1u32, 10u32, true),
+        ]
+        let u_exact: Vec<UnresolvedRef> = [
+            UnresolvedRef { from_local: 1u32, reference_name: "myFunction", reference_kind: 1u8, line: 5u32, col: 10u16 },
+        ]
+        let (e_exact, _, _) = resolve_references_flat_with_failed(
+            [f_def, f_call], n_exact, [0u32, 2u32], [[], []], [[], u_exact], [[], []],
+            Set.new(), "", false,
+        )
+        assert(e_exact.len() == 1u64)
+        assert(n_exact[e_exact[0].dst_idx.to_u64()].id == "func:test.ts:myFunction:10")
+
+        // 2. Qualified name match (`User.save` -> method `save` on class `User` in user.ts)
+        let f_u = s04_mk_file("user.ts", "typescript", 3u32, "")
+        let f_m = s04_mk_file("main.ts", "typescript", 2u32, "")
+        let n_q: Vec<GraphNode> = [
+            s04_mk_node("file:user.ts", "file", "user.ts", "user.ts", "user.ts", "typescript", 1u32, 30u32, true),
+            s04_mk_node("class:user.ts:User:5", "class", "User", "user.ts::User", "user.ts", "typescript", 5u32, 30u32, true),
+            s04_mk_node("method:user.ts:User.save:15", "method", "save", "user.ts::User.save", "user.ts", "typescript", 15u32, 25u32, true),
+            s04_mk_node("file:main.ts", "file", "main.ts", "main.ts", "main.ts", "typescript", 1u32, 10u32, true),
+            s04_mk_node("caller:main.ts:main:5", "function", "main", "main.ts::main", "main.ts", "typescript", 1u32, 10u32, true),
+        ]
+        let u_q: Vec<UnresolvedRef> = [
+            UnresolvedRef { from_local: 1u32, reference_name: "User.save", reference_kind: 1u8, line: 5u32, col: 10u16 },
+        ]
+        let (e_q, _, _) = resolve_references_flat_with_failed(
+            [f_u, f_m], n_q, [0u32, 3u32], [[], []], [[], u_q], [[], []],
+            Set.new(), "", false,
+        )
+        let hit_save = false
+        for ei in 0..e_q.len() {
+            if e_q[ei].kind_code == 1u8 && n_q[e_q[ei].dst_idx.to_u64()].id == "method:user.ts:User.save:15" {
+                hit_save = true
+            }
+        }
+        assert(hit_save)
+
+        // 3. Prefer same-module candidate over cross-module duplicate in Python monorepo
+        let py_a = extract_file_source("apps/app_a/src/server.py", "python", "def navigate():\n    return 'a'\n")
+        let py_b = extract_file_source("apps/app_b/src/server.py", "python", "def navigate():\n    return 'b'\n")
+        let py_h = extract_file_source("apps/app_a/src/handler.py", "python", "def handler():\n    return navigate()\n")
+        let (py_nodes, py_edges) = s04_resolve_extracted([py_a, py_b, py_h], "")
+        let hit_app_a = false
+        let hit_app_b = false
+        for ei in 0..py_edges.len() {
+            let e = py_edges[ei]
+            if e.kind_code == 1u8 && py_nodes[e.src_idx.to_u64()].name == "handler" {
+                let dst = py_nodes[e.dst_idx.to_u64()]
+                if dst.name == "navigate" && dst.file_path == "apps/app_a/src/server.py" { hit_app_a = true }
+                if dst.name == "navigate" && dst.file_path == "apps/app_b/src/server.py" { hit_app_b = true }
+            }
+        }
+        assert(hit_app_a)
+        assert(!hit_app_b)
+    }
+}
+
+test "port/s04: Erlang -behaviour and .app.src module-only resolution gate" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // Out-of-repo behaviour `supervisor` colliding with macro constant must stay unresolved;
+        // in-repo behaviour module `my_behaviour` resolves to its namespace.
+        // Same module-only rule covers `.app.src` `imports` refs (`ssl` collides with test helper function).
+        let f_impl = s04_mk_file("apps/bridge/src/impl.erl", "erlang", 2u32, "")
+        let f_beh = s04_mk_file("src/my_behaviour.erl", "erlang", 2u32, "")
+        let f_suite = s04_mk_file("test/ldap_SUITE.erl", "erlang", 2u32, "")
+        let f_worker = s04_mk_file("src/worker.erl", "erlang", 2u32, "")
+        let f_app = s04_mk_file("src/myapp.app.src", "erlang", 1u32, "")
+
+        let nodes: Vec<GraphNode> = [
+            s04_mk_node("file:impl", "file", "impl.erl", "impl.erl", "apps/bridge/src/impl.erl", "erlang", 1u32, 70u32, true),
+            s04_mk_node("constant:impl:supervisor", "constant", "supervisor", "impl::supervisor", "apps/bridge/src/impl.erl", "erlang", 61u32, 61u32, true),
+            s04_mk_node("file:beh", "file", "my_behaviour.erl", "my_behaviour.erl", "src/my_behaviour.erl", "erlang", 1u32, 10u32, true),
+            s04_mk_node("namespace:my_behaviour", "namespace", "my_behaviour", "my_behaviour", "src/my_behaviour.erl", "erlang", 1u32, 1u32, true),
+            s04_mk_node("file:suite", "file", "ldap_SUITE.erl", "ldap_SUITE.erl", "test/ldap_SUITE.erl", "erlang", 1u32, 20u32, true),
+            s04_mk_node("function:suite:ssl", "function", "ssl", "ldap_SUITE::ssl", "test/ldap_SUITE.erl", "erlang", 12u32, 14u32, true),
+            s04_mk_node("file:worker", "file", "worker.erl", "worker.erl", "src/worker.erl", "erlang", 1u32, 10u32, true),
+            s04_mk_node("namespace:worker", "namespace", "worker", "worker", "src/worker.erl", "erlang", 1u32, 1u32, true),
+            s04_mk_node("file:myapp.app.src", "file", "myapp.app.src", "myapp.app.src", "src/myapp.app.src", "erlang", 1u32, 10u32, true),
+        ]
+        let u_worker: Vec<UnresolvedRef> = [
+            UnresolvedRef { from_local: 1u32, reference_name: "supervisor", reference_kind: 5u8, line: 2u32, col: 0u16 },
+            UnresolvedRef { from_local: 1u32, reference_name: "my_behaviour", reference_kind: 5u8, line: 3u32, col: 0u16 },
+        ]
+        let u_app: Vec<UnresolvedRef> = [
+            UnresolvedRef { from_local: 0u32, reference_name: "ssl", reference_kind: 2u8, line: 6u32, col: 0u16 },
+            UnresolvedRef { from_local: 0u32, reference_name: "my_behaviour", reference_kind: 2u8, line: 7u32, col: 0u16 },
+        ]
+
+        let (edges, _, _) = resolve_references_flat_with_failed(
+            [f_impl, f_beh, f_suite, f_worker, f_app],
+            nodes,
+            [0u32, 2u32, 4u32, 6u32, 8u32],
+            [[], [], [], [], []],
+            [[], [], [], u_worker, u_app],
+            [[], [], [], [], []],
+            Set.new(), "", false,
+        )
+
+        let worker_hit_sup = false
+        let worker_hit_beh = false
+        let app_hit_ssl = false
+        let app_hit_beh = false
+        for ei in 0..edges.len() {
+            let e = edges[ei]
+            let src = nodes[e.src_idx.to_u64()]
+            let dst = nodes[e.dst_idx.to_u64()]
+            if src.id == "namespace:worker" && dst.name == "supervisor" { worker_hit_sup = true }
+            if src.id == "namespace:worker" && dst.id == "namespace:my_behaviour" { worker_hit_beh = true }
+            if src.id == "file:myapp.app.src" && dst.name == "ssl" { app_hit_ssl = true }
+            if src.id == "file:myapp.app.src" && dst.id == "namespace:my_behaviour" { app_hit_beh = true }
+        }
+        assert(!worker_hit_sup)
+        assert(worker_hit_beh)
+        assert(!app_hit_ssl)
+        assert(app_hit_beh)
+    }
+}
+
+test "port/s04: ubiquitous-name ceiling (#999) declines >500 fuzzy candidates but keeps same-file and <500" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // 1. 501 `Widget<i>.init` methods across separate files: `widget.init` in caller.js must NOT resolve
+        let files1: Vec<FileRecord> = []
+        let nodes1: Vec<GraphNode> = []
+        let base1: Vec<u32> = []
+        let imps1: Vec<Vec<FileImport>> = []
+        let uref1: Vec<Vec<UnresolvedRef>> = []
+        let ft1: Vec<Vec<(str, str)>> = []
+        for i in 0..501u64 {
+            let fp = "static/theme/widget$i.js"
+            base1.push(nodes1.len().to_u32())
+            files1.push(s04_mk_file(fp, "javascript", 2u32, ""))
+            nodes1.push(s04_mk_node("file:$fp", "file", fp, fp, fp, "javascript", 1u32, 5u32, true))
+            nodes1.push(s04_mk_node("method:$fp:Widget$i.init:1", "method", "init", "$fp::Widget$i.init", fp, "javascript", 1u32, 5u32, true))
+            imps1.push([])
+            uref1.push([])
+            ft1.push([])
+        }
+        let caller_fp = "static/theme/caller.js"
+        base1.push(nodes1.len().to_u32())
+        files1.push(s04_mk_file(caller_fp, "javascript", 2u32, ""))
+        nodes1.push(s04_mk_node("file:$caller_fp", "file", caller_fp, caller_fp, caller_fp, "javascript", 1u32, 5u32, true))
+        nodes1.push(s04_mk_node("method:$caller_fp:caller:1", "method", "caller", "$caller_fp::caller", caller_fp, "javascript", 1u32, 5u32, true))
+        imps1.push([])
+        uref1.push([UnresolvedRef { from_local: 1u32, reference_name: "widget.init", reference_kind: 1u8, line: 2u32, col: 4u16 }])
+        ft1.push([])
+
+        let (e_above_m, _, _) = resolve_references_flat_with_failed(
+            files1, nodes1, base1, imps1, uref1, ft1, Set.new(), "", false,
+        )
+        assert(e_above_m.is_empty())
+
+        // 2. 501 `render` methods: bare `render` ref must NOT resolve above ceiling
+        let files2: Vec<FileRecord> = []
+        let nodes2: Vec<GraphNode> = []
+        let base2: Vec<u32> = []
+        let imps2: Vec<Vec<FileImport>> = []
+        let uref2: Vec<Vec<UnresolvedRef>> = []
+        let ft2: Vec<Vec<(str, str)>> = []
+        for i in 0..501u64 {
+            let fp = "static/theme/r$i.js"
+            base2.push(nodes2.len().to_u32())
+            files2.push(s04_mk_file(fp, "javascript", 2u32, ""))
+            nodes2.push(s04_mk_node("file:$fp", "file", fp, fp, fp, "javascript", 1u32, 5u32, true))
+            nodes2.push(s04_mk_node("method:$fp:Widget$i.render:1", "method", "render", "$fp::Widget$i.render", fp, "javascript", 1u32, 5u32, true))
+            imps2.push([])
+            uref2.push([])
+            ft2.push([])
+        }
+        base2.push(nodes2.len().to_u32())
+        files2.push(s04_mk_file(caller_fp, "javascript", 2u32, ""))
+        nodes2.push(s04_mk_node("file:$caller_fp", "file", caller_fp, caller_fp, caller_fp, "javascript", 1u32, 5u32, true))
+        nodes2.push(s04_mk_node("method:$caller_fp:caller:1", "method", "caller", "$caller_fp::caller", caller_fp, "javascript", 1u32, 5u32, true))
+        imps2.push([])
+        uref2.push([UnresolvedRef { from_local: 1u32, reference_name: "render", reference_kind: 1u8, line: 2u32, col: 4u16 }])
+        ft2.push([])
+
+        let (e_above_b, _, _) = resolve_references_flat_with_failed(
+            files2, nodes2, base2, imps2, uref2, ft2, Set.new(), "", false,
+        )
+        assert(e_above_b.is_empty())
+
+        // 3. Same-file explicit `Widgetly.init` STILL resolves even with 501 other `init` methods!
+        let files3: Vec<FileRecord> = []
+        let nodes3: Vec<GraphNode> = []
+        let base3: Vec<u32> = []
+        let imps3: Vec<Vec<FileImport>> = []
+        let uref3: Vec<Vec<UnresolvedRef>> = []
+        let ft3: Vec<Vec<(str, str)>> = []
+        for i in 0..501u64 {
+            let fp = "static/theme/w$i.js"
+            base3.push(nodes3.len().to_u32())
+            files3.push(s04_mk_file(fp, "javascript", 2u32, ""))
+            nodes3.push(s04_mk_node("file:$fp", "file", fp, fp, fp, "javascript", 1u32, 5u32, true))
+            nodes3.push(s04_mk_node("method:$fp:Widget$i.init:1", "method", "init", "$fp::Widget$i.init", fp, "javascript", 1u32, 5u32, true))
+            imps3.push([])
+            uref3.push([])
+            ft3.push([])
+        }
+        base3.push(nodes3.len().to_u32())
+        files3.push(s04_mk_file(caller_fp, "javascript", 4u32, ""))
+        nodes3.push(s04_mk_node("file:$caller_fp", "file", caller_fp, caller_fp, caller_fp, "javascript", 1u32, 10u32, true))
+        nodes3.push(s04_mk_node("class:$caller_fp:Widgetly:1", "class", "Widgetly", "$caller_fp::Widgetly", caller_fp, "javascript", 1u32, 9u32, true))
+        nodes3.push(s04_mk_node("method:$caller_fp:Widgetly.init:2", "method", "init", "$caller_fp::Widgetly.init", caller_fp, "javascript", 2u32, 4u32, true))
+        nodes3.push(s04_mk_node("method:$caller_fp:caller:6", "method", "caller", "$caller_fp::caller", caller_fp, "javascript", 6u32, 8u32, true))
+        imps3.push([])
+        uref3.push([UnresolvedRef { from_local: 3u32, reference_name: "Widgetly.init", reference_kind: 1u8, line: 6u32, col: 4u16 }])
+        ft3.push([])
+
+        let (e_local, _, _) = resolve_references_flat_with_failed(
+            files3, nodes3, base3, imps3, uref3, ft3, Set.new(), "", false,
+        )
+        let hit_local = false
+        for ei in 0..e_local.len() {
+            if e_local[ei].kind_code == 1u8 && nodes3[e_local[ei].dst_idx.to_u64()].id == "method:static/theme/caller.js:Widgetly.init:2" {
+                hit_local = true
+            }
+        }
+        assert(hit_local)
+
+        // 4. Below ceiling (499 candidates) with one candidate sharing caller's directory -> resolves!
+        let files4: Vec<FileRecord> = []
+        let nodes4: Vec<GraphNode> = []
+        let base4: Vec<u32> = []
+        let imps4: Vec<Vec<FileImport>> = []
+        let uref4: Vec<Vec<UnresolvedRef>> = []
+        let ft4: Vec<Vec<(str, str)>> = []
+        for i in 0..499u64 {
+            let fp = if i == 0u64 { "static/theme/app/widget.js" } else { "static/theme/u$i.js" }
+            base4.push(nodes4.len().to_u32())
+            files4.push(s04_mk_file(fp, "javascript", 2u32, ""))
+            nodes4.push(s04_mk_node("file:$fp", "file", fp, fp, fp, "javascript", 1u32, 5u32, true))
+            nodes4.push(s04_mk_node("func:$fp:update:1", "function", "update", "$fp::update", fp, "javascript", 1u32, 5u32, true))
+            imps4.push([])
+            uref4.push([])
+            ft4.push([])
+        }
+        let app_caller = "static/theme/app/caller.js"
+        base4.push(nodes4.len().to_u32())
+        files4.push(s04_mk_file(app_caller, "javascript", 2u32, ""))
+        nodes4.push(s04_mk_node("file:$app_caller", "file", app_caller, app_caller, app_caller, "javascript", 1u32, 5u32, true))
+        nodes4.push(s04_mk_node("func:$app_caller:caller:1", "function", "caller", "$app_caller::caller", app_caller, "javascript", 1u32, 5u32, true))
+        imps4.push([])
+        uref4.push([UnresolvedRef { from_local: 1u32, reference_name: "update", reference_kind: 1u8, line: 2u32, col: 4u16 }])
+        ft4.push([])
+
+        let (e_below, _, _) = resolve_references_flat_with_failed(
+            files4, nodes4, base4, imps4, uref4, ft4, Set.new(), "", false,
+        )
+        assert(!e_below.is_empty())
+    }
+}
+
+test "port/s04: import resolver relative, parent, JS/TS and Python import extraction" {
+    let f2i: Map<str, u32> = Map.new()
+    f2i.insert("src/components/utils.ts", 1u32)
+    f2i.insert("src/components/utils/index.ts", 2u32)
+    f2i.insert("src/helpers.ts", 3u32)
+    f2i.insert("src/helpers/index.ts", 4u32)
+    let d2b: Map<str, u64> = Map.new()
+
+    // Relative import `./utils` from `src/components/Button.ts` -> `src/components/utils.ts`
+    let (_, _, fi_rel) = resolve_import_target_fast("src/components/Button.ts", "./utils", f2i, d2b, "")
+    assert(fi_rel == 1u32)
+
+    // Parent directory import `../helpers` from `src/components/Button.ts` -> `src/helpers.ts`
+    let (_, _, fi_par) = resolve_import_target_fast("src/components/Button.ts", "../helpers", f2i, d2b, "")
+    assert(fi_par == 3u32)
+
+    // Extract JS/TS import mappings
+    let ts_src = "import { foo } from './foo';\nimport bar from '../bar';\nimport * as utils from './utils';\nimport { baz, qux } from './baz';\n"
+    let ex_ts = extract_file_source("src/index.ts", "typescript", ts_src)
+    assert(ex_ts.imports.len() >= 4u64)
+    let saw_foo = false
+    let saw_bar = false
+    let saw_utils = false
+    let saw_baz = false
+    for i in 0..ex_ts.imports.len() {
+        let imp = ex_ts.imports[i]
+        if imp.spec == "./foo" { saw_foo = true }
+        if imp.spec == "../bar" { saw_bar = true }
+        if imp.spec == "./utils" { saw_utils = true }
+        if imp.spec == "./baz" { saw_baz = true }
+    }
+    assert(saw_foo && saw_bar && saw_utils && saw_baz)
+
+    // Extract Python import mappings
+    let py_src = "from utils import helper\nfrom .models import User\nimport os\nfrom ..services import auth_service\n"
+    let ex_py = extract_file_source("src/main.py", "python", py_src)
+    assert(ex_py.imports.len() >= 3u64)
+    let saw_py_utils = false
+    let saw_py_models = false
+    for i in 0..ex_py.imports.len() {
+        let imp = ex_py.imports[i]
+        if imp.spec.contains("utils") { saw_py_utils = true }
+        if imp.spec.contains("models") { saw_py_models = true }
+    }
+    assert(saw_py_utils && saw_py_models)
+}
+
+test "port/s04: JVM FQN import resolution (Kotlin/Java class, top-level fn, cross-lang, disambiguation, negatives)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Kotlin class & top-level function import by FQN regardless of filename (`Models.kt`)
+        let tmp1 = p_mk_tmp("s04_jvm1")
+        p_write("$tmp1/Models.kt", "package com.example.foo\nclass Bar { fun ping(): Int = 1 }\nfun util(): Int = 2\n")
+        p_write("$tmp1/Caller.kt", "package com.example.app\nimport com.example.foo.Bar\nimport com.example.foo.util\nfun run(): Int { val b = Bar(); return util() }\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_caller_from_file(g1, "Caller.kt", "function", "util", "Models.kt"))
+        assert(s04_has_caller_from_file(g1, "Caller.kt", "class", "Bar", "Models.kt"))
+        p_rm_rf(tmp1)
+
+        // 2. Java import by FQN & cross-language Kotlin importing Java class
+        let tmp2 = p_mk_tmp("s04_jvm2")
+        p_mkdir_p("$tmp2/src/main/java/com/example")
+        p_mkdir_p("$tmp2/src/main/kotlin/com/example/app")
+        p_write("$tmp2/src/main/java/com/example/JavaBar.java", "package com.example;\npublic class JavaBar { public static int hi() { return 1; } }\n")
+        p_write("$tmp2/src/main/kotlin/com/example/app/Caller.kt", "package com.example.app\nimport com.example.JavaBar\nfun go(): Int = JavaBar.hi()\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_has_edge(g2, "go", "hi", "JavaBar.java", 1u8))
+        p_rm_rf(tmp2)
+
+        // 3. Disambiguate same class name across packages (`alpha.Bar` vs `beta.Bar`)
+        let tmp3 = p_mk_tmp("s04_jvm3")
+        p_mkdir_p("$tmp3/src/main/kotlin/com/example/alpha")
+        p_mkdir_p("$tmp3/src/main/kotlin/com/example/beta")
+        p_mkdir_p("$tmp3/src/main/kotlin/com/example/use")
+        p_write("$tmp3/src/main/kotlin/com/example/alpha/AlphaModels.kt", "package com.example.alpha\nclass Bar { companion object { fun tag(): Int = 1 } }\n")
+        p_write("$tmp3/src/main/kotlin/com/example/beta/BetaModels.kt", "package com.example.beta\nclass Bar { companion object { fun tag(): Int = 2 } }\n")
+        p_write("$tmp3/src/main/kotlin/com/example/use/UseBeta.kt", "package com.example.use\nimport com.example.beta.Bar\nfun callBeta(): Int = Bar.tag()\n")
+        let .Some(g3) = s04_index_and_load(tmp3) else { assert(false); p_rm_rf(tmp3); return }
+        assert(s04_has_edge(g3, "callBeta", "tag", "BetaModels.kt", 1u8))
+        assert(!s04_has_edge(g3, "callBeta", "tag", "AlphaModels.kt", 1u8))
+        p_rm_rf(tmp3)
+
+        // 4. Negative checks: wildcard, unqualified, non-JVM, unknown FQN via `resolve_import_target_fast`
+        let f2i: Map<str, u32> = Map.new()
+        f2i.insert("src/main/java/com/example/foo/Bar.java", 1u32)
+        let d2b: Map<str, u64> = Map.new()
+        let (_, _, fi_java) = resolve_import_target_fast("Caller.java", "com.example.foo.Bar", f2i, d2b, "")
+        assert(fi_java == 1u32)
+        let (_, _, fi_wild) = resolve_import_target_fast("Caller.kt", "com.example.foo.*", f2i, d2b, "")
+        assert(fi_wild == std.u32.MAX)
+        let (_, _, fi_unqual) = resolve_import_target_fast("Caller.kt", "Bar", f2i, d2b, "")
+        assert(fi_unqual == std.u32.MAX)
+        let (_, _, fi_ts) = resolve_import_target_fast("Caller.ts", "com.example.foo.Bar", f2i, d2b, "")
+        assert(fi_ts == std.u32.MAX)
+        let (_, _, fi_unk) = resolve_import_target_fast("Caller.kt", "com.example.Unknown", f2i, d2b, "")
+        assert(fi_unk == std.u32.MAX)
+    }
+}
+
+test "port/s04: framework detection (React, Express, Laravel) and React component/hook resolution (#764)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Framework detection: React, Express, Laravel
+        let tmp_fw = p_mk_tmp("s04_fw")
+        p_write("$tmp_fw/package.json", "{\"dependencies\":{\"react\":\"^18.0.0\",\"express\":\"^4.18.0\"}}\n")
+        p_write("$tmp_fw/artisan", "#!/usr/bin/env php\n")
+        let fws = detect_frameworks(tmp_fw, [])
+        assert(fws.contains("react"))
+        assert(fws.contains("express"))
+        assert(fws.contains("php-laravel"))
+        p_rm_rf(tmp_fw)
+
+        // 2. React component `<Button />` & custom hook `useAuth()` resolve;
+        //    plain `.ts` PascalCase type ref `Account` does NOT get hijacked by a component in another package (#764)
+        let tmp_rx = p_mk_tmp("s04_react")
+        p_mkdir_p("$tmp_rx/src/hooks")
+        p_mkdir_p("$tmp_rx/packages/other")
+        p_write("$tmp_rx/package.json", "{\"dependencies\":{\"react\":\"^18.0.0\"}}\n")
+        p_write("$tmp_rx/src/Button.tsx", "export function Button() { return <button>ok</button>; }\n")
+        p_write("$tmp_rx/src/hooks/useAuth.ts", "export function useAuth() { return { ok: true }; }\n")
+        p_write("$tmp_rx/src/App.tsx", "import { Button } from './Button';\nimport { useAuth } from './hooks/useAuth';\nexport function App() { const a = useAuth(); return <Button />; }\n")
+        p_write("$tmp_rx/packages/other/Account.tsx", "export function Account() { return <div />; }\n")
+        p_write("$tmp_rx/src/models.ts", "export type Account = { id: string };\nexport function readAccount(a: Account): string { return a.id; }\n")
+
+        let .Some(g) = s04_index_and_load(tmp_rx) else { assert(false); p_rm_rf(tmp_rx); return }
+        assert(s04_has_caller_from_file(g, "src/App.tsx", "", "Button", "src/Button.tsx"))
+        assert(s04_has_edge(g, "App", "useAuth", "src/hooks/useAuth.ts", 1u8))
+        // `models.ts` (plain .ts) must NOT link `Account` type ref to `packages/other/Account.tsx`!
+        assert(!s04_has_caller_from_file(g, "src/models.ts", "", "Account", "packages/other/Account.tsx"))
+        p_rm_rf(tmp_rx)
+    }
+}
+
+test "port/s04: integration TS project, Python calls->instantiates promotion, C++ stack/brace/heap instantiates (#1035)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. TS project with React + utils + main + helper
+        let tmp_ts = p_mk_tmp("s04_ts_int")
+        p_mkdir_p("$tmp_ts/src")
+        p_write("$tmp_ts/package.json", "{\"name\":\"test\",\"dependencies\":{\"react\":\"^18.0.0\"}}\n")
+        p_write("$tmp_ts/src/utils.ts", "export function formatDate(date: Date): string {\n  return date.toISOString();\n}\nexport async function parseDate(s: string): Promise<Date> {\n  return new Date(s);\n}\n")
+        p_write("$tmp_ts/src/main.ts", "import { formatDate, parseDate } from './utils';\nexport async function processDate(input: string): Promise<string> {\n  const d = await parseDate(input);\n  return formatDate(d);\n}\n")
+        let .Some(g_ts) = s04_index_and_load(tmp_ts) else { assert(false); p_rm_rf(tmp_ts); return }
+        assert(g_ts.files.len() >= 2u64)
+        assert(s04_has_edge(g_ts, "processDate", "parseDate", "src/utils.ts", 1u8))
+        assert(s04_has_edge(g_ts, "processDate", "formatDate", "src/utils.ts", 1u8))
+        p_rm_rf(tmp_ts)
+
+        // 2. Python calls->instantiates promotion (replaces `calls`, does NOT duplicate!)
+        let tmp_py = p_mk_tmp("s04_py_inst")
+        p_mkdir_p("$tmp_py/src")
+        p_write("$tmp_py/src/app.py", "class UserService:\n    def __init__(self):\n        self.db = None\n\ndef bootstrap():\n    return UserService()\n")
+        let .Some(g_py) = s04_index_and_load(tmp_py) else { assert(false); p_rm_rf(tmp_py); return }
+        assert(s04_has_edge_kind_dst(g_py, "bootstrap", "class", "UserService", "src/app.py", 9u8))
+        assert(!s04_has_edge_kind_dst(g_py, "bootstrap", "class", "UserService", "src/app.py", 1u8))
+        p_rm_rf(tmp_py)
+
+        // 3. C++ stack/brace/heap construction targets the CLASS node (#1035); primitives & deferred do NOT
+        let tmp_cpp = p_mk_tmp("s04_cpp1035")
+        p_write("$tmp_cpp/m.cpp", "class Calculator { public: Calculator(int seed) {} int add(int a, int b){ return a+b; } };\nclass Widget { public: Widget(int a, int b) {} };\n\nint runStack(int a, int b) { Calculator calc(0); return calc.add(a, b); }\nint runBrace() { Widget w{1, 2}; return 0; }\nint runHeap(int a, int b) { Calculator* c = new Calculator(0); return c->add(a, b); }\nvoid noise() { int x(5); int y{6}; Calculator deferred; }\n")
+        let .Some(g_cpp) = s04_index_and_load(tmp_cpp) else { assert(false); p_rm_rf(tmp_cpp); return }
+        assert(s04_has_edge_kind_dst(g_cpp, "runStack", "class", "Calculator", "m.cpp", 9u8))
+        assert(s04_has_edge_kind_dst(g_cpp, "runBrace", "class", "Widget", "m.cpp", 9u8))
+        assert(s04_has_edge_kind_dst(g_cpp, "runHeap", "class", "Calculator", "m.cpp", 9u8))
+        assert(s04_count_edges_from(g_cpp, "noise", 9u8) == 0u64)
+        p_rm_rf(tmp_cpp)
+    }
+}
+
+test "port/s04: cross-file TS static method call (#825) and TS type_alias object-shape members (#359)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. #825: `Foo.bar(41)` resolves to `calls` -> method `bar`, NOT `instantiates` -> class `Foo`
+        let tmp1 = p_mk_tmp("s04_ts825")
+        p_write("$tmp1/helpers.ts", "export class Foo {\n  static bar(x: number) { return x + 1; }\n}\n")
+        p_write("$tmp1/caller.ts", "import { Foo } from './helpers';\nexport function run() { return Foo.bar(41); }\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_edge_kind_dst(g1, "run", "method", "bar", "helpers.ts", 1u8))
+        assert(!s04_has_edge_kind_dst(g1, "run", "class", "Foo", "helpers.ts", 9u8))
+        p_rm_rf(tmp1)
+
+        // 2. #359: TS `type RecorderHandle = { wavPath: string; stop: () => Promise<{ ok: true }>; }`
+        //    `recorder.stop()` attaches to `RecorderHandle`'s `stop` (kind `method`), NEVER `StdioMcpClient.stop`!
+        let tmp2 = p_mk_tmp("s04_ts359")
+        p_mkdir_p("$tmp2/voice")
+        p_mkdir_p("$tmp2/spannercg")
+        p_write("$tmp2/voice/recorder.ts", "export type RecorderHandle = {\n  wavPath: string;\n  stop: () => Promise<{ ok: true }>;\n};\n")
+        p_write("$tmp2/voice/controller.ts", "import type { RecorderHandle } from \"./recorder\";\nexport async function finaliseRecording(recorder: RecorderHandle) {\n  return await recorder.stop();\n}\n")
+        p_write("$tmp2/spannercg/stdio-client.ts", "export class StdioMcpClient {\n  private stopped = false;\n  async stop(): Promise<void> { this.stopped = true; }\n}\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+
+        assert(s04_has_call_to_owner_method(g2, "finaliseRecording", "RecorderHandle", "stop"))
+        assert(!s04_has_call_to_owner_method(g2, "finaliseRecording", "StdioMcpClient", "stop"))
+        p_rm_rf(tmp2)
+    }
+}
+
+test "port/s04: Go cross-package calls & aliases (#388), stdlib external, cross-file receiver methods (#583)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. #388: Go cross-package qualified call via `go.mod` disambiguates `pkga.Convert` vs `pkgb.Convert`
+        let tmp1 = p_mk_tmp("s04_go388a")
+        p_mkdir_p("$tmp1/pkga")
+        p_mkdir_p("$tmp1/pkgb")
+        p_mkdir_p("$tmp1/pkgc")
+        p_write("$tmp1/go.mod", "module github.com/example/myproject\n\ngo 1.21\n")
+        p_write("$tmp1/pkga/conv.go", "package pkga\nfunc Convert(x int) int { return x * 2 }\n")
+        p_write("$tmp1/pkgb/conv.go", "package pkgb\nfunc Convert(x int) int { return x + 1 }\n")
+        p_write("$tmp1/pkgc/use.go", "package pkgc\n\nimport \"github.com/example/myproject/pkga\"\n\nfunc UsePkga() {\n  pkga.Convert(5)\n}\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_count_edges_from(g1, "UsePkga", 1u8) == 1u64)
+        assert(s04_has_edge(g1, "UsePkga", "Convert", "pkga/conv.go", 1u8))
+        assert(!s04_has_edge(g1, "UsePkga", "Convert", "pkgb/conv.go", 1u8))
+        p_rm_rf(tmp1)
+
+        // 2. #388: Go aliased import + stdlib `fmt.Println` stays external
+        let tmp2 = p_mk_tmp("s04_go388b")
+        p_mkdir_p("$tmp2/pkgb")
+        p_mkdir_p("$tmp2/pkgd")
+        p_write("$tmp2/go.mod", "module github.com/example/myproject\n\ngo 1.21\n")
+        p_write("$tmp2/pkgb/lib.go", "package pkgb\nfunc Compute(x int) int { return x }\n")
+        p_write("$tmp2/pkgd/use.go", "package pkgd\n\nimport (\n  \"fmt\"\n  alias \"github.com/example/myproject/pkgb\"\n)\n\nfunc UseAliased() {\n  fmt.Println(\"hi\")\n  alias.Compute(3)\n}\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_count_edges_from(g2, "UseAliased", 1u8) == 1u64)
+        assert(s04_has_edge(g2, "UseAliased", "Compute", "pkgb/lib.go", 1u8))
+        p_rm_rf(tmp2)
+
+        // 3. Go stdlib-only calls leave 0 in-project call edges
+        let tmp3 = p_mk_tmp("s04_go_std")
+        p_write("$tmp3/go.mod", "module github.com/example/myproject\n\ngo 1.21\n")
+        p_write("$tmp3/main.go", "package main\n\nimport \"fmt\"\n\nfunc main() {\n  fmt.Println(\"hi\")\n}\n")
+        let .Some(g3) = s04_index_and_load(tmp3) else { assert(false); p_rm_rf(tmp3); return }
+        assert(s04_count_edges_from(g3, "main", 1u8) == 0u64)
+        p_rm_rf(tmp3)
+
+        // 4. #583: Go cross-file receiver methods (`Box` + generic `Stack[T]`) attach via `contains` (0u8)
+        //    and do NOT leak across packages (`other/box.go`)
+        let tmp4 = p_mk_tmp("s04_go583")
+        p_mkdir_p("$tmp4/other")
+        p_write("$tmp4/box.go", "package main\n\ntype Box struct{ v int }\n")
+        p_write("$tmp4/box_methods.go", "package main\n\nfunc (b *Box) Get() int { return b.v }\nfunc (b *Box) Set(x int) { b.v = x }\n")
+        p_write("$tmp4/stack.go", "package main\n\ntype Stack[T any] struct {\n\titems []T\n}\n")
+        p_write("$tmp4/stack_push.go", "package main\n\nfunc (s *Stack[T]) Push(v T) { s.items = append(s.items, v) }\n")
+        p_write("$tmp4/other/box.go", "package other\n\ntype Box struct{ w int }\n")
+        let .Some(g4) = s04_index_and_load(tmp4) else { assert(false); p_rm_rf(tmp4); return }
+
+        let box_has_get = false
+        let box_has_set = false
+        let stack_has_push = false
+        let other_box_methods: u64 = 0u64
+        for ei in 0..g4.edges.len() {
+            let e = g4.edges[ei]
+            if e.kind_code != 0u8 { continue }
+            let sn = g4.nodes[e.src_idx.to_u64()]
+            let dn = g4.nodes[e.dst_idx.to_u64()]
+            if sn.kind == "struct" && dn.kind == "method" {
+                if sn.name == "Box" && sn.file_path == "box.go" && dn.name == "Get" { box_has_get = true }
+                if sn.name == "Box" && sn.file_path == "box.go" && dn.name == "Set" { box_has_set = true }
+                if sn.name == "Stack" && sn.file_path == "stack.go" && dn.name == "Push" { stack_has_push = true }
+                if sn.name == "Box" && sn.file_path == "other/box.go" { other_box_methods += 1u64 }
+            }
+        }
+        assert(box_has_get)
+        assert(box_has_set)
+        assert(stack_has_push)
+        assert(other_box_methods == 0u64)
+        p_rm_rf(tmp4)
+    }
+}
+
+test "port/s04: Python module-attribute calls (#578) and Java cross-module import disambiguation (#314)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. #578: Python `from pkg import module` + `module.func()` resolves; `os.getcwd()` stays external
+        let tmp1 = p_mk_tmp("s04_py578")
+        p_mkdir_p("$tmp1/pkg")
+        p_write("$tmp1/pkg/__init__.py", "")
+        p_write("$tmp1/pkg/module.py", "def func():\n    return 1\n")
+        p_write("$tmp1/main.py", "from pkg import module\nimport os\n\ndef caller():\n    return module.func()\n\ndef external_caller():\n    return os.getcwd()\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_count_edges_from(g1, "caller", 1u8) == 1u64)
+        assert(s04_has_edge(g1, "caller", "func", "pkg/module.py", 1u8))
+        assert(s04_count_edges_from(g1, "external_caller", 1u8) == 0u64)
+        p_rm_rf(tmp1)
+
+        // 2. #314: Java import disambiguates `service/.../FooConverter` over alphabetically earlier `dao/.../FooConverter`
+        let tmp2 = p_mk_tmp("s04_java314")
+        p_mkdir_p("$tmp2/dao/src/main/java/com/example/dao/converter")
+        p_mkdir_p("$tmp2/service/src/main/java/com/example/service/converter")
+        p_mkdir_p("$tmp2/web/src/main/java/com/example/web")
+        p_write("$tmp2/dao/src/main/java/com/example/dao/converter/FooConverter.java", "package com.example.dao.converter;\npublic class FooConverter { public String convert(String x) { return \"dao:\" + x; } }\n")
+        p_write("$tmp2/service/src/main/java/com/example/service/converter/FooConverter.java", "package com.example.service.converter;\npublic class FooConverter { public String convert(String x) { return \"svc:\" + x; } }\n")
+        p_write("$tmp2/web/src/main/java/com/example/web/Handler.java", "package com.example.web;\n\nimport com.example.service.converter.FooConverter;\n\npublic class Handler {\n  private FooConverter fooConverter;\n  public String use() { return fooConverter.convert(\"input\"); }\n}\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_has_edge(g2, "use", "convert", "service/src/main/java/com/example/service/converter/FooConverter.java", 1u8))
+        assert(!s04_has_edge(g2, "use", "convert", "dao/src/main/java/com/example/dao/converter/FooConverter.java", 1u8))
+        p_rm_rf(tmp2)
+    }
+}
+
+test "port/s04: C# method/property/field type references (#381) and primary-constructor DI dependencies (#237)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. #381: C# extracts `references` edges from method returns, params, generics, properties, and fields
+        let tmp1 = p_mk_tmp("s04_cs381")
+        p_mkdir_p("$tmp1/src")
+        p_write("$tmp1/src/Dtos.cs", "namespace MyApp;\npublic class SessionInfoDto { public string Id { get; set; } = \"\"; }\npublic class UserDto { public string Name { get; set; } = \"\"; }\n")
+        p_write("$tmp1/src/Service.cs", "using System.Threading.Tasks;\nnamespace MyApp;\npublic class DataExporter\n{\n  public SessionInfoDto Build(UserDto user, SessionInfoDto session) { return session; }\n  public Task<SessionInfoDto> BuildAsync(UserDto user) { return Task.FromResult(new SessionInfoDto()); }\n  public SessionInfoDto Latest { get; set; } = new();\n  private UserDto _cached;\n}\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        let sess_refs = s04_count_incoming_edges(g1, "class", "SessionInfoDto", 6u8)
+        let user_refs = s04_count_incoming_edges(g1, "class", "UserDto", 6u8)
+        assert(sess_refs >= 4u64)
+        assert(user_refs >= 3u64)
+        p_rm_rf(tmp1)
+
+        // 2. #237: C# 12 primary-constructor parameters record `references` edges from the class
+        let tmp2 = p_mk_tmp("s04_cs237")
+        p_mkdir_p("$tmp2/src")
+        p_write("$tmp2/src/Contracts.cs", "namespace App;\npublic interface IRepo { }\npublic class ICache { }\n")
+        p_write("$tmp2/src/OrderService.cs", "namespace App;\npublic sealed class OrderService(IRepo repo, [FromKeyedServices(\"primary\")] ICache cache)\n{\n  public void Run() { }\n}\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_has_edge(g2, "OrderService", "IRepo", "src/Contracts.cs", 6u8))
+        assert(s04_has_edge(g2, "OrderService", "ICache", "src/Contracts.cs", 6u8))
+        p_rm_rf(tmp2)
+    }
+}
+
+test "port/s04: same-name method disambiguation (#1079) — C++ instance, TS static, C++ qualified & Java FQN override (#314)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. C++ instance calls end-to-end: each `useA`/`useB` calls its OWN file's `Logger::log`
+        let tmp1 = p_mk_tmp("s04_1079_cpp")
+        p_mkdir_p("$tmp1/a")
+        p_mkdir_p("$tmp1/b")
+        p_write("$tmp1/a/svc.cpp", "class Logger { public: void log() { int a = 1; } };\nvoid useA() { Logger lg; lg.log(); }\n")
+        p_write("$tmp1/b/svc.cpp", "class Logger { public: void log() { int b = 2; } };\nvoid useB() { Logger lg; lg.log(); }\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_edge(g1, "useA", "log", "a/svc.cpp", 1u8))
+        assert(!s04_has_edge(g1, "useA", "log", "b/svc.cpp", 1u8))
+        assert(s04_has_edge(g1, "useB", "log", "b/svc.cpp", 1u8))
+        assert(!s04_has_edge(g1, "useB", "log", "a/svc.cpp", 1u8))
+        p_rm_rf(tmp1)
+
+        // 2. TS static/class-receiver call `Logger.log()` prefers the caller's own file (#1079)
+        let tmp2 = p_mk_tmp("s04_1079_ts")
+        p_mkdir_p("$tmp2/a")
+        p_mkdir_p("$tmp2/b")
+        p_write("$tmp2/a/svc.ts", "class Logger { static log() { return 1; } }\nexport function useA() { return Logger.log(); }\n")
+        p_write("$tmp2/b/svc.ts", "class Logger { static log() { return 2; } }\nexport function useB() { return Logger.log(); }\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_has_edge(g2, "useA", "log", "a/svc.ts", 1u8))
+        assert(!s04_has_edge(g2, "useA", "log", "b/svc.ts", 1u8))
+        assert(s04_has_edge(g2, "useB", "log", "b/svc.ts", 1u8))
+        assert(!s04_has_edge(g2, "useB", "log", "a/svc.ts", 1u8))
+        p_rm_rf(tmp2)
+
+        // 3. C++ explicitly-qualified `Logger::log()` prefers the caller's own file (#1079)
+        let tmp3 = p_mk_tmp("s04_1079_qual")
+        p_mkdir_p("$tmp3/a")
+        p_mkdir_p("$tmp3/b")
+        p_write("$tmp3/a/svc.cpp", "class Logger { public: static void log() { int a = 1; } };\nvoid useA() { Logger::log(); }\n")
+        p_write("$tmp3/b/svc.cpp", "class Logger { public: static void log() { int b = 2; } };\nvoid useB() { Logger::log(); }\n")
+        let .Some(g3) = s04_index_and_load(tmp3) else { assert(false); p_rm_rf(tmp3); return }
+        assert(s04_has_edge(g3, "useA", "log", "a/svc.cpp", 1u8))
+        assert(!s04_has_edge(g3, "useA", "log", "b/svc.cpp", 1u8))
+        assert(s04_has_edge(g3, "useB", "log", "b/svc.cpp", 1u8))
+        assert(!s04_has_edge(g3, "useB", "log", "a/svc.cpp", 1u8))
+        p_rm_rf(tmp3)
+
+        // 4. Java import FQN pins a cross-file target even when a same-named class exists in beta (#314 > #1079)
+        let tmp4 = p_mk_tmp("s04_1079_fqn")
+        p_mkdir_p("$tmp4/src/main/java/com/example/alpha")
+        p_mkdir_p("$tmp4/src/main/java/com/example/beta")
+        p_write("$tmp4/src/main/java/com/example/alpha/Bar.java", "package com.example.alpha;\npublic class Bar { public int doIt() { return 1; } }\n")
+        p_write("$tmp4/src/main/java/com/example/beta/Bar.java", "package com.example.beta;\npublic class Bar { public int doIt() { return 2; } }\n")
+        p_write("$tmp4/src/main/java/com/example/beta/Caller.java", "package com.example.beta;\nimport com.example.alpha.Bar;\npublic class Caller { public int run(Bar b) { return b.doIt(); } }\n")
+        let .Some(g4) = s04_index_and_load(tmp4) else { assert(false); p_rm_rf(tmp4); return }
+        assert(s04_has_edge(g4, "run", "doIt", "alpha/Bar.java", 1u8))
+        assert(!s04_has_edge(g4, "run", "doIt", "beta/Bar.java", 1u8))
+        p_rm_rf(tmp4)
+    }
+}
+
+test "port/s04: watchdog-safe collision-heavy resolution & minified-line receiver inference skip (#1122)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Multi-file collision-heavy `(Logger, log)` disambiguates per call site cleanly
+        let tmp1 = p_mk_tmp("s04_1122_a")
+        p_mkdir_p("$tmp1/a")
+        p_mkdir_p("$tmp1/b")
+        p_write("$tmp1/a/svc.ts", "class Logger { log() { return 1; } }\nexport function useA() { const lg = new Logger(); return lg.log(); }\n")
+        p_write("$tmp1/b/svc.ts", "class Logger { log() { return 2; } }\nexport function useB() { const lg = new Logger(); return lg.log(); }\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_edge(g1, "useA", "log", "a/svc.ts", 1u8))
+        assert(s04_has_edge(g1, "useB", "log", "b/svc.ts", 1u8))
+        p_rm_rf(tmp1)
+
+        // 2. Minified >10K-char line skips receiver inference instead of regex-scanning; normal line resolves
+        let tmp2 = p_mk_tmp("s04_1122_min")
+        p_write("$tmp2/logger.ts", "export class Logger { log() { return 1; } }\n")
+        p_write("$tmp2/other.ts", "export class Other { log() { return 2; } }\n")
+        p_write("$tmp2/normal.ts", "import { Logger } from './logger';\nimport { Other } from './other';\nexport function runNormal() { const lg = new Logger(); return lg.log(); }\n")
+        let pad_chunks: Vec<str> = []
+        for _ in 0..105u64 {
+            pad_chunks.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        }
+        let pad = std.text.join(pad_chunks, "")
+        p_write("$tmp2/minified.ts", "import { Logger } from './logger';\nimport { Other } from './other';\nexport function runMin() { var pad=\"$pad\"; const lg = new Logger(); return lg.log(); }\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        // Control: normal-length line resolves `lg.log()` -> `Logger.log`
+        assert(s04_has_call_to_owner_method(g2, "runNormal", "Logger", "log"))
+        // Minified >10K-char line skips receiver inference on the ambiguous `log`
+        assert(!s04_has_method_call_named(g2, "runMin", "log"))
+        p_rm_rf(tmp2)
+    }
+}
+
+test "port/s04: local-variable receiver-type inference (#1108) — TS, JS, Python, Java, C#, Kotlin, Swift, Go, Rust" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        s04_check_local_var_case("s04_1108_ts", "svc.ts",
+            "class Logger { log() { return 1; } }\nexport function use() { const lg = new Logger(); return lg.log(); }\n")
+        s04_check_local_var_case("s04_1108_js", "svc.js",
+            "class Logger { log() { return 1; } }\nexport function use() { const lg = new Logger(); return lg.log(); }\n")
+        s04_check_local_var_case("s04_1108_py", "svc.py",
+            "class Logger:\n    def log(self):\n        return 1\ndef use():\n    lg = Logger()\n    return lg.log()\n")
+        s04_check_local_var_case("s04_1108_java", "Svc.java",
+            "class Logger { void log() { int a = 1; } }\nclass Use { void run() { Logger lg = new Logger(); lg.log(); } }\n")
+        s04_check_local_var_case("s04_1108_cs", "Svc.cs",
+            "class Logger { void Log() { int a = 1; } }\nclass Use { void Run() { var lg = new Logger(); lg.Log(); } }\n")
+        s04_check_local_var_case("s04_1108_kt", "Svc.kt",
+            "class Logger { fun log(): Int { return 1 } }\nfun use(): Int { val lg = Logger(); return lg.log() }\n")
+        s04_check_local_var_case("s04_1108_sw", "svc.swift",
+            "class Logger { func log() -> Int { return 1 } }\nfunc use() -> Int { let lg = Logger(); return lg.log() }\n")
+        s04_check_local_var_case("s04_1108_go", "svc.go",
+            "package a\ntype Logger struct{}\nfunc (l Logger) Log() int { return 1 }\nfunc Use() int { lg := Logger{}; return lg.Log() }\n")
+        s04_check_local_var_case("s04_1108_rs", "svc.rs",
+            "pub struct Logger { n: i32 }\nimpl Logger { pub fn log(&self) -> i32 { self.n } }\npub fn use_it() -> i32 { let lg = Logger { n: 1 }; lg.log() }\n")
+    }
+}
+
+test "port/s04: local-variable receiver-type inference (#1108) — Dart, PHP, Scala, Ruby, Lua, Luau, R, Pascal + Ruby Foo.new" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        s04_check_local_var_case("s04_1108_dart", "svc.dart",
+            "class Logger { int log() { return 1; } }\nint use() { var lg = Logger(); return lg.log(); }\n")
+        s04_check_local_var_case("s04_1108_php", "svc.php",
+            "<?php\nclass Logger { function log() { return 1; } }\nfunction useIt() { $$lg = new Logger(); return $$lg->log(); }\n")
+        s04_check_local_var_case("s04_1108_scala", "Svc.scala",
+            "class Logger { def log(): Int = 1 }\nobject A { def use(): Int = { val lg = new Logger(); lg.log() } }\n")
+        s04_check_local_var_case("s04_1108_rb", "svc.rb",
+            "class Logger\n  def log\n    1\n  end\nend\ndef use\n  lg = Logger.new\n  lg.log\nend\n")
+        s04_check_local_var_case("s04_1108_lua", "svc.lua",
+            "local Logger = {}\nLogger.__index = Logger\nfunction Logger.new() return setmetatable({}, Logger) end\nfunction Logger:log() return 1 end\nlocal function use() local lg = Logger.new(); return lg:log() end\nreturn use\n")
+        s04_check_local_var_case("s04_1108_luau", "svc.luau",
+            "local Logger = {}\nLogger.__index = Logger\nfunction Logger.new() return setmetatable({}, Logger) end\nfunction Logger:log(): number return 1 end\nlocal function use(): number local lg = Logger.new(); return lg:log() end\nreturn use\n")
+        s04_check_local_var_case("s04_1108_r", "svc.R",
+            "Logger <- R6::R6Class(\"Logger\", public = list(log = function() 1))\nuse <- function() { lg <- Logger$$new(); lg$$log() }\n")
+        s04_check_local_var_case("s04_1108_pas", "svc.pas",
+            "unit A;\ninterface\ntype TLogger = class function Log: Integer; end;\nimplementation\nfunction TLogger.Log: Integer; begin Result := 1; end;\nprocedure Use;\nvar lg: TLogger;\nbegin\n  lg := TLogger.Create;\n  lg.Log;\nend;\nend.\n")
+
+        // Ruby: `lg.log` resolves to method `log` AND `Logger.new` keeps `instantiates` -> class `Logger`
+        let tmp_rb = p_mk_tmp("s04_rb_new")
+        p_write("$tmp_rb/svc.rb", "class Logger\n  def log\n    1\n  end\nend\ndef run\n  lg = Logger.new\n  lg.log\nend\n")
+        let .Some(g_rb) = s04_index_and_load(tmp_rb) else { assert(false); p_rm_rf(tmp_rb); return }
+        assert(s04_has_edge_kind_dst(g_rb, "run", "method", "log", "svc.rb", 1u8))
+        assert(s04_has_edge_kind_dst(g_rb, "run", "class", "Logger", "svc.rb", 9u8))
+        p_rm_rf(tmp_rb)
+    }
+}
+
+test "port/s04: typed-parameter receiver disambiguation (#1125) — TS, Rust, Go, Dart, PHP" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        s04_check_typed_param_case("s04_1125_ts", "svc.ts",
+            "class Logger { log() { return 1; } }\nclass Other { log() { return 2; } }\nexport function use(lg: Logger) { return lg.log(); }\nexport function useOther(o: Other) { return o.log(); }\n",
+            "log", "use", "useOther")
+
+        s04_check_typed_param_case("s04_1125_rs", "svc.rs",
+            "pub struct Logger { n: i32 }\nimpl Logger { pub fn log(&self) -> i32 { self.n } }\npub struct Other { n: i32 }\nimpl Other { pub fn log(&self) -> i32 { self.n } }\npub fn use_it(lg: &Logger) -> i32 { lg.log() }\npub fn use_other(o: &Other) -> i32 { o.log() }\n",
+            "log", "use_it", "use_other")
+
+        s04_check_typed_param_case("s04_1125_go", "svc.go",
+            "package a\ntype Logger struct{}\nfunc (l Logger) Log() int { return 1 }\ntype Other struct{}\nfunc (o Other) Log() int { return 2 }\nfunc UseIt(lg Logger) int { return lg.Log() }\nfunc UseOther(o Other) int { return o.Log() }\n",
+            "Log", "UseIt", "UseOther")
+
+        s04_check_typed_param_case("s04_1125_dart", "svc.dart",
+            "class Logger { int log() { return 1; } }\nclass Other { int log() { return 2; } }\nint useIt(Logger lg) { return lg.log(); }\nint useOther(Other o) { return o.log(); }\n",
+            "log", "useIt", "useOther")
+
+        s04_check_typed_param_case("s04_1125_php", "svc.php",
+            "<?php\nclass Logger { function log() { return 1; } }\nclass Other { function log() { return 2; } }\nfunction useIt(Logger $$lg) { return $$lg->log(); }\nfunction useOther(Other $$o) { return $$o->log(); }\n",
+            "log", "useIt", "useOther")
+    }
+}
+
+test "port/s04: Lua & Luau PascalCase method call without self-matching annotation (#1124)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        s04_check_typed_param_case("s04_1124_lua", "svc.lua",
+            "local Logger = {}\nLogger.__index = Logger\nfunction Logger.new() return setmetatable({}, Logger) end\nfunction Logger:Log() return 1 end\n\nlocal Other = {}\nOther.__index = Other\nfunction Other.new() return setmetatable({}, Other) end\nfunction Other:Log() return 2 end\n\nlocal function useLogger()\n\tlocal lg = Logger.new()\n\treturn lg:Log()\nend\n\nlocal function useOther()\n\tlocal o = Other.new()\n\treturn o:Log()\nend\n\nreturn useLogger, useOther\n",
+            "Log", "useLogger", "useOther")
+
+        s04_check_typed_param_case("s04_1124_luau", "svc.luau",
+            "local Logger = {}\nLogger.__index = Logger\nfunction Logger.new() return setmetatable({}, Logger) end\nfunction Logger:Log(): number return 1 end\n\nlocal Other = {}\nOther.__index = Other\nfunction Other.new() return setmetatable({}, Other) end\nfunction Other:Log(): number return 2 end\n\nlocal function useLogger(lg: Logger): number\n\treturn lg:Log()\nend\n\nlocal function useOther(): number\n\tlocal o = Other.new()\n\treturn o:Log()\nend\n\nreturn useLogger, useOther\n",
+            "Log", "useLogger", "useOther")
+    }
+}
+
+test "port/s04: name matcher kind bias for instantiates (class > fn) and decorates (fn > var)" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // 1. `instantiates` prefers class `Logger` over function `Logger`
+        let f_u = s04_mk_file("utils.ts", "typescript", 2u32, "")
+        let f_l = s04_mk_file("logger.ts", "typescript", 2u32, "")
+        let f_m = s04_mk_file("main.ts", "typescript", 2u32, "")
+        let n1: Vec<GraphNode> = [
+            s04_mk_node("file:utils.ts", "file", "utils.ts", "utils.ts", "utils.ts", "typescript", 1u32, 10u32, true),
+            s04_mk_node("func:utils.ts:Logger:5", "function", "Logger", "utils.ts::Logger", "utils.ts", "typescript", 5u32, 7u32, true),
+            s04_mk_node("file:logger.ts", "file", "logger.ts", "logger.ts", "logger.ts", "typescript", 1u32, 30u32, true),
+            s04_mk_node("class:logger.ts:Logger:10", "class", "Logger", "logger.ts::Logger", "logger.ts", "typescript", 10u32, 30u32, true),
+            s04_mk_node("file:main.ts", "file", "main.ts", "main.ts", "main.ts", "typescript", 1u32, 10u32, true),
+            s04_mk_node("func:main.ts:bootstrap:1", "function", "bootstrap", "main.ts::bootstrap", "main.ts", "typescript", 1u32, 10u32, true),
+        ]
+        let u1: Vec<UnresolvedRef> = [
+            UnresolvedRef { from_local: 1u32, reference_name: "Logger", reference_kind: 9u8, line: 5u32, col: 0u16 },
+        ]
+        let (e1, _, _) = resolve_references_flat_with_failed(
+            [f_u, f_l, f_m], n1, [0u32, 2u32, 4u32], [[], [], []], [[], [], u1], [[], [], []],
+            Set.new(), "", false,
+        )
+        let hit_cls = false
+        for ei in 0..e1.len() {
+            if e1[ei].kind_code == 9u8 && n1[e1[ei].dst_idx.to_u64()].id == "class:logger.ts:Logger:10" {
+                hit_cls = true
+            }
+        }
+        assert(hit_cls)
+
+        // 2. `decorates` prefers function `Inject` over variable `Inject`
+        let f_c = s04_mk_file("config.ts", "typescript", 2u32, "")
+        let f_d = s04_mk_file("di.ts", "typescript", 2u32, "")
+        let f_s = s04_mk_file("svc.ts", "typescript", 2u32, "")
+        let n2: Vec<GraphNode> = [
+            s04_mk_node("file:config.ts", "file", "config.ts", "config.ts", "config.ts", "typescript", 1u32, 10u32, true),
+            s04_mk_node("var:config.ts:Inject:5", "variable", "Inject", "config.ts::Inject", "config.ts", "typescript", 5u32, 5u32, true),
+            s04_mk_node("file:di.ts", "file", "di.ts", "di.ts", "di.ts", "typescript", 1u32, 20u32, true),
+            s04_mk_node("func:di.ts:Inject:10", "function", "Inject", "di.ts::Inject", "di.ts", "typescript", 10u32, 20u32, true),
+            s04_mk_node("file:svc.ts", "file", "svc.ts", "svc.ts", "svc.ts", "typescript", 1u32, 10u32, true),
+            s04_mk_node("class:svc.ts:UserService:1", "class", "UserService", "svc.ts::UserService", "svc.ts", "typescript", 1u32, 10u32, true),
+        ]
+        let u2: Vec<UnresolvedRef> = [
+            UnresolvedRef { from_local: 1u32, reference_name: "Inject", reference_kind: 11u8, line: 5u32, col: 0u16 },
+        ]
+        let (e2, _, _) = resolve_references_flat_with_failed(
+            [f_c, f_d, f_s], n2, [0u32, 2u32, 4u32], [[], [], []], [[], [], u2], [[], [], []],
+            Set.new(), "", false,
+        )
+        let hit_fn = false
+        for ei in 0..e2.len() {
+            if e2[ei].kind_code == 11u8 && n2[e2[ei].dst_idx.to_u64()].id == "func:di.ts:Inject:10" {
+                hit_fn = true
+            }
+        }
+        assert(hit_fn)
+    }
+}
+
+test "port/s04: tsconfig path aliases (@utils/* disambiguation) and graceful fallback without tsconfig" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. `@utils/format` resolves to `src/utils/format.ts::pickMe`, NOT `src/legacy/format.ts::pickMe`
+        let tmp1 = p_mk_tmp("s04_tsconfig1")
+        p_mkdir_p("$tmp1/src/utils")
+        p_mkdir_p("$tmp1/src/legacy")
+        p_write("$tmp1/src/utils/format.ts", "export function pickMe(): number { return 1; }\n")
+        p_write("$tmp1/src/legacy/format.ts", "export function pickMe(): number { return 99; }\n")
+        p_write("$tmp1/src/main.ts", "import { pickMe } from '@utils/format';\nexport function go(): number { return pickMe(); }\n")
+        p_write("$tmp1/tsconfig.json", "{\n  \"compilerOptions\": {\n    \"baseUrl\": \"./src\",\n    \"paths\": { \"@utils/*\": [\"utils/*\"] }\n  }\n}\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_edge(g1, "go", "pickMe", "src/utils/format.ts", 1u8))
+        assert(!s04_has_edge(g1, "go", "pickMe", "src/legacy/format.ts", 1u8))
+        p_rm_rf(tmp1)
+
+        // 2. Absent tsconfig.json falls back cleanly to relative imports
+        let tmp2 = p_mk_tmp("s04_tsconfig2")
+        p_mkdir_p("$tmp2/src")
+        p_write("$tmp2/src/a.ts", "export function aFn(): void {}\n")
+        p_write("$tmp2/src/b.ts", "import { aFn } from './a';\nexport function bFn(): void { aFn(); }\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_has_edge(g2, "bFn", "aFn", "src/a.ts", 1u8))
+        p_rm_rf(tmp2)
+    }
+}
+
+test "port/s04: re-export chain following — 3-hop barrel, renamed re-export, bare '.' / './' (#629)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. 3-hop barrel chain: main.ts -> all.ts (wildcard) -> services/index.ts (named) -> services/auth.ts
+        let tmp1 = p_mk_tmp("s04_reexp1")
+        p_mkdir_p("$tmp1/src/services")
+        p_write("$tmp1/src/services/auth.ts", "export function signIn(): void {}\n")
+        p_write("$tmp1/src/services/index.ts", "export { signIn } from './auth';\n")
+        p_write("$tmp1/src/all.ts", "export * from './services/index';\n")
+        p_write("$tmp1/src/main.ts", "import { signIn } from './all';\nexport function go(): void { signIn(); }\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_edge(g1, "go", "signIn", "src/services/auth.ts", 1u8))
+        p_rm_rf(tmp1)
+
+        // 2. Renamed named re-export: `export { signIn as login } from './auth'`
+        let tmp2 = p_mk_tmp("s04_reexp2")
+        p_mkdir_p("$tmp2/src")
+        p_write("$tmp2/src/auth.ts", "export function signIn(): void {}\n")
+        p_write("$tmp2/src/index.ts", "export { signIn as login } from './auth';\n")
+        p_write("$tmp2/src/main.ts", "import { login } from './index';\nexport function go(): void { login(); }\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_has_edge(g2, "go", "signIn", "src/auth.ts", 1u8))
+        p_rm_rf(tmp2)
+
+        // 3. Bare directory imports `.` and `./` to `index.ts` with renamed barrel (`realHelper as helper`) (#629)
+        let tmp3 = p_mk_tmp("s04_reexp3")
+        p_mkdir_p("$tmp3/src")
+        p_write("$tmp3/src/util.ts", "export function realHelper(): void {}\n")
+        p_write("$tmp3/src/index.ts", "export { realHelper as helper } from './util';\n")
+        p_write("$tmp3/src/main.ts", "import { helper } from '.';\nexport function go(): void { helper(); }\n")
+        p_write("$tmp3/src/main2.ts", "import { helper } from './';\nexport function go2(): void { helper(); }\n")
+        let .Some(g3) = s04_index_and_load(tmp3) else { assert(false); p_rm_rf(tmp3); return }
+        assert(s04_has_edge(g3, "go", "realHelper", "src/util.ts", 1u8))
+        assert(s04_has_edge(g3, "go2", "realHelper", "src/util.ts", 1u8))
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s04: SFC & framework barrels — Svelte default re-export, Astro 2-hop (#768), workspace subpath & Vue (#629)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Svelte default re-export barrel: `export { default as Foo } from './RealButton.svelte'` (#629)
+        let tmp1 = p_mk_tmp("s04_svelte1")
+        p_mkdir_p("$tmp1/src/lib")
+        p_write("$tmp1/src/lib/RealButton.svelte", "<script lang=\"ts\">\n  export let label: string = '';\n</script>\n\n<button>{label}</button>\n")
+        p_write("$tmp1/src/lib/index.ts", "export { default as Foo } from './RealButton.svelte';\n")
+        p_write("$tmp1/src/Bar.svelte", "<script lang=\"ts\">\n  import { Foo } from './lib';\n</script>\n\n<Foo />\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_caller_from_file(g1, "src/Bar.svelte", "component", "RealButton", "src/lib/RealButton.svelte"))
+        p_rm_rf(tmp1)
+
+        // 2. Astro 2-hop: page -> component -> TS util (#768)
+        let tmp2 = p_mk_tmp("s04_astro768")
+        p_mkdir_p("$tmp2/src/components")
+        p_mkdir_p("$tmp2/src/utils")
+        p_mkdir_p("$tmp2/src/pages")
+        p_write("$tmp2/src/utils/format.ts", "export function formatDate(d: Date): string { return d.toISOString(); }\n")
+        p_write("$tmp2/src/components/PostCard.astro", "---\nimport { formatDate } from '../utils/format';\nconst { date } = Astro.props;\n---\n<time>{formatDate(date)}</time>\n")
+        p_write("$tmp2/src/pages/index.astro", "---\nimport PostCard from '../components/PostCard.astro';\n---\n<PostCard date={new Date()} />\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_has_caller_from_file(g2, "src/pages/index.astro", "component", "PostCard", "src/components/PostCard.astro"))
+        assert(s04_has_caller_from_file(g2, "src/components/PostCard.astro", "function", "formatDate", "src/utils/format.ts"))
+        p_rm_rf(tmp2)
+
+        // 3. Workspace package-subpath barrel (`@scope/ui/widgets` -> `Widget.svelte` aliased as `Thing`) (#629)
+        let tmp3 = p_mk_tmp("s04_ws629")
+        p_mkdir_p("$tmp3/packages/ui/widgets")
+        p_mkdir_p("$tmp3/app")
+        p_write("$tmp3/package.json", "{\n  \"name\": \"root\",\n  \"private\": true,\n  \"workspaces\": [\"packages/*\"]\n}\n")
+        p_write("$tmp3/packages/ui/package.json", "{\n  \"name\": \"@scope/ui\",\n  \"version\": \"1.0.0\"\n}\n")
+        p_write("$tmp3/packages/ui/widgets/Widget.svelte", "<script lang=\"ts\">\n  export let label: string = '';\n</script>\n\n<button>{label}</button>\n")
+        p_write("$tmp3/packages/ui/widgets/index.ts", "export { default as Thing } from './Widget.svelte';\n")
+        p_write("$tmp3/app/App.svelte", "<script lang=\"ts\">\n  import { Thing } from '@scope/ui/widgets';\n</script>\n\n<Thing />\n")
+        let .Some(g3) = s04_index_and_load(tmp3) else { assert(false); p_rm_rf(tmp3); return }
+        assert(s04_has_caller_from_file(g3, "app/App.svelte", "component", "Widget", "packages/ui/widgets/Widget.svelte"))
+        p_rm_rf(tmp3)
+
+        // 4. Vue SFC `<script>` barrel import with rename (`realRun as run` via `'./'`) (#629)
+        let tmp4 = p_mk_tmp("s04_vue_sc")
+        p_mkdir_p("$tmp4/src")
+        p_write("$tmp4/src/util.ts", "export function realRun(): void {}\n")
+        p_write("$tmp4/src/index.ts", "export { realRun as run } from './util';\n")
+        p_write("$tmp4/src/App.vue", "<script lang=\"ts\">\nimport { run } from './';\nexport default { mounted() { run(); } };\n</script>\n<template><div/></template>\n")
+        let .Some(g4) = s04_index_and_load(tmp4) else { assert(false); p_rm_rf(tmp4); return }
+        assert(s04_has_caller_from_file(g4, "src/App.vue", "function", "realRun", "src/util.ts"))
+        p_rm_rf(tmp4)
+
+        // 5. Vue SFC `<template>` default re-export barrel (`Widget.vue` aliased as `Thing`) (#629)
+        let tmp5 = p_mk_tmp("s04_vue_tpl")
+        p_mkdir_p("$tmp5/src/lib")
+        p_write("$tmp5/src/lib/Widget.vue", "<script setup lang=\"ts\">\ndefineProps<{ label?: string }>();\n</script>\n<template><button>x</button></template>\n")
+        p_write("$tmp5/src/lib/index.ts", "export { default as Thing } from './Widget.vue';\n")
+        p_write("$tmp5/src/App.vue", "<script setup lang=\"ts\">\nimport { Thing } from './lib';\n</script>\n<template>\n  <Thing />\n</template>\n")
+        let .Some(g5) = s04_index_and_load(tmp5) else { assert(false); p_rm_rf(tmp5); return }
+        assert(s04_has_caller_from_file(g5, "src/App.vue", "component", "Widget", "src/lib/Widget.vue"))
+        p_rm_rf(tmp5)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section B: `php-property-receiver-resolution.test.ts` (all 14 + unit cases)
+// ---------------------------------------------------------------------------
+
+test "port/s04: PHP property receiver — promoted ctor, classic typed, interface, and inherited conformance pass" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let greeter = "<?php\nclass Greeter { public function greet() { return 1; } }\n"
+
+        // 1. Promoted constructor property (`private readonly Greeter $greeter`)
+        let tmp1 = p_mk_tmp("s04_php1")
+        p_write("$tmp1/Greeter.php", greeter)
+        p_write("$tmp1/App.php", "<?php\nclass App {\n  public function __construct(private readonly Greeter $$greeter) {}\n  public function run() { return $$this->greeter->greet(); }\n}\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_call_to_owner_method(g1, "run", "Greeter", "greet"))
+        p_rm_rf(tmp1)
+
+        // 2. Classic typed property assigned in constructor
+        let tmp2 = p_mk_tmp("s04_php2")
+        p_write("$tmp2/Greeter.php", greeter)
+        p_write("$tmp2/App.php", "<?php\nclass App {\n  private Greeter $$greeter;\n  public function __construct(Greeter $$greeter) { $$this->greeter = $$greeter; }\n  public function run() { return $$this->greeter->greet(); }\n}\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_has_call_to_owner_method(g2, "run", "Greeter", "greet"))
+        p_rm_rf(tmp2)
+
+        // 3. Property typed by an interface -> interface method
+        let tmp3 = p_mk_tmp("s04_php3")
+        p_write("$tmp3/GreeterInterface.php", "<?php\ninterface GreeterInterface { public function hello(); }\n")
+        p_write("$tmp3/App.php", "<?php\nclass App {\n  public function __construct(private GreeterInterface $$g) {}\n  public function run() { return $$this->g->hello(); }\n}\n")
+        let .Some(g3) = s04_index_and_load(tmp3) else { assert(false); p_rm_rf(tmp3); return }
+        assert(s04_has_call_to_owner_method(g3, "run", "GreeterInterface", "hello"))
+        p_rm_rf(tmp3)
+
+        // 4. Inherited method through conformance pass (property typed by subclass `Sub extends Base`)
+        let tmp4 = p_mk_tmp("s04_php4")
+        p_write("$tmp4/Base.php", "<?php\nclass Base { public function baseMethod() { return 1; } }\n")
+        p_write("$tmp4/Sub.php", "<?php\nclass Sub extends Base { public function other() { return 2; } }\n")
+        p_write("$tmp4/App.php", "<?php\nclass App {\n  public function __construct(private Sub $$s) {}\n  public function run() { return $$this->s->baseMethod(); }\n}\n")
+        let .Some(g4) = s04_index_and_load(tmp4) else { assert(false); p_rm_rf(tmp4); return }
+        assert(s04_has_call_to_owner_method(g4, "run", "Base", "baseMethod"))
+        p_rm_rf(tmp4)
+    }
+}
+
+test "port/s04: PHP property receiver — disambiguation & negative cases (docblock-only, deep chain)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let greeter = "<?php\nclass Greeter { public function greet() { return 1; } }\n"
+        let other_g = "<?php\nclass OtherGreeter { public function greet() { return 2; } }\n"
+
+        // 5. Disambiguates by declared type when two classes share `greet` (and no double-linking)
+        let tmp1 = p_mk_tmp("s04_php5")
+        p_write("$tmp1/Greeter.php", greeter)
+        p_write("$tmp1/OtherGreeter.php", other_g)
+        p_write("$tmp1/App.php", "<?php\nclass App {\n  public function __construct(private Greeter $$greeter) {}\n  public function run() { return $$this->greeter->greet(); }\n}\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_call_to_owner_method(g1, "run", "Greeter", "greet"))
+        assert(!s04_has_call_to_owner_method(g1, "run", "OtherGreeter", "greet"))
+        assert(s04_count_method_calls_from(g1, "run") == 1u64)
+        p_rm_rf(tmp1)
+
+        // 6. Untyped property with only `@var Greeter` docblock -> NO edge (negative)
+        let tmp2 = p_mk_tmp("s04_php6")
+        p_write("$tmp2/Greeter.php", greeter)
+        p_write("$tmp2/App.php", "<?php\nclass App {\n  /** @var Greeter */\n  private $$greeter;\n  public function run() { return $$this->greeter->greet(); }\n}\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(!s04_has_method_call_named(g2, "run", "greet"))
+        p_rm_rf(tmp2)
+
+        // 7. Deep property chain `$this->a->b->greet()` -> NO edge (negative)
+        let tmp3 = p_mk_tmp("s04_php7")
+        p_write("$tmp3/Greeter.php", greeter)
+        p_write("$tmp3/App.php", "<?php\nclass App {\n  public function __construct(private Wrapper $$a) {}\n  public function run() { return $$this->a->b->greet(); }\n}\n")
+        let .Some(g3) = s04_index_and_load(tmp3) else { assert(false); p_rm_rf(tmp3); return }
+        assert(!s04_has_method_call_named(g3, "run", "greet"))
+        p_rm_rf(tmp3)
+    }
+}
+
+test "port/s04: PHP property receiver — local shadowing (#1108) & interference guards (other method, same method, unrelated param)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let greeter = "<?php\nclass Greeter { public function greet() { return 1; } }\n"
+        let other_g = "<?php\nclass OtherGreeter { public function greet() { return 2; } }\n"
+
+        // 8. Local variable `$greeter = new OtherGreeter(); $greeter->greet()` routes to local's type (#1108)
+        let tmp1 = p_mk_tmp("s04_php8")
+        p_write("$tmp1/Greeter.php", greeter)
+        p_write("$tmp1/OtherGreeter.php", other_g)
+        p_write("$tmp1/App.php", "<?php\nclass App {\n  public function __construct(private Greeter $$greeter) {}\n  public function run() { $$greeter = new OtherGreeter(); return $$greeter->greet(); }\n}\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_call_to_owner_method(g1, "run", "OtherGreeter", "greet"))
+        assert(!s04_has_call_to_owner_method(g1, "run", "Greeter", "greet"))
+        p_rm_rf(tmp1)
+
+        // 9. Same-named local in ANOTHER method never types `$this->greeter`
+        let tmp2 = p_mk_tmp("s04_php9")
+        p_write("$tmp2/Greeter.php", greeter)
+        p_write("$tmp2/OtherGreeter.php", other_g)
+        p_write("$tmp2/App.php", "<?php\nclass App {\n  public function __construct(private Greeter $$greeter) {}\n  public function helper() { $$greeter = new OtherGreeter(); return $$greeter->greet(); }\n  public function run() { return $$this->greeter->greet(); }\n}\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_has_call_to_owner_method(g2, "run", "Greeter", "greet"))
+        assert(!s04_has_call_to_owner_method(g2, "run", "OtherGreeter", "greet"))
+        assert(s04_has_call_to_owner_method(g2, "helper", "OtherGreeter", "greet"))
+        p_rm_rf(tmp2)
+
+        // 10. Same-named local in the SAME method never types `$this->greeter` (both resolve independently!)
+        let tmp3 = p_mk_tmp("s04_php10")
+        p_write("$tmp3/Greeter.php", greeter)
+        p_write("$tmp3/OtherGreeter.php", other_g)
+        p_write("$tmp3/App.php", "<?php\nclass App {\n  public function __construct(private Greeter $$greeter) {}\n  public function run() {\n    $$greeter = new OtherGreeter();\n    $$greeter->greet();\n    return $$this->greeter->greet();\n  }\n}\n")
+        let .Some(g3) = s04_index_and_load(tmp3) else { assert(false); p_rm_rf(tmp3); return }
+        assert(s04_has_call_to_owner_method(g3, "run", "OtherGreeter", "greet"))
+        assert(s04_has_call_to_owner_method(g3, "run", "Greeter", "greet"))
+        p_rm_rf(tmp3)
+
+        // 11. Same-named parameter of an unrelated method never types `$this->greeter`
+        let tmp4 = p_mk_tmp("s04_php11")
+        p_write("$tmp4/Greeter.php", greeter)
+        p_write("$tmp4/OtherGreeter.php", other_g)
+        p_write("$tmp4/App.php", "<?php\nclass App {\n  public function __construct(private Greeter $$greeter) {}\n  public function accept(OtherGreeter $$greeter) { return $$greeter->greet(); }\n  public function run() { return $$this->greeter->greet(); }\n}\n")
+        let .Some(g4) = s04_index_and_load(tmp4) else { assert(false); p_rm_rf(tmp4); return }
+        assert(s04_has_call_to_owner_method(g4, "run", "Greeter", "greet"))
+        assert(!s04_has_call_to_owner_method(g4, "run", "OtherGreeter", "greet"))
+        assert(s04_has_call_to_owner_method(g4, "accept", "OtherGreeter", "greet"))
+        p_rm_rf(tmp4)
+    }
+}
+
+test "port/s04: PHP property receiver — untyped ctor multi-line, setter-injected, assigning-fn boundary & unit this->prop.method" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let greeter = "<?php\nclass Greeter { public function greet() { return 1; } }\n"
+        let other_g = "<?php\nclass OtherGreeter { public function greet() { return 2; } }\n"
+
+        // 12. Classic UNTYPED property resolved through multi-line constructor assignment
+        let tmp1 = p_mk_tmp("s04_php12")
+        p_write("$tmp1/Greeter.php", greeter)
+        p_write("$tmp1/App.php", "<?php\nclass App {\n  private $$greeter;\n  public function __construct(\n    Greeter $$greeter,\n    $$other\n  ) {\n    $$this->greeter = $$greeter;\n  }\n  public function run() { return $$this->greeter->greet(); }\n}\n")
+        let .Some(g1) = s04_index_and_load(tmp1) else { assert(false); p_rm_rf(tmp1); return }
+        assert(s04_has_call_to_owner_method(g1, "run", "Greeter", "greet"))
+        p_rm_rf(tmp1)
+
+        // 13. Setter-injected untyped property resolved through setter parameter
+        let tmp2 = p_mk_tmp("s04_php13")
+        p_write("$tmp2/Greeter.php", greeter)
+        p_write("$tmp2/App.php", "<?php\nclass App {\n  private $$greeter;\n  public function setGreeter(Greeter $$greeter) { $$this->greeter = $$greeter; }\n  public function run() { return $$this->greeter->greet(); }\n}\n")
+        let .Some(g2) = s04_index_and_load(tmp2) else { assert(false); p_rm_rf(tmp2); return }
+        assert(s04_has_call_to_owner_method(g2, "run", "Greeter", "greet"))
+        p_rm_rf(tmp2)
+
+        // 14. Assignment-following fallback stays inside the assigning function (no leak from helper() above __construct)
+        let tmp3 = p_mk_tmp("s04_php14")
+        p_write("$tmp3/Greeter.php", greeter)
+        p_write("$tmp3/OtherGreeter.php", other_g)
+        p_write("$tmp3/App.php", "<?php\nclass App {\n  private $$greeter;\n  public function helper() { $$greeter = new OtherGreeter(); return $$greeter->greet(); }\n  public function __construct($$greeter) {\n    $$this->greeter = $$greeter;\n  }\n  public function run() { return $$this->greeter->greet(); }\n}\n")
+        let .Some(g3) = s04_index_and_load(tmp3) else { assert(false); p_rm_rf(tmp3); return }
+        assert(!s04_has_method_call_named(g3, "run", "greet"))
+        p_rm_rf(tmp3)
+
+        // 15. Unit-level `this->greeter.greet` ref resolves through `resolve_references_flat_with_failed`
+        let app_src = "<?php\nclass App {\n  public function __construct(private readonly Greeter $$greeter) {}\n  public function run() { return $$this->greeter->greet(); }\n}\n"
+        let f_g = s04_mk_file("Greeter.php", "php", 3u32, greeter)
+        let f_a = s04_mk_file("App.php", "php", 2u32, app_src)
+        let u_nodes: Vec<GraphNode> = [
+            s04_mk_node("file:Greeter.php", "file", "Greeter.php", "Greeter.php", "Greeter.php", "php", 1u32, 3u32, true),
+            s04_mk_node("c:greeter", "class", "Greeter", "Greeter.php::Greeter", "Greeter.php", "php", 2u32, 2u32, true),
+            s04_mk_node("m:greet", "method", "greet", "Greeter.php::Greeter.greet", "Greeter.php", "php", 2u32, 2u32, true),
+            s04_mk_node("file:App.php", "file", "App.php", "App.php", "App.php", "php", 1u32, 5u32, true),
+            s04_mk_node("caller", "method", "run", "App.php::App.run", "App.php", "php", 4u32, 4u32, true),
+        ]
+        let u_refs: Vec<UnresolvedRef> = [
+            UnresolvedRef { from_local: 1u32, reference_name: "this->greeter.greet", reference_kind: 1u8, line: 4u32, col: 0u16 },
+        ]
+        let (u_edges, _, _) = resolve_references_flat_with_failed(
+            [f_g, f_a], u_nodes, [0u32, 3u32], [[], []], [[], u_refs], [[], [("greeter", "Greeter")]],
+            Set.new(), "", false,
+        )
+        let hit_greet = false
+        for ei in 0..u_edges.len() {
+            if u_edges[ei].kind_code == 1u8 && u_nodes[u_edges[ei].dst_idx.to_u64()].id == "m:greet" {
+                hit_greet = true
+            }
+        }
+        assert(hit_greet)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section C: `same-name-disambiguation.test.ts` (#764 NestJS monorepo)
+// ---------------------------------------------------------------------------
+
+test "port/s04: same-name disambiguation (#764) — NestJS monorepo zero cross-app edges, isolated callers, callees & impact" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s04_764")
+        let apps: Vec<str> = ["billing", "admin"]
+        for ai in 0..apps.len() {
+            let app = apps[ai]
+            p_mkdir_p("$tmp/apps/$app/src/users")
+            p_write(
+                "$tmp/apps/$app/src/users/user.service.ts",
+                "import { UserRepository } from './user.repository';\nexport class UserService {\n  constructor(private readonly repo: UserRepository) {}\n  findAll(): string[] {\n    return this.repo.load_$app();\n  }\n}\n",
+            )
+            p_write(
+                "$tmp/apps/$app/src/users/user.repository.ts",
+                "export class UserRepository {\n  load_$app(): string[] { return []; }\n}\n",
+            )
+            p_write(
+                "$tmp/apps/$app/src/users/user.controller.ts",
+                "import { UserService } from './user.service';\nexport class UserController {\n  constructor(private readonly users: UserService) {}\n  list(): string[] { return this.users.findAll(); }\n}\n",
+            )
+        }
+
+        let res = run_index(tmp, [], false)
+        assert(res is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let loaded = match load_binary_graph(bcg) {
+            .Ok(g) => move g
+            .Err(_) => { assert(false); p_rm_rf(tmp); return }
+        }
+        let ig = build_indexed_graph(move loaded)
+
+        // 1. Graph keeps the apps apart: 2 distinct `findAll` nodes and ZERO cross-app edges
+        let billing_find_idxs: Vec<u64> = []
+        let admin_find_idxs: Vec<u64> = []
+        for ni in 0..ig.data.nodes.len() {
+            let nd = ig.data.nodes[ni]
+            if nd.name == "findAll" {
+                if nd.file_path.contains("billing") { billing_find_idxs.push(ni) }
+                if nd.file_path.contains("admin") { admin_find_idxs.push(ni) }
+            }
+        }
+        assert(!billing_find_idxs.is_empty())
+        assert(!admin_find_idxs.is_empty())
+
+        let billing_called_by_billing = false
+        for bi in 0..billing_find_idxs.len() {
+            let idx = billing_find_idxs[bi]
+            let in_es = ig.in_adj[idx]
+            for k in 0..in_es.len() {
+                let e = ig.data.edges[in_es[k]]
+                let src = ig.data.nodes[e.src_idx.to_u64()]
+                assert(!src.file_path.contains("admin"))
+                if src.file_path.contains("apps/billing/src/users/user.controller.ts") {
+                    billing_called_by_billing = true
+                }
+            }
+        }
+        assert(billing_called_by_billing)
+
+        let admin_called_by_admin = false
+        for ai in 0..admin_find_idxs.len() {
+            let idx = admin_find_idxs[ai]
+            let in_es = ig.in_adj[idx]
+            for k in 0..in_es.len() {
+                let e = ig.data.edges[in_es[k]]
+                let src = ig.data.nodes[e.src_idx.to_u64()]
+                assert(!src.file_path.contains("billing"))
+                if src.file_path.contains("apps/admin/src/users/user.controller.ts") {
+                    admin_called_by_admin = true
+                }
+            }
+        }
+        assert(admin_called_by_admin)
+
+        // 2. `search_symbols` finds BOTH distinct definitions for `findAll` and `list`
+        let find_hits = search_symbols(ig, "findAll", "", 20u64)
+        let saw_bill_def = false
+        let saw_adm_def = false
+        for hi in 0..find_hits.len() {
+            if find_hits[hi].file_path == "apps/billing/src/users/user.service.ts" { saw_bill_def = true }
+            if find_hits[hi].file_path == "apps/admin/src/users/user.service.ts" { saw_adm_def = true }
+        }
+        assert(saw_bill_def && saw_adm_def)
+
+        // 3. Callers narrowed to billing vs admin: each returns ONLY its own controller, never the other app
+        let bill_callers = match traverse_call_edges_cold(bcg, "billing::findAll", "incoming", 1u32, 20u64) {
+            .Ok(v) => v
+            .Err(_) => []
+        }
+        assert(!bill_callers.is_empty())
+        let bill_has_ctrl = false
+        for ci in 0..bill_callers.len() {
+            assert(!bill_callers[ci].file_path.contains("apps/admin/"))
+            if bill_callers[ci].file_path == "apps/billing/src/users/user.controller.ts" { bill_has_ctrl = true }
+        }
+        assert(bill_has_ctrl)
+
+        let adm_callers = match traverse_call_edges_cold(bcg, "admin::findAll", "incoming", 1u32, 20u64) {
+            .Ok(v) => v
+            .Err(_) => []
+        }
+        assert(!adm_callers.is_empty())
+        let adm_has_ctrl = false
+        for ci in 0..adm_callers.len() {
+            assert(!adm_callers[ci].file_path.contains("apps/billing/"))
+            if adm_callers[ci].file_path == "apps/admin/src/users/user.controller.ts" { adm_has_ctrl = true }
+        }
+        assert(adm_has_ctrl)
+
+        // 4. Non-matching path qualifier does NOT falsely return a definition from another app
+        let bad_file = traverse_call_edges_cold(bcg, "apps/nonexistent/x::findAll", "incoming", 1u32, 20u64)
+        assert(bad_file is .Err(_))
+
+        // 5. Impact: separate blast radius per `UserService` definition (never merged across both apps, <= 7 symbols each)
+        let imp_b = match compute_impact_cold(bcg, "billing::UserService", 2u32) {
+            .Ok(r) => r
+            .Err(_) => { assert(false); p_rm_rf(tmp); return }
+        }
+        assert(imp_b.total_impacted_nodes <= 7u32)
+        for hi in 0..imp_b.hops.len() {
+            assert(!imp_b.hops[hi].file_path.contains("apps/admin/"))
+        }
+
+        let imp_a = match compute_impact_cold(bcg, "admin::UserService", 2u32) {
+            .Ok(r) => r
+            .Err(_) => { assert(false); p_rm_rf(tmp); return }
+        }
+        assert(imp_a.total_impacted_nodes <= 7u32)
+        for hi in 0..imp_a.hops.len() {
+            assert(!imp_a.hops[hi].file_path.contains("apps/billing/"))
+        }
+
+        // 6. Callees: 2 distinct `list` definitions, each calling ONLY its own app's `findAll`
+        let list_hits = search_symbols(ig, "list", "", 20u64)
+        let saw_bill_list = false
+        let saw_adm_list = false
+        for hi in 0..list_hits.len() {
+            if list_hits[hi].file_path == "apps/billing/src/users/user.controller.ts" { saw_bill_list = true }
+            if list_hits[hi].file_path == "apps/admin/src/users/user.controller.ts" { saw_adm_list = true }
+        }
+        assert(saw_bill_list && saw_adm_list)
+
+        let bill_callees = match traverse_call_edges_cold(bcg, "billing::list", "outgoing", 1u32, 20u64) {
+            .Ok(v) => v
+            .Err(_) => []
+        }
+        let bill_calls_find = false
+        for ci in 0..bill_callees.len() {
+            assert(!bill_callees[ci].file_path.contains("apps/admin/"))
+            if bill_callees[ci].name == "findAll" && bill_callees[ci].file_path == "apps/billing/src/users/user.service.ts" {
+                bill_calls_find = true
+            }
+        }
+        assert(bill_calls_find)
+
+        let adm_callees = match traverse_call_edges_cold(bcg, "admin::list", "outgoing", 1u32, 20u64) {
+            .Ok(v) => v
+            .Err(_) => []
+        }
+        let adm_calls_find = false
+        for ci in 0..adm_callees.len() {
+            assert(!adm_callees[ci].file_path.contains("apps/billing/"))
+            if adm_callees[ci].name == "findAll" && adm_callees[ci].file_path == "apps/admin/src/users/user.service.ts" {
+                adm_calls_find = true
+            }
+        }
+        assert(adm_calls_find)
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section D: `field-name-retrieval.test.ts` (#1196 multi-word field-name query)
+// ---------------------------------------------------------------------------
+
+test "port/s04: field-name query retrieval (#1196) — camel-hump multi-word bag surfaces definers & exact-name seeding wins" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s04_1196")
+        p_mkdir_p("$tmp/controller")
+        p_mkdir_p("$tmp/service")
+
+        p_write(
+            "$tmp/controller/profileController.js",
+            "const billing = require('../service/billing');\n\nclass ProfileController {\n  getProfileInfo(userId) {\n    return { profileInfo: { id: userId }, isTrialEligible: this.checkTrialEligibility(userId) };\n  }\n  getProfileInfoV2(userId) {\n    const quotaInfo = this.loadQuotaInfo(userId);\n    return { profileInfo: { id: userId }, quotaInfo, billingMethod: billing.getBillingMethod(userId) };\n  }\n  checkTrialEligibility(userId) { return userId > 100; }\n  loadQuotaInfo(userId) { return { used: 1, max: 10, userId }; }\n}\nmodule.exports = new ProfileController();\n",
+        )
+        p_write(
+            "$tmp/service/billing.js",
+            "function _getCustomerBillingMethods(userId) {\n  return [{ type: 'card', userId }];\n}\nfunction getBillingMethod(userId) {\n  return _getCustomerBillingMethods(userId)[0];\n}\nmodule.exports = { getBillingMethod };\n",
+        )
+        for i in 1..6u64 {
+            p_write(
+                "$tmp/service/noise$i.js",
+                "function unrelatedHelper$i() { return $i; }\nmodule.exports = { unrelatedHelper$i };\n",
+            )
+        }
+
+        let res = run_index(tmp, [], false)
+        assert(res is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let loaded = match load_binary_graph(bcg) {
+            .Ok(g) => move g
+            .Err(_) => { assert(false); p_rm_rf(tmp); return }
+        }
+        let ig = build_indexed_graph(move loaded)
+
+        // 1. Multi-word field-name bag surfaces BOTH definer files and camel-infix definers
+        let q_bag = "profileInfo isTrialEligible quotaInfo billingMethod"
+        let cold_bag = match explore_cold_mmap(bcg, tmp, q_bag) {
+            .Ok(opt) => match opt {
+                .Some(s) => s
+                .None => format_explore(ig, q_bag)
+            }
+            .Err(_) => format_explore(ig, q_bag)
+        }
+        assert(cold_bag.contains("profileController.js"))
+        assert(cold_bag.contains("billing.js"))
+        assert(cold_bag.contains("getProfileInfo"))
+        assert(cold_bag.contains("BillingMethod"))
+
+        let warm_bag = format_explore(ig, q_bag)
+        assert(warm_bag.contains("profileController.js"))
+        assert(warm_bag.contains("billing.js"))
+        assert(warm_bag.contains("getProfileInfo"))
+        assert(warm_bag.contains("BillingMethod"))
+
+        // 2. Exact-name seeding still wins when the token IS a real symbol (`getBillingMethod`)
+        let cold_exact = match explore_cold_mmap(bcg, tmp, "getBillingMethod") {
+            .Ok(opt) => match opt {
+                .Some(s) => s
+                .None => format_explore(ig, "getBillingMethod")
+            }
+            .Err(_) => format_explore(ig, "getBillingMethod")
+        }
+        assert(cold_exact.contains("billing.js"))
+        assert(cold_exact.contains("getBillingMethod"))
+
+        let warm_exact = format_explore(ig, "getBillingMethod")
+        assert(warm_exact.contains("billing.js"))
+        assert(warm_exact.contains("getBillingMethod"))
+
+        p_rm_rf(tmp)
+    }
+}

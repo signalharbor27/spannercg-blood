@@ -1,0 +1,379 @@
+{
+  "corpus": "/tmp/spannercg-bench-corpora/kubernetes/pkg",
+  "symbols": [
+    "Kubelet",
+    "Scheduler",
+    "DeploymentController",
+    "SyncPod",
+    "NewMainKubelet"
+  ],
+  "emulator_version": "1.5.50",
+  "shared_db": "k8s_pkg_shared",
+  "populate_orig_ms": 159539.3,
+  "populate_orig_rpcs": 125,
+  "populate_orig_req_bytes": 339573746,
+  "s3_large": {
+    "220ms": {
+      "blood_pure_spanner": {
+        "label": "blood_pure_spanner",
+        "rtt_ms": 220,
+        "open_plus_warmup_ms": 1407,
+        "init_rpcs": 2,
+        "peak_rss_mb": 10.8,
+        "suite_total_ms": 136878.1,
+        "suite_total_rpcs": 46,
+        "timed_out_calls": 0,
+        "status_text": "backend=spanner_v1 database=k8s_pkg_shared files=3449 nodes=81773 edges=325749",
+        "tools": {
+          "spannercg_status": {
+            "n": 1,
+            "timeouts": 0,
+            "median_ms": 1043.9,
+            "mean_ms": 1043.9,
+            "max_ms": 1043.9,
+            "mean_rpcs": 1,
+            "total_rpcs": 1,
+            "mean_resp_bytes": 54,
+            "mean_out_chars": 78
+          },
+          "spannercg_search": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 1189.2,
+            "mean_ms": 1257.2,
+            "max_ms": 1531.5,
+            "mean_rpcs": 1,
+            "total_rpcs": 5,
+            "mean_resp_bytes": 1948,
+            "mean_out_chars": 1090
+          },
+          "spannercg_node": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 770.5,
+            "mean_ms": 806,
+            "max_ms": 953.9,
+            "mean_rpcs": 1,
+            "total_rpcs": 5,
+            "mean_resp_bytes": 137211,
+            "mean_out_chars": 2889
+          },
+          "spannercg_callers": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 3023.5,
+            "mean_ms": 3524.3,
+            "max_ms": 5685.1,
+            "mean_rpcs": 1,
+            "total_rpcs": 5,
+            "mean_resp_bytes": 1460,
+            "mean_out_chars": 1327
+          },
+          "spannercg_callees": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 2974.5,
+            "mean_ms": 3439.2,
+            "max_ms": 4369.1,
+            "mean_rpcs": 1,
+            "total_rpcs": 5,
+            "mean_resp_bytes": 1346,
+            "mean_out_chars": 1196
+          },
+          "spannercg_impact": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 4616.6,
+            "mean_ms": 5677.8,
+            "max_ms": 9786.3,
+            "mean_rpcs": 1,
+            "total_rpcs": 5,
+            "mean_resp_bytes": 4449,
+            "mean_out_chars": 2916
+          },
+          "spannercg_explore": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 12497.4,
+            "mean_ms": 12454.2,
+            "max_ms": 16080.8,
+            "mean_rpcs": 4,
+            "total_rpcs": 20,
+            "mean_resp_bytes": 320866,
+            "mean_out_chars": 28895
+          }
+        }
+      },
+      "blood_remote_csr": {
+        "label": "blood_remote_csr",
+        "rtt_ms": 220,
+        "open_plus_warmup_ms": 5575.8,
+        "init_rpcs": 3,
+        "peak_rss_mb": 27,
+        "suite_total_ms": 2385.8,
+        "suite_total_rpcs": 9,
+        "timed_out_calls": 0,
+        "status_text": "backend=spanner_v1_csr database=k8s_pkg_shared files=3419 nodes=81773 edges=233343",
+        "tools": {
+          "spannercg_status": {
+            "n": 1,
+            "timeouts": 0,
+            "median_ms": 0,
+            "mean_ms": 0,
+            "max_ms": 0,
+            "mean_rpcs": 0,
+            "total_rpcs": 0,
+            "mean_resp_bytes": 0,
+            "mean_out_chars": 82
+          },
+          "spannercg_search": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 0.1,
+            "mean_ms": 0.1,
+            "max_ms": 0.1,
+            "mean_rpcs": 0,
+            "total_rpcs": 0,
+            "mean_resp_bytes": 0,
+            "mean_out_chars": 1729
+          },
+          "spannercg_node": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 243.9,
+            "mean_ms": 204.7,
+            "max_ms": 289.9,
+            "mean_rpcs": 0.8,
+            "total_rpcs": 4,
+            "mean_resp_bytes": 48933,
+            "mean_out_chars": 2857
+          },
+          "spannercg_callers": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 0.1,
+            "mean_ms": 0.1,
+            "max_ms": 0.1,
+            "mean_rpcs": 0,
+            "total_rpcs": 0,
+            "mean_resp_bytes": 0,
+            "mean_out_chars": 1568
+          },
+          "spannercg_callees": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 0.1,
+            "mean_ms": 0.1,
+            "max_ms": 0.1,
+            "mean_rpcs": 0,
+            "total_rpcs": 0,
+            "mean_resp_bytes": 0,
+            "mean_out_chars": 1163
+          },
+          "spannercg_impact": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 0.1,
+            "mean_ms": 0.1,
+            "max_ms": 0.2,
+            "mean_rpcs": 0,
+            "total_rpcs": 0,
+            "mean_resp_bytes": 0,
+            "mean_out_chars": 3334
+          },
+          "spannercg_explore": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 256.5,
+            "mean_ms": 264,
+            "max_ms": 282.6,
+            "mean_rpcs": 1,
+            "total_rpcs": 5,
+            "mean_resp_bytes": 300438,
+            "mean_out_chars": 34647
+          }
+        }
+      },
+      "orig_pure_spanner": {
+        "label": "orig_pure_spanner",
+        "rtt_ms": 220,
+        "open_plus_warmup_ms": 7270.5,
+        "init_rpcs": 5,
+        "peak_rss_mb": 58.2,
+        "suite_total_ms": 1183445.1,
+        "suite_total_rpcs": 440,
+        "timed_out_calls": 6,
+        "status_text": "**SpannerCG Status**\n\n**Files indexed:** 3449\n**Total nodes:** 81773\n**Total edges:** 325749\n**Database size:** 0.00 MB\n**Backend:** node:sqlite (Node built-in) — full WAL + FTS5\n**Journal mode:** ⚠ n",
+        "tools": {
+          "spannercg_status": {
+            "n": 1,
+            "timeouts": 0,
+            "median_ms": 997.5,
+            "mean_ms": 997.5,
+            "max_ms": 997.5,
+            "mean_rpcs": 2,
+            "total_rpcs": 2,
+            "mean_resp_bytes": 554,
+            "mean_out_chars": 710
+          },
+          "spannercg_search": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 4436.6,
+            "mean_ms": 5119.9,
+            "max_ms": 7946.9,
+            "mean_rpcs": 4.4,
+            "total_rpcs": 22,
+            "mean_resp_bytes": 33693,
+            "mean_out_chars": 1385
+          },
+          "spannercg_node": {
+            "n": 5,
+            "timeouts": 1,
+            "median_ms": 15638.4,
+            "mean_ms": 36682.1,
+            "max_ms": 120000,
+            "mean_rpcs": 14,
+            "total_rpcs": 70,
+            "mean_resp_bytes": 246951,
+            "mean_out_chars": 8919
+          },
+          "spannercg_callers": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 3562.2,
+            "mean_ms": 14465.6,
+            "max_ms": 58392.5,
+            "mean_rpcs": 7,
+            "total_rpcs": 35,
+            "mean_resp_bytes": 57272,
+            "mean_out_chars": 1649
+          },
+          "spannercg_callees": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 3555.8,
+            "mean_ms": 15788.7,
+            "max_ms": 64912.9,
+            "mean_rpcs": 7.2,
+            "total_rpcs": 36,
+            "mean_resp_bytes": 68916,
+            "mean_out_chars": 1851
+          },
+          "spannercg_impact": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 32213.2,
+            "mean_ms": 40713.7,
+            "max_ms": 104444,
+            "mean_rpcs": 6.6,
+            "total_rpcs": 33,
+            "mean_resp_bytes": 145543,
+            "mean_out_chars": 5761
+          },
+          "spannercg_explore": {
+            "n": 5,
+            "timeouts": 5,
+            "median_ms": 120000,
+            "mean_ms": 120000,
+            "max_ms": 120000,
+            "mean_rpcs": 48.4,
+            "total_rpcs": 242,
+            "mean_resp_bytes": 1535387,
+            "mean_out_chars": 0
+          }
+        }
+      },
+      "orig_default_shim": {
+        "label": "orig_default_shim",
+        "rtt_ms": 220,
+        "open_plus_warmup_ms": 24073.7,
+        "init_rpcs": 5,
+        "peak_rss_mb": 58.1,
+        "suite_total_ms": 1033645.4,
+        "suite_total_rpcs": 282,
+        "timed_out_calls": 5,
+        "status_text": "**SpannerCG Status**\n\n**Files indexed:** 3449\n**Total nodes:** 81773\n**Total edges:** 325749\n**Database size:** 0.00 MB\n**Backend:** node:sqlite (Node built-in) — full WAL + FTS5\n**Journal mode:** ⚠ n",
+        "tools": {
+          "spannercg_status": {
+            "n": 1,
+            "timeouts": 0,
+            "median_ms": 1343.3,
+            "mean_ms": 1343.3,
+            "max_ms": 1343.3,
+            "mean_rpcs": 2,
+            "total_rpcs": 2,
+            "mean_resp_bytes": 555,
+            "mean_out_chars": 710
+          },
+          "spannercg_search": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 5421.4,
+            "mean_ms": 5268.2,
+            "max_ms": 8908.2,
+            "mean_rpcs": 4,
+            "total_rpcs": 20,
+            "mean_resp_bytes": 21292948,
+            "mean_out_chars": 1201
+          },
+          "spannercg_node": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 13534.1,
+            "mean_ms": 36137.5,
+            "max_ms": 110303.8,
+            "mean_rpcs": 15.4,
+            "total_rpcs": 77,
+            "mean_resp_bytes": 289752,
+            "mean_out_chars": 11299
+          },
+          "spannercg_callers": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 5,
+            "mean_ms": 6.9,
+            "max_ms": 14.2,
+            "mean_rpcs": 0,
+            "total_rpcs": 0,
+            "mean_resp_bytes": 0,
+            "mean_out_chars": 1649
+          },
+          "spannercg_callees": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 3.9,
+            "mean_ms": 6.4,
+            "max_ms": 14.2,
+            "mean_rpcs": 0,
+            "total_rpcs": 0,
+            "mean_resp_bytes": 0,
+            "mean_out_chars": 1851
+          },
+          "spannercg_impact": {
+            "n": 5,
+            "timeouts": 0,
+            "median_ms": 25755.1,
+            "mean_ms": 32430.3,
+            "max_ms": 87827.5,
+            "mean_rpcs": 4.6,
+            "total_rpcs": 23,
+            "mean_resp_bytes": 92078,
+            "mean_out_chars": 5761
+          },
+          "spannercg_explore": {
+            "n": 5,
+            "timeouts": 5,
+            "median_ms": 120000,
+            "mean_ms": 120000,
+            "max_ms": 120000,
+            "mean_rpcs": 32,
+            "total_rpcs": 160,
+            "mean_resp_bytes": 2001189,
+            "mean_out_chars": 0
+          }
+        }
+      }
+    }
+  }
+}

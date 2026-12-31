@@ -1,0 +1,1998 @@
+/// Phase 1 TDD Port — Shard S01: Extraction Core, Census, Strip Comments,
+/// Identifier Segments, Segment Vocab, Extension Mapping, Generated/Test Detection,
+/// TS Class-Field Classification & Object-Literal Methods.
+///
+/// Faithfully ports ALL behavioral assertions and edge cases 1:1 from:
+/// - spannercg-orig/__tests__/extension-mapping.test.ts
+/// - spannercg-orig/__tests__/identifier-segments.test.ts
+/// - spannercg-orig/__tests__/segment-vocab.test.ts
+/// - spannercg-orig/__tests__/strip-comments.test.ts
+/// - spannercg-orig/__tests__/strip-cstyle-differential.test.ts
+/// - spannercg-orig/__tests__/census.test.ts
+/// - spannercg-orig/__tests__/generated-detection.test.ts
+/// - spannercg-orig/__tests__/is-test-file.test.ts
+/// - spannercg-orig/__tests__/ts-field-classification.test.ts
+/// - spannercg-orig/__tests__/object-literal-methods.test.ts
+/// - spannercg-orig/__tests__/extraction.test.ts (lines 1-2100)
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// Local Shard S01 Helpers (priv fn, s01_ prefixed)
+// ---------------------------------------------------------------------------
+
+priv fn s01_find_node(ex: ExtractedFile, kind: str, name: str) -> Option<GraphNode> {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.name == name { return .Some(nd.clone()) }
+    }
+    .None
+}
+
+priv fn s01_find_node_any(ex: ExtractedFile, name: str) -> Option<GraphNode> {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.name == name { return .Some(nd.clone()) }
+    }
+    .None
+}
+
+priv fn s01_find_node_idx(ex: ExtractedFile, kind: str, name: str) -> Option<u32> {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn s01_has_node(ex: ExtractedFile, kind: str, name: str) -> bool {
+    s01_find_node_idx(ex, kind, name) is .Some(_)
+}
+
+priv fn s01_count_nodes(ex: ExtractedFile, kind: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ex.nodes.len() {
+        if ex.nodes[i].kind == kind { n += 1u64 }
+    }
+    n
+}
+
+priv fn s01_count_nodes_named(ex: ExtractedFile, kind: str, name: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.name == name { n += 1u64 }
+    }
+    n
+}
+
+priv fn s01_has_ref(ex: ExtractedFile, ref_kind: u8, ref_name: str) -> bool {
+    for i in 0..ex.unresolved.len() {
+        let u = ex.unresolved[i]
+        if u.reference_kind == ref_kind && u.reference_name == ref_name { return true }
+    }
+    false
+}
+
+priv fn s01_has_ref_from(ex: ExtractedFile, from_local: u32, ref_kind: u8, ref_name: str) -> bool {
+    for i in 0..ex.unresolved.len() {
+        let u = ex.unresolved[i]
+        if u.from_local == from_local && u.reference_kind == ref_kind && u.reference_name == ref_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s01_count_refs(ex: ExtractedFile, ref_kind: u8, ref_name: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ex.unresolved.len() {
+        let u = ex.unresolved[i]
+        if u.reference_kind == ref_kind && u.reference_name == ref_name { n += 1u64 }
+    }
+    n
+}
+
+priv fn s01_count_refs_by_kind(ex: ExtractedFile, ref_kind: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ex.unresolved.len() {
+        if ex.unresolved[i].reference_kind == ref_kind { n += 1u64 }
+    }
+    n
+}
+
+priv fn s01_has_local_edge(ex: ExtractedFile, src: u32, dst: u32, kind_code: u8) -> bool {
+    for i in 0..ex.local_edges.len() {
+        let e = ex.local_edges[i]
+        if e.src_local == src && e.dst_local == dst && e.kind_code == kind_code { return true }
+    }
+    false
+}
+
+priv fn s01_graph_find_idx_kind(g: CodeGraphData, kind: str, name: str) -> Option<u32> {
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        if nd.kind == kind && nd.name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn s01_graph_has_edge(g: CodeGraphData, src_idx: u32, dst_idx: u32, kind_code: u8) -> bool {
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.src_idx == src_idx && e.dst_idx == dst_idx && e.kind_code == kind_code { return true }
+    }
+    false
+}
+
+priv fn s01_graph_has_caller(g: CodeGraphData, dst_idx: u32, caller_name: str, kind_code: u8) -> bool {
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.dst_idx == dst_idx && (kind_code == 255u8 || e.kind_code == kind_code) {
+            let si = e.src_idx.to_u64()
+            if si < g.nodes.len() && g.nodes[si].name == caller_name { return true }
+        }
+    }
+    false
+}
+
+priv fn s01_hits_contain(hits: Vec<SearchHit>, name: str) -> bool {
+    for i in 0..hits.len() {
+        if hits[i].name == name { return true }
+    }
+    false
+}
+
+priv fn s01_hits_find(hits: Vec<SearchHit>, name: str) -> Option<SearchHit> {
+    for i in 0..hits.len() {
+        if hits[i].name == name { return .Some(hits[i].clone()) }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn s01_lcg_next(seed: u64) -> u64 {
+    (seed * 6364136223846793005u64) + 1442695040888963407u64
+}
+
+/// Oracle matching `referenceStripCStyle` in `strip-cstyle-differential.test.ts`:
+/// blanks every non-newline byte inside `//` and `/* ... */` comments with `' '`
+/// while preserving string literals (`"`, backtick, and optionally `'`) and exact byte length.
+priv fn s01_ref_strip_cstyle(src: str, allow_single_quote: bool) -> str {
+    let b: [u8] = src
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        let has_next = i + 1u64 < n
+        let c2: u8 = if has_next { b[i + 1u64] } else { 0u8 }
+        if c == '/' && c2 == '*' {
+            let start = i
+            i += 2u64
+            while i < n && !(b[i] == '*' && i + 1u64 < n && b[i + 1u64] == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 }
+            for k in start..i {
+                if b[k] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+            }
+            continue
+        }
+        if c == '/' && c2 == '/' {
+            let start = i
+            while i < n && b[i] != '\n' { i += 1u64 }
+            for k in start..i {
+                if b[k] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+            }
+            continue
+        }
+        if c == '"' || (allow_single_quote && c == '\'') || c == '`' {
+            let quote = c
+            out.push_byte(c)
+            i += 1u64
+            while i < n && b[i] != quote {
+                if b[i] == '\\' && i + 1u64 < n {
+                    out.push_byte(b[i])
+                    out.push_byte(b[i + 1u64])
+                    i += 2u64
+                    continue
+                }
+                if quote != '`' && b[i] == '\n' { break }
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            if i < n && b[i] == quote {
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ===========================================================================
+// 1. extension-mapping.test.ts (#906)
+// ===========================================================================
+
+test "port/s01: extension-mapping detect_language_with_overrides precedence and zero-config" {
+    let empty: Map<str, str> = Map.new()
+    assert(detect_language("a/b.foo") == "unknown")
+    assert(!is_indexable_language(detect_language("a/b.foo")))
+
+    let ov_foo: Map<str, str> = Map.new()
+    ov_foo.insert(".foo", "typescript")
+    let mapped = detect_language_with_overrides("a/b.foo", ov_foo)
+    assert(mapped == "typescript")
+    assert(is_indexable_language(mapped))
+
+    // User mapping takes precedence over built-in extension (.h -> c overridden to cpp)
+    assert(detect_language("x.h") == "c")
+    let ov_h: Map<str, str> = Map.new()
+    ov_h.insert(".h", "cpp")
+    assert(detect_language_with_overrides("x.h", ov_h) == "cpp")
+
+    // Byte-identical to zero-config when no overrides passed
+    assert(detect_language_with_overrides("x.ts", empty) == "typescript")
+    assert(detect_language_with_overrides("x.py", empty) == "python")
+    assert(is_indexable_language(detect_language_with_overrides("x.ts", empty)))
+    assert(!is_indexable_language(detect_language_with_overrides("x.unknownext", empty)))
+}
+
+test "port/s01: extension-mapping load_project_config validates normalizes and filters extensions" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_extmap_val")
+
+        // 1. Empty map when no spannercg.json exists
+        let c0 = load_project_config(tmp)
+        assert(c0.extensions.is_empty())
+
+        // 2. Well-formed extensions map
+        p_write("$tmp/spannercg.json", "{\"extensions\":{\".foo\":\"typescript\",\".bar\":\"python\"}}\n")
+        let c1 = load_project_config(tmp)
+        assert((c1.extensions.lookup(".foo") ?? "") == "typescript")
+        assert((c1.extensions.lookup(".bar") ?? "") == "python")
+        assert(c1.extensions.len() == 2u64)
+
+        // 3. Normalizes keys: adds leading dot, lowercases
+        p_write("$tmp/spannercg.json", "{\"extensions\":{\"foo\":\"lua\",\".BAR\":\"go\"}}\n")
+        let c2 = load_project_config(tmp)
+        assert((c2.extensions.lookup(".foo") ?? "") == "lua")
+        assert((c2.extensions.lookup(".bar") ?? "") == "go")
+        assert(c2.extensions.len() == 2u64)
+
+        // 4. Skips entries whose target is not a supported language
+        p_write("$tmp/spannercg.json", "{\"extensions\":{\".foo\":\"typescript\",\".bad\":\"pyhton\",\".x\":\"unknown\"}}\n")
+        let c3 = load_project_config(tmp)
+        assert((c3.extensions.lookup(".foo") ?? "") == "typescript")
+        assert(c3.extensions.len() == 1u64)
+
+        // 5. Skips multi-part and unusable extension keys
+        p_write("$tmp/spannercg.json", "{\"extensions\":{\".d.ts\":\"typescript\",\"a/b\":\"go\",\".\":\"lua\",\".ok\":\"rust\"}}\n")
+        let c4 = load_project_config(tmp)
+        assert((c4.extensions.lookup(".ok") ?? "") == "rust")
+        assert(c4.extensions.len() == 1u64)
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s01: extension-mapping load_project_config handles malformed JSON non-object and config changes" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_extmap_err")
+
+        // Malformed JSON ignored without throwing
+        p_write("$tmp/spannercg.json", "{ not: valid json ")
+        let c_bad = load_project_config(tmp)
+        assert(c_bad.extensions.is_empty())
+
+        // Non-object extensions field ignored
+        p_write("$tmp/spannercg.json", "{\"extensions\":\"nope\"}\n")
+        let c_str = load_project_config(tmp)
+        assert(c_str.extensions.is_empty())
+
+        // Picks up changed config
+        p_write("$tmp/spannercg.json", "{\"extensions\":{\".foo\":\"typescript\"}}\n")
+        let c_v1 = load_project_config(tmp)
+        assert((c_v1.extensions.lookup(".foo") ?? "") == "typescript")
+
+        p_write("$tmp/spannercg.json", "{\"extensions\":{\".foo\":\"go\"}}\n")
+        let c_v2 = load_project_config(tmp)
+        assert((c_v2.extensions.lookup(".foo") ?? "") == "go")
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s01: extension-mapping run_index honors spannercg.json extensions end-to-end and preserves zero-config" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let source = "export function widgetHandler(x: number): number { return x + 1; }\n"
+
+        // Case A: with spannercg.json mapping .foo -> typescript
+        let tmp1 = p_mk_tmp("s01_extmap_idx1")
+        p_write("$tmp1/spannercg.json", "{\"extensions\":{\".foo\":\"typescript\"}}\n")
+        p_write("$tmp1/widget.foo", source)
+        let st1 = match run_index(tmp1, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp1); assert(false); return }
+        }
+        assert(st1.files_indexed == 1u32)
+        let g1 = match load_binary_graph("$tmp1/.spannercg-blood/graph.bcg") {
+            .Ok(d) => d
+            .Err(_) => { p_rm_rf(tmp1); assert(false); return }
+        }
+        let saw_file = false
+        for fi in 0..g1.files.len() {
+            if g1.files[fi].path == "widget.foo" && g1.files[fi].language == "typescript" {
+                saw_file = true
+            }
+        }
+        let saw_fn = false
+        for ni in 0..g1.nodes.len() {
+            let nd = g1.nodes[ni]
+            if nd.name == "widgetHandler" && nd.file_path == "widget.foo" && nd.language == "typescript" {
+                saw_fn = true
+            }
+        }
+        p_rm_rf(tmp1)
+        assert(saw_file)
+        assert(saw_fn)
+
+        // Case B: WITHOUT spannercg.json -> zero-config preserved, widget.foo NOT indexed
+        let tmp2 = p_mk_tmp("s01_extmap_idx2")
+        p_write("$tmp2/widget.foo", source)
+        let st2 = match run_index(tmp2, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp2); assert(false); return }
+        }
+        p_rm_rf(tmp2)
+        assert(st2.files_indexed == 0u32)
+        assert(st2.nodes_count == 0u32)
+    }
+}
+
+// ===========================================================================
+// 2. identifier-segments.test.ts
+// ===========================================================================
+
+test "port/s01: identifier-segments split_identifier_segments camelCase acronyms digits separators dedupe" {
+    assert(split_identifier_segments("OrderStateMachine") == ["order", "state", "machine"])
+    assert(split_identifier_segments("userId") == ["user", "id"])
+    assert(split_identifier_segments("parseHTMLDocument") == ["parse", "html", "document"])
+    assert(split_identifier_segments("HTMLParser") == ["html", "parser"])
+    assert(split_identifier_segments("base64Encode") == ["base64", "encode"])
+    assert(split_identifier_segments("parseHTML5Doc") == ["parse", "html5", "doc"])
+    assert(split_identifier_segments("snake_case_name") == ["snake", "case", "name"])
+    assert(split_identifier_segments("MAX_RETRY_COUNT") == ["max", "retry", "count"])
+    assert(split_identifier_segments("checkout.service.ts") == ["checkout", "service", "ts"])
+    assert(split_identifier_segments("state-machine") == ["state", "machine"])
+    assert(split_identifier_segments("x").is_empty())
+    assert(split_identifier_segments("42").is_empty())
+    assert(split_identifier_segments("getData_getData") == ["get", "data"])
+}
+
+test "port/s01: identifier-segments extract_prose_candidates Latin diacritics apostrophes cap and CJK runs" {
+    assert(extract_prose_candidates("comment marche la state machine des commandes ?") == [
+        "comment", "marche", "state", "machine", "commandes",
+    ])
+    assert(extract_prose_candidates("la résolution des références") == ["resolution", "references"])
+    assert(extract_prose_candidates("Übersicht") == ["ubersicht"])
+    assert(extract_prose_candidates("explique l'architecture du module de stock") == [
+        "explique", "architecture", "module", "stock",
+    ])
+
+    // Cap at 16 candidates
+    let many = std.bytes.Bytes.with_capacity(512u64)
+    let base_a: u8 = 'a'
+    for i in 0..25u64 {
+        if i > 0u64 { many.push_byte(' ') }
+        many.push_str("distinctword")
+        many.push_byte((base_a.to_u64() + i).to_u8())
+    }
+    assert(extract_prose_candidates(std.text.from_utf8_lossy(many.view_of())).len() == 16u64)
+
+    // Unsegmented-script CJK sentence over length ceiling -> empty
+    assert(extract_prose_candidates("請解釋一下這個訂單狀態機的整體運作流程與架構設計方式").is_empty())
+    // Short CJK run passes through as a candidate (graph verification tier filters it)
+    assert(extract_prose_candidates("修复这个拼写错误") == ["修复这个拼写错误"])
+
+    // Drops digit-only and sub-4-char words
+    assert(extract_prose_candidates("fix the bug in v2 at 1234").is_empty())
+}
+
+test "port/s01: identifier-segments segment_lookup_variants three-class plural folding and floor" {
+    assert(segment_lookup_variants("services") == ["services", "service"])
+    assert(segment_lookup_variants("machines") == ["machines", "machine"])
+    assert(segment_lookup_variants("classes") == ["classes", "class"])
+    assert(segment_lookup_variants("hashes") == ["hashes", "hash"])
+    assert(segment_lookup_variants("class") == ["class"])
+    assert(segment_lookup_variants("process") == ["process"])
+    assert(segment_lookup_variants("caches") == ["caches", "cach", "cache"])
+    assert(segment_lookup_variants("databases") == ["databases", "databas", "database"])
+    assert(segment_lookup_variants("bus") == ["bus"])
+    assert(segment_lookup_variants("boxes") == ["boxes"])
+}
+
+// ===========================================================================
+// 3. segment-vocab.test.ts
+// ===========================================================================
+
+priv fn s01_seed_segment_vocab_repo(tmp: str) needs { std.sys.Fs } {
+    p_mkdir_p("$tmp/src")
+    p_write(
+        "$tmp/src/state-machine.ts",
+        "export class OrderStateMachine {\n  transition(from: string, to: string): boolean { return from !== to; }\n}\n",
+    )
+    p_write(
+        "$tmp/src/checkout.ts",
+        "export class CheckoutService {\n  submitOrder(): void {}\n}\nexport class CheckoutController {\n  handle(): void {}\n}\nexport async function loadConfig(): Promise<void> {}\n",
+    )
+    // 30 distinct names sharing the ubiquitous segment "data" + FP bait
+    let noise = std.bytes.Bytes.with_capacity(2048u64)
+    let base_a: u8 = 'A'
+    for i in 0..30u64 {
+        let ch = (base_a.to_u64() + (i % 26u64)).to_u8()
+        noise.push_str("export function dataLoader")
+        noise.push_byte(ch)
+        noise.push_str("$i(): number { return $i; }\n")
+    }
+    noise.push_str("export async function resolveDeferredThisMemberRefs(): Promise<void> {}\n")
+    noise.push_str("export async function writeConfig(): Promise<void> {}\n")
+    p_write("$tmp/src/noise.ts", std.text.from_utf8_lossy(noise.view_of()))
+}
+
+test "port/s01: segment-vocab co-occurrence rarity ceiling singleton gate and plural folding" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_segvocab_core")
+        s01_seed_segment_vocab_repo(tmp)
+        let _ = match run_index(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // Co-occurrence: French prompt finds OrderStateMachine (non-file node in state-machine.ts)
+        let (h_fr, _) = match query_cold_mmap(bcg, "comment marche la state machine des commandes ?", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let .Some(osm) = s01_hits_find(h_fr, "OrderStateMachine") else { p_rm_rf(tmp); assert(false); return }
+        assert(osm.file_path.contains("state-machine.ts"))
+        assert(osm.kind != "file")
+
+        // Single rare clustered word ("checkout") qualifies
+        let (h_co, _) = match query_cold_mmap(bcg, "checkout", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(s01_hits_contain(h_co, "CheckoutService"))
+
+        // Ubiquitous segment ("data" in 30 names) must NOT qualify as single-word signal
+        let (h_data, _) = match query_cold_mmap(bcg, "data", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(h_data.is_empty())
+
+        // Singleton segment ("machine" in only 1 name) must NOT fire single-word prose tier
+        let (h_mach, _) = match query_cold_mmap(bcg, "machine", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(h_mach.is_empty())
+
+        // Plural folding: "checkout services" still meets CheckoutService
+        let (h_pl, _) = match query_cold_mmap(bcg, "checkout services", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(s01_hits_contain(h_pl, "CheckoutService"))
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s01: segment-vocab unrelated prose and English function/filler words never fire single-word" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_segvocab_fp")
+        s01_seed_segment_vocab_repo(tmp)
+        let _ = match run_index(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // Unrelated prose matches nothing
+        let (h_haiku, _) = match query_cold_mmap(bcg, "write a haiku about autumn leaves", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(h_haiku.is_empty())
+
+        // Measured FP: "fix this typo" ("this" is stoplisted)
+        let (h_typo, _) = match query_cold_mmap(bcg, "fix this typo", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(h_typo.is_empty())
+
+        // Measured FP: "write something for the readme" ("write" is stoplisted)
+        let (h_write, _) = match query_cold_mmap(bcg, "write something for the readme", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(h_write.is_empty())
+
+        // Engine-level backstop: raw sub-5-char stoplisted word "this" must not fire
+        let (h_this, _) = match query_cold_mmap(bcg, "this", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(h_this.is_empty())
+
+        // Non-stoplisted clustered word "config" finds writeConfig
+        let (h_cfg, _) = match query_cold_mmap(bcg, "config", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(s01_hits_contain(h_cfg, "writeConfig"))
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s01: segment-vocab sync deletion rename and import exclusion honesty gates" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_segvocab_sync")
+        s01_seed_segment_vocab_repo(tmp)
+        let _ = match run_index(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // 1. Add import-only external package (#1144): import specifiers must NEVER surface in vocab
+        p_write(
+            "$tmp/src/consumer.ts",
+            "import { Thing } from 'external-unindexed-pkg';\nexport function useIt(): void {}\n",
+        )
+        let _ = match run_sync_delta(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let (h_ext, _) = match query_cold_mmap(bcg, "external unindexed", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(h_ext.is_empty())
+
+        // 2. Rename OrderStateMachine -> RenamedWorkflowEngine and sync (#1141)
+        p_write(
+            "$tmp/src/state-machine.ts",
+            "export class RenamedWorkflowEngine {\n  transition(from: string, to: string): boolean { return from !== to; }\n}\n",
+        )
+        let _ = match run_sync_delta(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let (h_new, _) = match query_cold_mmap(bcg, "renamed workflow", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(s01_hits_contain(h_new, "RenamedWorkflowEngine"))
+        let (h_old, _) = match query_cold_mmap(bcg, "state machine", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(!s01_hits_contain(h_old, "OrderStateMachine"))
+
+        // 3. Touching one file during sync preserves unchanged file's vocab entries
+        let (h_unchanged, _) = match query_cold_mmap(bcg, "checkout", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(s01_hits_contain(h_unchanged, "CheckoutService"))
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s01: segment-vocab plural variant pairs count as one word not two" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_segvocab_1146")
+        s01_seed_segment_vocab_repo(tmp)
+        // BillingServicesService carries BOTH `services` and `service` segments — two variants of ONE word (#1146).
+        p_write(
+            "$tmp/src/billing.ts",
+            "export class BillingServicesService {\n  charge(): void {}\n}\n",
+        )
+        let _ = match run_index(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        let (hits, _) = match query_cold_mmap(bcg, "checkout services", "", 20u64) {
+            .Ok(r) => r
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(s01_hits_contain(hits, "CheckoutService"))
+        let .Some(cs) = s01_hits_find(hits, "CheckoutService") else { p_rm_rf(tmp); assert(false); return }
+        // CheckoutService matches TWO distinct words (checkout + service(s));
+        // if BillingServicesService appears at all, it must have strictly lower score (only 1 distinct word)
+        let bss_ok = match s01_hits_find(hits, "BillingServicesService") {
+            .Some(bss) => cs.score > bss.score
+            .None => true
+        }
+        p_rm_rf(tmp)
+        assert(bss_ok)
+    }
+}
+
+// ===========================================================================
+// 4. strip-comments.test.ts
+// ===========================================================================
+
+test "port/s01: strip-comments Python line comments triple-double and triple-single docstrings and hash in string" {
+    // Line comments
+    let s1 = "x = 1  # path('/fake/', View)\nreal = 2"
+    let o1 = strip_comments_for_lang("python", s1)
+    assert(!o1.contains("path('/fake/"))
+    assert(o1.contains("real = 2"))
+
+    // Triple-double-quoted docstrings
+    let s2 = "\"\"\"\npath('/in-docstring/', View)\n\"\"\"\nreal = 1\n"
+    let o2 = strip_comments_for_lang("python", s2)
+    assert(!o2.contains("in-docstring"))
+    assert(o2.contains("real = 1"))
+
+    // Keeps # inside strings
+    let s3 = "path('#/fragment/', View)\n"
+    let o3 = strip_comments_for_lang("python", s3)
+    assert(o3.contains("'#/fragment/'"))
+
+    // Triple-single-quoted docstrings
+    let s4 = "'''\npath('/fake/')\n'''\nreal = 1\n"
+    let o4 = strip_comments_for_lang("python", s4)
+    assert(!o4.contains("fake"))
+    assert(o4.contains("real = 1"))
+}
+
+test "port/s01: strip-comments TS PHP Ruby and nested Rust comments" {
+    // TypeScript: // and /* */
+    let ts1 = "// app.get('/fake', x)\n/* app.get('/also-fake', y) */\napp.get('/real', z)"
+    let ts1_out = strip_comments_for_lang("typescript", ts1)
+    assert(!ts1_out.contains("fake"))
+    assert(ts1_out.contains("'/real'"))
+
+    // TypeScript: keeps // inside strings
+    let ts2 = "const url = \"https://example.com/path\";\n"
+    let ts2_out = strip_comments_for_lang("typescript", ts2)
+    assert(ts2_out.contains("https://example.com/path"))
+
+    // PHP: //, #, and /* */
+    let php = "// Route::get('/a', X::class)\n# Route::get('/b', Y::class)\n/* Route::get('/c', Z::class) */\nReal::go();"
+    let php_out = strip_comments_for_lang("php", php)
+    assert(!php_out.contains("'/a'"))
+    assert(!php_out.contains("'/b'"))
+    assert(!php_out.contains("'/c'"))
+    assert(php_out.contains("Real::go();"))
+
+    // Ruby: =begin/=end
+    let rb1 = "=begin\nget '/fake', to: 'x#y'\n=end\nget '/real', to: 'a#b'\n"
+    let rb1_out = strip_comments_for_lang("ruby", rb1)
+    assert(!rb1_out.contains("fake"))
+    assert(rb1_out.contains("'/real'"))
+
+    // Ruby: # comments
+    let rb2 = "# get '/fake', to: 'x#y'\nget '/real', to: 'a#b'\n"
+    let rb2_out = strip_comments_for_lang("ruby", rb2)
+    assert(!rb2_out.contains("fake"))
+    assert(rb2_out.contains("'/real'"))
+
+    // Rust: nested block comments
+    let rs = "/* outer /* inner */ still in outer */ .route(\"/real\", get(h))"
+    let rs_out = strip_comments_for_lang("rust", rs)
+    assert(!rs_out.contains("inner"))
+    assert(!rs_out.contains("still in outer"))
+    assert(rs_out.contains("/real"))
+}
+
+test "port/s01: strip-comments Go raw strings Java C# Swift comments" {
+    // Go: backtick raw strings intact, // stripped
+    let go1 = "// r.GET(\"/fake\", h)\nr.GET(`/real`, h2)\n"
+    let go1_out = strip_comments_for_lang("go", go1)
+    assert(!go1_out.contains("fake"))
+    assert(go1_out.contains("`/real`"))
+
+    // Go: block comments stripped
+    let go2 = "/* r.GET(\"/fake\", h) */\nr.GET(\"/real\", h2)\n"
+    let go2_out = strip_comments_for_lang("go", go2)
+    assert(!go2_out.contains("fake"))
+    assert(go2_out.contains("\"/real\""))
+
+    // Java: // and /* */
+    let jv = "// @GetMapping(\"/fake\")\n/* @PostMapping(\"/also-fake\") */\n@GetMapping(\"/real\")\n"
+    let jv_out = strip_comments_for_lang("java", jv)
+    assert(!jv_out.contains("fake"))
+    assert(jv_out.contains("\"/real\""))
+
+    // C#: // and /* */
+    let cs = "// [HttpGet(\"/fake\")]\n/* [HttpPost(\"/also-fake\")] */\n[HttpGet(\"/real\")]\n"
+    let cs_out = strip_comments_for_lang("csharp", cs)
+    assert(!cs_out.contains("fake"))
+    assert(cs_out.contains("\"/real\""))
+
+    // Swift: // and /* */
+    let sw = "// app.get(\"fake\", use: x)\n/* app.get(\"also-fake\", use: y) */\napp.get(\"real\", use: z)\n"
+    let sw_out = strip_comments_for_lang("swift", sw)
+    assert(!sw_out.contains("fake"))
+    assert(sw_out.contains("\"real\""))
+}
+
+test "port/s01: strip-comments preserves exact line numbers and byte length offsets" {
+    let s_lines = "line1\n# comment with path('/fake/')\nline3"
+    let o_lines = strip_comments_for_lang("python", s_lines)
+    let split = o_lines.split("\n")
+    assert(split.len() == 3u64)
+    assert(split[2] == "line3")
+
+    // Exact length preservation so source offsets stay valid
+    let s_len = "x = 1  # path('/fake/', View)\nreal = 2"
+    let o_len = strip_comments_for_lang("python", s_len)
+    assert(o_len.len() == s_len.len())
+
+    let s_c = "int x; /* multi\nline */ int y;\n"
+    let o_c = strip_comments_for_lang("c", s_c)
+    assert(o_c.len() == s_c.len())
+}
+
+// ===========================================================================
+// 5. strip-cstyle-differential.test.ts
+// ===========================================================================
+
+test "port/s01: strip-cstyle-differential all 22 fixtures in C and JS modes match oracle" {
+    let fixtures: Vec<str> = [
+        "int main(void) {\n\treturn a / b;\n}\n",
+        "int x; /* a comment\nspanning lines */ int y;\n",
+        "int x; // trailing\nint y;\n",
+        "const char *s = \"/* not a comment */ // nor this\";\nint z;\n",
+        "/* \"a string\" inside */ int q;\n",
+        "int a;\n/* runs to the end",
+        "const char *s = \"no close\nint b; /* real comment */\n",
+        "const char *s = \"ends with backslash \\\\\";\nint c;\n",
+        "const char *s = \"\\",
+        "int d; /*",
+        "int e; /",
+        "int f; // comment\r\nint g;\r\n",
+        "int h; /* café résumé — dash */\nint i;\n",
+        "int j; /* 🚀🎉 emoji */\nint k;\n",
+        "const char *s = \"café 🚀\";\nint l;\n",
+        "/* outer /* inner */ int m;\n",
+        "\"str\"/*c*/int n;\n",
+        "const t = `multi\nline $${x} // not comment`;\nint o;\n",
+        "char c = '\\''; // char literal\nint p;\n",
+        "",
+        "\n",
+        "/*x*/",
+    ]
+    for i in 0..fixtures.len() {
+        let src = fixtures[i]
+        assert(strip_comments_for_lang("c", src) == s01_ref_strip_cstyle(src, false))
+        assert(strip_comments_for_lang("javascript", src) == s01_ref_strip_cstyle(src, true))
+    }
+}
+
+test "port/s01: strip-cstyle-differential seeded 500-case randomized differential in C and JS modes" {
+    let atoms: Vec<str> = [
+        "/*", "*/", "//", "\n", "\"", "'", "`", "\\",
+        "x", " ", "/", "*", "é", "🚀", "\r\n", "int a;",
+    ]
+    let seed: u64 = 0x2fu64
+    for _ in 0..500u64 {
+        seed = s01_lcg_next(seed)
+        let cnt = seed % 40u64
+        let buf = std.bytes.Bytes.with_capacity(128u64)
+        for _ in 0..cnt {
+            seed = s01_lcg_next(seed)
+            let ai = seed % atoms.len()
+            buf.push_str(atoms[ai])
+        }
+        let s = std.text.from_utf8_lossy(buf.view_of())
+        assert(strip_comments_for_lang("c", s) == s01_ref_strip_cstyle(s, false))
+        assert(strip_comments_for_lang("javascript", s) == s01_ref_strip_cstyle(s, true))
+    }
+}
+
+test "port/s01: strip-cstyle-differential comment-free input returns identical string" {
+    let src = "static int add(int a, int b) {\n\treturn a + b;\n}\n"
+    assert(strip_comments_for_lang("c", src) == src)
+}
+
+// ===========================================================================
+// 6. census.test.ts
+// ===========================================================================
+
+test "port/s01: census classify_file fixture precedence generated precedence and test vs code" {
+    // Fixture directories (case-insensitive testData, __fixtures__, fixtures)
+    let (r1, p1) = classify_file("platform/x/testData/Foo.java")
+    assert(r1 == FileRole.Fixture && p1 == "**/testData/")
+
+    let (r2, p2) = classify_file("src/__fixtures__/sample.ts")
+    assert(r2 == FileRole.Fixture && p2 == "**/__fixtures__/")
+
+    let (r3, p3) = classify_file("pkg/fixtures/data.json.ts")
+    assert(r3 == FileRole.Fixture && p3 == "**/fixtures/")
+
+    // Real test code vs plain code (upstream census.test.ts: *.test.ts -> test, FooTest.java -> code, main.ts -> code)
+    let (r4, _) = classify_file("src/foo.test.ts")
+    assert(r4 == FileRole.Test)
+    let (r5, _) = classify_file("src/FooTest.java")
+    assert(r5 == FileRole.Code)
+    let (r6, _) = classify_file("src/main.ts")
+    assert(r6 == FileRole.Code)
+
+    // Generated takes precedence over plain code; fixture STILL wins over generated
+    let (r7, _) = classify_file("api/rpc.pb.ts")
+    assert(r7 == FileRole.Generated)
+    let (r8, p8) = classify_file("testData/rpc.pb.ts")
+    assert(r8 == FileRole.Fixture && p8 == "**/testData/")
+}
+
+test "port/s01: census scip_advice and major_dir" {
+    let (t_java, _) = scip_advice("java")
+    let (t_go, _) = scip_advice("go")
+    let (t_kt, _) = scip_advice("kotlin")
+    let (t_py, _) = scip_advice("python")
+    let (t_xml, n_xml) = scip_advice("xml")
+    assert(t_java == "scip-java")
+    assert(t_go == "scip-go")
+    assert(t_kt == "scip-kotlin")
+    assert(t_py == "scip-python")
+    assert(t_xml.is_empty())
+    assert(ascii_lower(n_xml).contains("heuristic"))
+
+    assert(major_dir("a/b/c/d.ts") == "a/b")
+    assert(major_dir("a/b.ts") == "a")
+    assert(major_dir("top.ts") == "(root)")
+}
+
+test "port/s01: census run_census folds counts roles language breakdown top_dirs and clean corpus" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_census_report")
+        p_mkdir_p("$tmp/platform/core")
+        p_mkdir_p("$tmp/platform/testData")
+        p_mkdir_p("$tmp/src/app")
+        p_mkdir_p("$tmp/src/gen")
+        p_mkdir_p("$tmp/src/fixtures")
+        p_write("$tmp/platform/core/A.java", "class A {}\n")
+        p_write("$tmp/platform/core/B.java", "class B {}\n")
+        p_write("$tmp/platform/testData/x.java", "class X {}\n")
+        p_write("$tmp/platform/testData/y.java", "class Y {}\n")
+        p_write("$tmp/src/app/a.test.ts", "export const t = 1;\n")
+        p_write("$tmp/src/gen/a.pb.ts", "export const g = 1;\n")
+        p_write("$tmp/src/fixtures/f.ts", "export const f = 1;\n")
+
+        let r = run_census(tmp)
+        p_rm_rf(tmp)
+
+        assert(r.total_files == 7u32)
+        assert(r.total_code == 2u32)
+        assert(r.total_fixture == 3u32)
+        assert(r.total_test == 1u32)
+        assert(r.total_generated == 1u32)
+        assert(r.indexable_files == 4u32)
+
+        // Java leads (4 files: 2 code, 2 fixture)
+        assert(!r.languages.is_empty())
+        assert(r.languages[0].language == "java")
+        assert(r.languages[0].files == 4u32)
+        assert(r.languages[0].code == 2u32)
+        assert(r.languages[0].fixture == 2u32)
+
+        // Fixture dirs are absent from top_dirs preview
+        let has_core = false
+        let has_app = false
+        let has_gen = false
+        let has_fixture_dir = false
+        for di in 0..r.top_dirs.len() {
+            let d = r.top_dirs[di]
+            if d.dir == "platform/core" && d.files == 2u32 { has_core = true }
+            if d.dir == "src/app" && d.files == 1u32 { has_app = true }
+            if d.dir == "src/gen" && d.files == 1u32 { has_gen = true }
+            if d.dir.contains("testData") || d.dir.contains("fixtures") { has_fixture_dir = true }
+        }
+        assert(has_core && has_app && has_gen)
+        assert(!has_fixture_dir)
+
+        // Clean corpus reports no recommended excludes
+        let tmp_clean = p_mk_tmp("s01_census_clean")
+        p_mkdir_p("$tmp_clean/cmd")
+        p_write("$tmp_clean/cmd/main.go", "package main\nfunc main() {}\n")
+        let rc = run_census(tmp_clean)
+        p_rm_rf(tmp_clean)
+        assert(rc.recommended_excludes.is_empty())
+    }
+}
+
+test "port/s01: census run_census and apply_census_excludes merge preserving existing spannercg.json keys" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_census_write")
+        p_mkdir_p("$tmp/src")
+        p_mkdir_p("$tmp/testData")
+        p_write("$tmp/src/main.ts", "export const x = 1;\n")
+        p_write("$tmp/src/util.ts", "export const y = 2;\n")
+        p_write("$tmp/testData/Broken.ts", "this is (not valid\n")
+        // Pre-existing config with unrelated keys that MUST survive --write merge!
+        p_write("$tmp/spannercg.json", "{\"spanner\":{\"instance\":\"i\",\"database\":\"d\"}}\n")
+
+        let report = run_census(tmp)
+        assert(report.total_files >= 3u32)
+        let rec_td = false
+        for i in 0..report.recommended_excludes.len() {
+            if report.recommended_excludes[i].pattern == "**/testData/" { rec_td = true }
+        }
+        assert(rec_td)
+
+        let added = match apply_census_excludes(tmp, report) {
+            .Ok(n) => n
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        assert(added == 1u32)
+
+        let cfg = load_project_config(tmp)
+        let has_td = false
+        for i in 0..cfg.exclude.len() {
+            if cfg.exclude[i] == "**/testData/" { has_td = true }
+        }
+        let raw_json = read_text_opt("$tmp/spannercg.json") ?? ""
+        p_rm_rf(tmp)
+
+        assert(has_td)
+        // Nested spanner block from original spannercg.json must be preserved!
+        assert(raw_json.contains("\"spanner\""))
+        assert(raw_json.contains("\"instance\""))
+        assert(raw_json.contains("\"database\""))
+    }
+}
+
+// ===========================================================================
+// 7. generated-detection.test.ts
+// ===========================================================================
+
+test "port/s01: generated-detection Go protobuf gRPC pulsar and mockgen outputs vs hand-written" {
+    assert(is_generated_path("api/cosmos/bank/v1beta1/tx_grpc.pb.go"))
+    assert(is_generated_path("x/bank/types/tx.pb.go"))
+    assert(is_generated_path("api/cosmos/bank/v1beta1/tx.pulsar.go"))
+    assert(is_generated_path("x/auth/testutil/expected_keepers_mocks.go"))
+    assert(is_generated_path("internal/foo_mock.go"))
+    assert(is_generated_path("mock_keeper.go"))
+
+    // Hand-written keepers must NOT be flagged
+    assert(!is_generated_path("x/bank/keeper/msg_server.go"))
+    assert(!is_generated_path("x/bank/keeper/send.go"))
+}
+
+test "port/s01: generated-detection cross-language codegen suffixes vs ordinary source" {
+    assert(is_generated_path("app/foo.generated.ts"))
+    assert(is_generated_path("app/foo.generated.tsx"))
+    assert(is_generated_path("proto/bar_pb2.py"))
+    assert(is_generated_path("proto/bar_pb2_grpc.py"))
+    assert(is_generated_path("lib/baz.pb.cc"))
+    assert(is_generated_path("lib/baz.pb.h"))
+    assert(is_generated_path("lib/quux.g.dart"))
+    assert(is_generated_path("lib/quux.freezed.dart"))
+
+    assert(!is_generated_path("src/index.ts"))
+    assert(!is_generated_path("src/components/Foo.tsx"))
+    assert(!is_generated_path("lib/main.dart"))
+    assert(!is_generated_path("cmd/server/main.go"))
+    assert(!is_generated_path("app/db.py"))
+}
+
+// ===========================================================================
+// 8. is-test-file.test.ts
+// ===========================================================================
+
+test "port/s01: is-test-file Kotlin Swift Python Go TS JS Java Ruby conventions" {
+    // Kotlin test files and camelCase source sets
+    assert(is_test_path("okhttp/src/jvmTest/kotlin/okhttp3/CallTest.kt"))
+    assert(is_test_path("okhttp/src/commonTest/kotlin/okhttp3/CompressionInterceptorTest.kt"))
+    assert(is_test_path("app/src/androidTest/java/com/example/FooTest.kt"))
+    assert(is_test_path("module/src/integrationTest/kotlin/BarSpec.kt"))
+
+    // Swift test files
+    assert(is_test_path("Tests/SessionTests.swift"))
+    assert(is_test_path("Sources/FooTest.swift"))
+
+    // Classic conventions
+    assert(is_test_path("foo/test_bar.py"))
+    assert(is_test_path("pkg/bar_test.go"))
+    assert(is_test_path("src/foo.test.ts"))
+    assert(is_test_path("src/foo.spec.ts"))
+    assert(is_test_path("com/example/FooTest.java"))
+    assert(is_test_path("com/example/FooTestCase.java"))
+    assert(is_test_path("project/__tests__/foo.ts"))
+    assert(is_test_path("project/tests/foo.rb"))
+}
+
+test "port/s01: is-test-file false-positive guards for lowercase test substrings and production files" {
+    // Must NOT flag files merely containing lowercase "test"
+    assert(!is_test_path("src/latest/loader.kt"))
+    assert(!is_test_path("src/latest.kt"))
+    assert(!is_test_path("lib/manifest.kt"))
+    assert(!is_test_path("okhttp/src/jvmMain/kotlin/okhttp3/internal/connection/RealCall.kt"))
+    assert(!is_test_path("src/contestEntry.ts"))
+    assert(!is_test_path("pkg/greatest.go"))
+
+    // Ordinary production source
+    assert(!is_test_path("src/flask/app.py"))
+    assert(!is_test_path("src/vs/workbench/api/common/extensionHostMain.ts"))
+    assert(!is_test_path("okhttp/src/commonJvmAndroid/kotlin/okhttp3/OkHttpClient.kt"))
+}
+
+// ===========================================================================
+// 9. ts-field-classification.test.ts (#808)
+// ===========================================================================
+
+test "port/s01: ts-field-classification TS plain fields as properties vs function-valued fields as methods" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_808_ts")
+        let src = "declare function throttle(f: unknown, ms: number): unknown;\nclass Fonts {}\nclass History {}\nclass App {\n  public fonts: Fonts;\n  private history: History = new History();\n  interactiveCanvas: HTMLCanvasElement | null = null;\n  count = 0;\n  static defaults = { a: 1 };\n  onClick = () => { this.run(); };\n  onScroll = throttle((e: Event) => { this.run(); }, 100);\n  handler = function namedFn() {};\n  handleClick(): void {}\n  get value(): number { return 1; }\n  run(): void {}\n}\n"
+        p_write("$tmp/app.ts", src)
+
+        let _ = match run_index(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let g = match load_binary_graph("$tmp/.spannercg-blood/graph.bcg") {
+            .Ok(d) => d
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        p_rm_rf(tmp)
+
+        // Plain fields -> property
+        let .Some(fonts_idx) = s01_graph_find_idx_kind(g, "property", "fonts") else { assert(false); return }
+        let .Some(hist_idx) = s01_graph_find_idx_kind(g, "property", "history") else { assert(false); return }
+        assert(s01_graph_find_idx_kind(g, "property", "interactiveCanvas") is .Some(_))
+        assert(s01_graph_find_idx_kind(g, "property", "count") is .Some(_))
+        assert(s01_graph_find_idx_kind(g, "property", "defaults") is .Some(_))
+
+        // Function-valued fields + real methods + getter -> method
+        let .Some(onclick_idx) = s01_graph_find_idx_kind(g, "method", "onClick") else { assert(false); return }
+        assert(s01_graph_find_idx_kind(g, "method", "onScroll") is .Some(_))
+        assert(s01_graph_find_idx_kind(g, "method", "handler") is .Some(_))
+        assert(s01_graph_find_idx_kind(g, "method", "handleClick") is .Some(_))
+        assert(s01_graph_find_idx_kind(g, "method", "value") is .Some(_))
+        let .Some(run_idx) = s01_graph_find_idx_kind(g, "method", "run") else { assert(false); return }
+
+        // Parity: fonts keeps type-annotation `references` (6u8) edge to Fonts
+        let .Some(fonts_cls) = s01_graph_find_idx_kind(g, "class", "Fonts") else { assert(false); return }
+        assert(s01_graph_has_edge(g, fonts_idx, fonts_cls, 6u8))
+
+        // Parity: visibility survives the property path
+        assert(g.nodes[fonts_idx.to_u64()].visibility == "public")
+        assert(g.nodes[hist_idx.to_u64()].visibility == "private")
+
+        // Parity: arrow-field bodies still walk — onClick calls run (1u8)
+        assert(s01_graph_has_edge(g, onclick_idx, run_idx, 1u8))
+
+        // Parity: signature carries declared type C#-style "Fonts fonts"
+        assert(g.nodes[fonts_idx.to_u64()].signature == "Fonts fonts")
+    }
+}
+
+test "port/s01: ts-field-classification JS field_definition classification" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_808_js")
+        let src = "class App {\n  count = 0;\n  config = { retries: 3 };\n  onClick = () => { this.run(); };\n  run() {}\n}\nmodule.exports = App;\n"
+        p_write("$tmp/app.js", src)
+
+        let _ = match run_index(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let g = match load_binary_graph("$tmp/.spannercg-blood/graph.bcg") {
+            .Ok(d) => d
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        p_rm_rf(tmp)
+
+        assert(s01_graph_find_idx_kind(g, "property", "count") is .Some(_))
+        assert(s01_graph_find_idx_kind(g, "property", "config") is .Some(_))
+        assert(s01_graph_find_idx_kind(g, "method", "onClick") is .Some(_))
+    }
+}
+
+test "port/s01: ts-field-classification field initializer object literal callbacks emit fn-ref edges" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_808_fnref")
+        let src = "function onSave(): void {}\nfunction onLoad(): void {}\nexport class Registry {\n  static handlers = { save: onSave, load: onLoad };\n}\n"
+        p_write("$tmp/main.ts", src)
+
+        let ex = extract_file_source("main.ts", "typescript", src)
+        let saw_fnref_save = false
+        for i in 0..ex.unresolved.len() {
+            let u = ex.unresolved[i]
+            if u.reference_name == "onSave" && u.is_function_ref { saw_fnref_save = true }
+        }
+
+        let _ = match run_index(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let g = match load_binary_graph("$tmp/.spannercg-blood/graph.bcg") {
+            .Ok(d) => d
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        p_rm_rf(tmp)
+
+        assert(saw_fnref_save)
+        let .Some(on_save_idx) = s01_graph_find_idx_kind(g, "function", "onSave") else { assert(false); return }
+        let has_incoming = false
+        for ei in 0..g.edges.len() {
+            let e = g.edges[ei]
+            if e.dst_idx == on_save_idx && e.kind_code != 0u8 { has_incoming = true }
+        }
+        assert(has_incoming)
+    }
+}
+
+// ===========================================================================
+// 10. object-literal-methods.test.ts
+// ===========================================================================
+
+test "port/s01: object-literal-methods Zustand create middleware wrapper block return noise gate and direct object" {
+    // 1. Zustand store actions returned by create()
+    let zustand = "import { create } from 'zustand'\ninterface Store {\n  count: number\n  fetchUser(): Promise<void>\n  switchOrganization(id: string): Promise<void>\n  reset(): void\n}\nexport const useStore = create<Store>((set, get) => ({\n  count: 0,\n  fetchUser: async () => { await get().reset() },\n  switchOrganization: async (id: string) => { set({ count: 1 }) },\n  reset: () => set({ count: 0 }),\n}))\n"
+    let ex1 = extract_file_source("store.ts", "typescript", zustand)
+    assert(s01_has_node(ex1, "function", "fetchUser"))
+    assert(s01_has_node(ex1, "function", "switchOrganization"))
+    assert(s01_has_node(ex1, "function", "reset"))
+
+    let .Some(fu_idx) = s01_find_node_idx(ex1, "function", "fetchUser") else { assert(false); return }
+    let .Some(file_idx) = s01_find_node_idx(ex1, "file", "store.ts") else { assert(false); return }
+    assert(s01_has_ref_from(ex1, fu_idx, 1u8, "reset"))
+    assert(!s01_has_ref_from(ex1, file_idx, 1u8, "reset"))
+
+    // 2. Middleware wrapper: create(persist(...))
+    let mw = "import { create } from 'zustand'\nimport { persist } from 'zustand/middleware'\nexport const useCounter = create(\n  persist(\n    (set, get) => ({\n      value: 0,\n      increment: () => set({ value: get().value + 1 }),\n    }),\n    { name: 'counter' }\n  )\n)\n"
+    let ex2 = extract_file_source("counter.ts", "typescript", mw)
+    assert(s01_has_node(ex2, "function", "increment"))
+
+    // 3. Initializer returning via block body (=> { return {...} })
+    let blk = "import { create } from 'zustand'\nexport const useThing = create((set) => {\n  const initial = 0\n  return {\n    value: initial,\n    bump: () => set({ value: 1 }),\n  }\n})\n"
+    let ex3 = extract_file_source("thing.ts", "typescript", blk)
+    assert(s01_has_node(ex3, "function", "bump"))
+
+    // 4. Noise gate: non-exported call-wrapped object must NOT extract methods
+    let gate = "function wrap(f: any) { return f }\nconst local = wrap(() => ({ shouldNotExtract: () => {} }))\n"
+    let ex4 = extract_file_source("inline.ts", "typescript", gate)
+    assert(s01_find_node_any(ex4, "shouldNotExtract") is .None)
+
+    // 5. Direct object shape: export const actions = { load: async () => { helper() } }
+    let direct = "export const actions = {\n  load: async () => { helper() },\n}\nfunction helper() {}\n"
+    let ex5 = extract_file_source("actions.ts", "typescript", direct)
+    assert(s01_has_node(ex5, "function", "load"))
+}
+
+test "port/s01: object-literal-methods end-to-end cross-file caller resolution destructured and chained getState" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s01_store_e2e")
+        p_write("$tmp/package.json", "{\"name\":\"t\",\"dependencies\":{\"zustand\":\"^4\"}}\n")
+        p_write(
+            "$tmp/store.ts",
+            "import { create } from 'zustand'\ninterface S { fetchUser(): Promise<void>; reset(): void }\nexport const useStore = create<S>((set, get) => ({\n  fetchUser: async () => { get().reset() },\n  reset: () => set({}),\n}))\n",
+        )
+        p_write(
+            "$tmp/caller.ts",
+            "import { useStore } from './store'\nexport async function loginFlow() {\n  const { fetchUser } = useStore.getState()\n  await fetchUser()\n}\nexport function hardReset() {\n  useStore.getState().reset()\n}\n",
+        )
+
+        let _ = match run_index(tmp, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        let g = match load_binary_graph("$tmp/.spannercg-blood/graph.bcg") {
+            .Ok(d) => d
+            .Err(_) => { p_rm_rf(tmp); assert(false); return }
+        }
+        p_rm_rf(tmp)
+
+        let fu_idx: u32 = std.u32.MAX
+        let rs_idx: u32 = std.u32.MAX
+        for ni in 0..g.nodes.len() {
+            let nd = g.nodes[ni]
+            if nd.kind == "function" && nd.name == "fetchUser" && nd.file_path.ends_with("store.ts") {
+                fu_idx = ni.to_u32()
+            }
+            if nd.kind == "function" && nd.name == "reset" && nd.file_path.ends_with("store.ts") {
+                rs_idx = ni.to_u32()
+            }
+        }
+        assert(fu_idx != std.u32.MAX)
+        assert(rs_idx != std.u32.MAX)
+
+        // Destructured-then-bare call: loginFlow -> fetchUser
+        assert(s01_graph_has_caller(g, fu_idx, "loginFlow", 1u8))
+        // Chained getState().reset(): hardReset -> reset, AND in-store sibling: fetchUser -> reset
+        assert(s01_graph_has_caller(g, rs_idx, "hardReset", 1u8))
+        assert(s01_graph_has_caller(g, rs_idx, "fetchUser", 1u8))
+    }
+}
+
+// ===========================================================================
+// 11. extraction.test.ts (lines 1-2100)
+// ===========================================================================
+
+test "port/s01: extraction language detection across all languages Metal CUDA Erlang OTP Terraform ArkTS Nix" {
+    assert(detect_language("src/index.ts") == "typescript")
+    assert(detect_language("components/Button.tsx") == "tsx")
+    assert(detect_language("index.js") == "javascript")
+    assert(detect_language("App.jsx") == "jsx")
+    assert(detect_language("config.mjs") == "javascript")
+    assert(detect_language("main.py") == "python")
+    assert(detect_language("main.go") == "go")
+    assert(detect_language("lib.rs") == "rust")
+    assert(detect_language("Main.java") == "java")
+    assert(detect_language("main.c") == "c")
+    assert(detect_language("utils.h") == "c")
+    assert(detect_language("main.cpp") == "cpp")
+    assert(detect_language("class.hpp") == "cpp")
+    assert(detect_language("Program.cs") == "csharp")
+    assert(detect_language("index.php") == "php")
+    assert(detect_language("app.rb") == "ruby")
+    assert(detect_language("ViewController.swift") == "swift")
+    assert(detect_language("MainActivity.kt") == "kotlin")
+    assert(detect_language("build.gradle.kts") == "kotlin")
+    assert(detect_language("main.dart") == "dart")
+    assert(detect_language("AppDelegate.m") == "objc")
+    assert(detect_language("ViewController.mm") == "objc")
+
+    // Metal (#1121) & CUDA (#387)
+    assert(detect_language("Shaders.metal") == "cpp")
+    assert(is_indexable_language(detect_language("Renderer/Shaders.metal")))
+    assert(detect_language("kernels/scan.cu") == "cpp")
+    assert(detect_language("include/reduce.cuh") == "cpp")
+    assert(is_indexable_language(detect_language("csrc/flash_attn/softmax.cu")))
+    assert(is_indexable_language(detect_language("include/block_reduce.cuh")))
+
+    // Erlang + OTP .app.src / .app vs generic .src
+    assert(detect_language("src/my_server.erl") == "erlang")
+    assert(detect_language("include/records.hrl") == "erlang")
+    assert(detect_language("bin/release_tool.escript") == "erlang")
+    assert(detect_language("src/myapp.app.src") == "erlang")
+    assert(detect_language("ebin/myapp.app") == "erlang")
+    assert(detect_language("legacy/module.src") == "unknown")
+    assert(is_indexable_language(detect_language("src/myapp.app.src")))
+    assert(is_indexable_language(detect_language("ebin/myapp.app")))
+    assert(!is_indexable_language(detect_language("legacy/module.src")))
+
+    // Solidity, Terraform, ArkTS, Nix
+    assert(detect_language("contracts/Vault.sol") == "solidity")
+    assert(detect_language("main.tf") == "terraform")
+    assert(detect_language("variables.tf") == "terraform")
+    assert(detect_language("terraform.tfvars") == "terraform")
+    assert(detect_language("versions.tofu") == "terraform")
+    assert(detect_language("entry/src/main/ets/pages/Index.ets") == "arkts")
+    assert(detect_language("entry/src/main/ets/common/utils.ts") == "typescript")
+    assert(detect_language("default.nix") == "nix")
+    assert(detect_language("pkgs/development/tools/misc/spannercg/default.nix") == "nix")
+    assert(is_indexable_language(detect_language("default.nix")))
+
+    // Unsupported extensions
+    assert(detect_language("styles.css") == "unknown")
+    assert(detect_language("data.json") == "unknown")
+    assert(!is_indexable_language("unknown"))
+
+    // Core supported languages
+    let supported: Vec<str> = [
+        "typescript", "javascript", "python", "go", "rust", "java",
+        "csharp", "php", "ruby", "swift", "kotlin", "dart", "solidity", "nix",
+    ]
+    for i in 0..supported.len() {
+        assert(is_indexable_language(supported[i]))
+    }
+}
+
+test "port/s01: extraction content-aware .h detection for ObjC and Unreal export-macro C++ vs plain C" {
+    assert(detect_language_with_content("Foo.h", "@interface Foo : NSObject\n@end\n") == "objc")
+    assert(detect_language_with_content("stdio.h", "#ifndef STDIO_H\nvoid printf();\n#endif\n") == "c")
+
+    // Unreal-Engine style header: only C++ signal is export-macro class (#1093 follow-up)
+    let ue_hdr = "#pragma once\n#include \"CoreMinimal.h\"\n\nUCLASS()\nclass ENGINE_API UNetConnectionRepControl : public UObject\n{\n\tGENERATED_BODY()\n\tbool IsRepControlEnable() const;\n};\n"
+    assert(detect_language_with_content("NetConnectionRepControl.h", ue_hdr) == "cpp")
+    assert(detect_language_with_content("Foo.h", "MYMODULE_API_DECL\nclass MYMODULE_API FFoo\n{\n\tint X;\n};\n") == "cpp")
+    assert(detect_language_with_content("Bar.h", "struct ENGINE_API FBar : public FBase {};\n") == "cpp")
+    // Genuine C header must NOT be dragged to C++
+    assert(detect_language_with_content("cfoo.h", "#ifndef CFOO_H\nstruct Point { int x; int y; };\nvoid f(struct Point p);\n#endif\n") == "c")
+}
+
+test "port/s01: extraction Nix variable vs function bindings signatures inherit and calls" {
+    let code = "let\n  plainValue = 10;\n  simpleFn = arg: arg + 1;\n  destructuredFn = { lib, stdenv }: lib.getName stdenv;\n  curriedFn = a: b: builtins.toString (a + b);\nin\n{\n  exportedValue = plainValue;\n  exportedFn = curriedFn;\n}\n"
+    let ex = extract_file_source("default.nix", "nix", code)
+    assert(s01_has_node(ex, "variable", "plainValue"))
+    assert(s01_has_node(ex, "variable", "exportedValue"))
+
+    let .Some(sf) = s01_find_node(ex, "function", "simpleFn") else { assert(false); return }
+    let .Some(df) = s01_find_node(ex, "function", "destructuredFn") else { assert(false); return }
+    let .Some(cf) = s01_find_node(ex, "function", "curriedFn") else { assert(false); return }
+    assert(sf.signature == "(arg)")
+    assert(df.signature == "{ lib, stdenv }")
+    assert(cf.signature == "a : b")
+    assert(s01_has_ref(ex, 1u8, "lib.getName"))
+    assert(s01_count_refs(ex, 1u8, "builtins.toString") == 1u64)
+
+    // Inherited attributes as variables
+    let inh = "let\n  inherit lib;\n  inherit (pkgs) stdenv writeShellScriptBin;\nin\nstdenv.mkDerivation {}\n"
+    let ex_inh = extract_file_source("default.nix", "nix", inh)
+    assert(s01_has_node(ex_inh, "variable", "lib"))
+    assert(s01_has_node(ex_inh, "variable", "stdenv"))
+    assert(s01_has_node(ex_inh, "variable", "writeShellScriptBin"))
+}
+
+test "port/s01: extraction Nix static imports NixOS module lists callPackage and exported attrset visibility" {
+    // 1. Static project path imports only
+    let imp_src = "let\n  local = import ./x.nix;\n  defaultFile = builtins.import ./dir;\n  packageSet = import <nixpkgs> {};\n  fromSources = import sources.nixpkgs {};\n  dynamic = import selectedPath;\nin\nlocal\n"
+    let ex_imp = extract_file_source("default.nix", "nix", imp_src)
+    assert(s01_has_node(ex_imp, "import", "./x.nix"))
+    assert(s01_has_node(ex_imp, "import", "./dir"))
+    assert(s01_count_nodes(ex_imp, "import") == 2u64)
+    assert(s01_has_ref(ex_imp, 2u8, "./x.nix"))
+    assert(s01_has_ref(ex_imp, 2u8, "./dir"))
+    assert(s01_count_refs_by_kind(ex_imp, 2u8) == 2u64)
+
+    // 2. NixOS module imports/modules lists (literal paths only)
+    let mod_src = "{ config, lib, ... }:\n{\n  imports = [ ./hardware.nix ../common inputs.foo.nixosModules.bar ];\n  home-manager.users.demo.imports = [ ./home.nix ];\n  flake.modules = [ ./configuration.nix ];\n  notAModuleList = [ ./ignored.nix ];\n}\n"
+    let ex_mod = extract_file_source("configuration.nix", "nix", mod_src)
+    assert(s01_has_ref(ex_mod, 2u8, "./hardware.nix"))
+    assert(s01_has_ref(ex_mod, 2u8, "../common"))
+    assert(s01_has_ref(ex_mod, 2u8, "./home.nix"))
+    assert(s01_has_ref(ex_mod, 2u8, "./configuration.nix"))
+    assert(!s01_has_ref(ex_mod, 2u8, "inputs.foo.nixosModules.bar"))
+    assert(!s01_has_ref(ex_mod, 2u8, "./ignored.nix"))
+    assert(s01_count_refs_by_kind(ex_mod, 2u8) == 4u64)
+
+    // 3. callPackage / callPackages literal paths + call edge recorded
+    let cp_src = "{ pkgs, newScope }:\nlet\n  hello = pkgs.callPackage ./pkgs/hello { };\n  tools = pkgs.callPackages ../tools/all.nix { };\n  dynamic = pkgs.callPackage pkgPath { };\nin\n{\n  inherit hello tools dynamic;\n}\n"
+    let ex_cp = extract_file_source("overlay.nix", "nix", cp_src)
+    assert(s01_has_ref(ex_cp, 2u8, "./pkgs/hello"))
+    assert(s01_has_ref(ex_cp, 2u8, "../tools/all.nix"))
+    assert(s01_count_refs_by_kind(ex_cp, 2u8) == 2u64)
+    assert(s01_has_ref(ex_cp, 1u8, "pkgs.callPackage"))
+
+    // 4. Returned top-level attrset members exported; let and nested attrs private
+    let vis_src = "{ lib, stdenv }:\nlet\n  localValue = 10;\nin\n{\n  exported = localValue;\n  package = { name }: stdenv.mkDerivation { inherit name; };\n  nested = {\n    privateNested = true;\n  };\n  inherit (lib) licenses;\n}\n"
+    let ex_vis = extract_file_source("default.nix", "nix", vis_src)
+    let .Some(lv) = s01_find_node_any(ex_vis, "localValue") else { assert(false); return }
+    let .Some(ev) = s01_find_node_any(ex_vis, "exported") else { assert(false); return }
+    let .Some(pk) = s01_find_node_any(ex_vis, "package") else { assert(false); return }
+    let .Some(pn) = s01_find_node_any(ex_vis, "privateNested") else { assert(false); return }
+    let .Some(lc) = s01_find_node_any(ex_vis, "licenses") else { assert(false); return }
+    assert(!lv.is_exported)
+    assert(ev.is_exported)
+    assert(pk.kind == "function" && pk.is_exported)
+    assert(!pn.is_exported)
+    assert(lc.is_exported)
+}
+
+test "port/s01: extraction TypeScript functions classes interfaces and calls" {
+    // Function declaration
+    let fn_src = "export function processPayment(amount: number): Promise<Receipt> {\n  return stripe.charge(amount);\n}\n"
+    let ex_fn = extract_file_source("payment.ts", "typescript", fn_src)
+    let .Some(fnode) = s01_find_node(ex_fn, "file", "payment.ts") else { assert(false); return }
+    assert(fnode.name == "payment.ts")
+    let .Some(pfn) = s01_find_node(ex_fn, "function", "processPayment") else { assert(false); return }
+    assert(pfn.language == "typescript" && pfn.is_exported)
+    assert(pfn.signature.contains("amount: number"))
+
+    // Class declaration + methods
+    let cls_src = "export class PaymentService {\n  private stripe: StripeClient;\n  constructor(apiKey: string) {\n    this.stripe = new StripeClient(apiKey);\n  }\n  async charge(amount: number): Promise<Receipt> {\n    return this.stripe.charge(amount);\n  }\n}\n"
+    let ex_cls = extract_file_source("service.ts", "typescript", cls_src)
+    let .Some(ps) = s01_find_node(ex_cls, "class", "PaymentService") else { assert(false); return }
+    assert(ps.is_exported)
+    assert(s01_has_node(ex_cls, "method", "charge"))
+
+    // Interface declaration
+    let if_src = "export interface User {\n  id: string;\n  name: string;\n  email: string;\n}\n"
+    let ex_if = extract_file_source("types.ts", "typescript", if_src)
+    assert(s01_has_node(ex_if, "file", "types.ts"))
+    let .Some(usr) = s01_find_node(ex_if, "interface", "User") else { assert(false); return }
+    assert(usr.is_exported)
+
+    // Function calls tracking
+    let call_src = "function main() {\n  const result = processData();\n  console.log(result);\n}\n"
+    let ex_call = extract_file_source("main.ts", "typescript", call_src)
+    assert(s01_has_ref(ex_call, 1u8, "processData"))
+}
+
+test "port/s01: extraction docstrings export/const wrappers no-leak Python decorators and multi-lang comment cleaning" {
+    // TS export- and const-wrapped docstrings (#780)
+    let ts_doc = "// plain class control\nclass Ledger {}\n\n// exported class\nexport class Invoice {}\n\n// export default\nexport default function settle() { return true; }\n\n// exported arrow const\nexport const refund = (amount: number) => amount;\n\n// non-export arrow const\nconst audit = (amount: number) => amount;\n"
+    let ex_d = extract_file_source("doc.ts", "typescript", ts_doc)
+    let .Some(n_led) = s01_find_node_any(ex_d, "Ledger") else { assert(false); return }
+    let .Some(n_inv) = s01_find_node_any(ex_d, "Invoice") else { assert(false); return }
+    let .Some(n_set) = s01_find_node_any(ex_d, "settle") else { assert(false); return }
+    let .Some(n_ref) = s01_find_node_any(ex_d, "refund") else { assert(false); return }
+    let .Some(n_aud) = s01_find_node_any(ex_d, "audit") else { assert(false); return }
+    assert(n_led.docstring == "plain class control")
+    assert(n_inv.docstring == "exported class")
+    assert(n_set.docstring == "export default")
+    assert(n_ref.docstring == "exported arrow const")
+    assert(n_aud.docstring == "non-export arrow const")
+
+    // Class comment must NOT leak to uncommented member (#780)
+    let box_src = "// Comment for Box\nexport class Box {\n  noComment() {}\n  // own comment\n  withComment() {}\n}\n"
+    let ex_box = extract_file_source("box.ts", "typescript", box_src)
+    let .Some(n_box) = s01_find_node_any(ex_box, "Box") else { assert(false); return }
+    let .Some(n_nc) = s01_find_node_any(ex_box, "noComment") else { assert(false); return }
+    let .Some(n_wc) = s01_find_node_any(ex_box, "withComment") else { assert(false); return }
+    assert(n_box.docstring == "Comment for Box")
+    assert(n_nc.docstring.is_empty())
+    assert(n_wc.docstring == "own comment")
+
+    // Python decorated declarations strip `#` (#780)
+    let py_src = "# decorated function\n@app.route(\"/x\")\ndef py_handler():\n    return 1\n\n\n# plain function control\ndef py_plain():\n    return 1\n\n\n# decorated class\n@dataclass\nclass PyModel:\n    pass\n"
+    let ex_py = extract_file_source("mod.py", "python", py_src)
+    let .Some(py_h) = s01_find_node_any(ex_py, "py_handler") else { assert(false); return }
+    let .Some(py_p) = s01_find_node_any(ex_py, "py_plain") else { assert(false); return }
+    let .Some(py_m) = s01_find_node_any(ex_py, "PyModel") else { assert(false); return }
+    assert(py_h.docstring == "decorated function")
+    assert(py_p.docstring == "plain function control")
+    assert(py_m.docstring == "decorated class")
+
+    // Cross-language comment marker cleaning (#780)
+    let ex_rs = extract_file_source("m.rs", "rust", "/// rust doc line\nfn rs_fn() {}\n")
+    let .Some(rs_fn) = s01_find_node_any(ex_rs, "rs_fn") else { assert(false); return }
+    assert(rs_fn.docstring == "rust doc line")
+
+    let ex_lua1 = extract_file_source("m.lua", "lua", "-- lua line\nfunction lua_fn() end\n")
+    let .Some(lua_fn) = s01_find_node_any(ex_lua1, "lua_fn") else { assert(false); return }
+    assert(lua_fn.docstring == "lua line")
+
+    let ex_lua2 = extract_file_source("b.lua", "lua", "--[[ lua block ]]\nfunction lua_b() end\n")
+    let .Some(lua_b) = s01_find_node_any(ex_lua2, "lua_b") else { assert(false); return }
+    assert(lua_b.docstring == "lua block")
+
+    let pas_b = "unit U;\ninterface\n{ pascal brace }\nprocedure P;\nimplementation\nprocedure P;\nbegin\nend;\nend.\n"
+    let ex_pb = extract_file_source("a.pas", "pascal", pas_b)
+    let .Some(pb_n) = s01_find_node_any(ex_pb, "P") else { assert(false); return }
+    assert(pb_n.docstring == "pascal brace")
+
+    let pas_p = "unit U;\ninterface\n(* pascal paren *)\nprocedure P;\nimplementation\nprocedure P;\nbegin\nend;\nend.\n"
+    let ex_pp = extract_file_source("c.pas", "pascal", pas_p)
+    let .Some(pp_n) = s01_find_node_any(ex_pp, "P") else { assert(false); return }
+    assert(pp_n.docstring == "pascal paren")
+
+    let ex_c = extract_file_source("m.c", "c", "/* c block */\nvoid c_fn(void) {}\n")
+    let .Some(c_fn) = s01_find_node_any(ex_c, "c_fn") else { assert(false); return }
+    assert(c_fn.docstring == "c block")
+}
+
+test "port/s01: extraction TypeScript interface property/method type refs and in-body local variable type refs" {
+    // Interface property signature type references
+    let prop_src = "import type { IPage } from '../PromoterList';\nimport type { IOrderField } from '../types';\ninterface Hprops {\n  value?: Partial<IPage> & Partial<IOrderField>;\n}\n"
+    let ex_p = extract_file_source("HeaderFilter.ts", "typescript", prop_src)
+    assert(s01_has_ref(ex_p, 6u8, "IPage"))
+    assert(s01_has_ref(ex_p, 6u8, "IOrderField"))
+
+    // Interface method signature type references
+    let meth_src = "import type { IPage } from '../PromoterList';\nimport type { IOrderField } from '../types';\ninterface MethodForm {\n  fetchPage(arg: IPage): IOrderField;\n}\n"
+    let ex_m = extract_file_source("MethodForm.ts", "typescript", meth_src)
+    assert(s01_has_ref(ex_m, 6u8, "IPage"))
+    assert(s01_has_ref(ex_m, 6u8, "IOrderField"))
+
+    // In-body local variable type annotations across function, class method, object-literal method
+    let body_src = "import { Foo } from './types';\nexport function build(): void {\n  const items: Foo[] = [];\n  void items;\n}\nexport class K {\n  run(): void {\n    const a: Foo = { x: 1 };\n    void a;\n  }\n}\nexport const handler = {\n  handle(): void {\n    const b: Foo = { x: 1 };\n    void b;\n  },\n};\n"
+    let ex_b = extract_file_source("inbody.ts", "typescript", body_src)
+    let foo_refs: u64 = 0u64
+    for i in 0..ex_b.unresolved.len() {
+        let u = ex_b.unresolved[i]
+        if u.reference_kind == 6u8 && u.reference_name == "Foo" {
+            foo_refs += 1u64
+            let owner = ex_b.nodes[u.from_local.to_u64()]
+            assert(owner.kind == "function" || owner.kind == "method")
+        }
+    }
+    assert(foo_refs >= 3u64)
+    // Locals items / a / b must NOT leak as graph nodes
+    assert(s01_find_node_any(ex_b, "items") is .None)
+    assert(s01_find_node_any(ex_b, "a") is .None)
+    assert(s01_find_node_any(ex_b, "b") is .None)
+}
+
+test "port/s01: extraction arrow function and function expression exports anonymous skip and JS async arrows" {
+    // Exported arrow function
+    let ex1 = extract_file_source("hooks.ts", "typescript", "export const useAuth = (): AuthContextValue => {\n  return useContext(AuthContext);\n};\n")
+    let .Some(ua) = s01_find_node(ex1, "function", "useAuth") else { assert(false); return }
+    assert(ua.is_exported)
+
+    // Exported function expression
+    let ex2 = extract_file_source("utils.ts", "typescript", "export const processData = function(input: string): string {\n  return input.trim();\n};\n")
+    let .Some(pd) = s01_find_node(ex2, "function", "processData") else { assert(false); return }
+    assert(pd.is_exported)
+
+    // Non-exported arrow function
+    let ex3 = extract_file_source("internal.ts", "typescript", "const internalHelper = () => {\n  return 42;\n};\n")
+    let .Some(ih) = s01_find_node_any(ex3, "internalHelper") else { assert(false); return }
+    assert(!ih.is_exported)
+
+    // Truly anonymous inline arrow function skipped
+    let ex4 = extract_file_source("anon.ts", "typescript", "const items = [1, 2, 3].map((x) => x * 2);\n")
+    assert(s01_count_nodes_named(ex4, "function", "<anonymous>") == 0u64)
+
+    // Multiple exported + non-exported arrow functions
+    let ex5 = extract_file_source("math.ts", "typescript", "export const add = (a: number, b: number): number => a + b;\nexport const subtract = (a: number, b: number): number => a - b;\nconst internal = () => 'not exported';\n")
+    let exp_fns: u64 = 0u64
+    for i in 0..ex5.nodes.len() {
+        let nd = ex5.nodes[i]
+        if nd.kind == "function" && nd.is_exported { exp_fns += 1u64 }
+    }
+    assert(exp_fns == 2u64)
+    assert(s01_has_node(ex5, "function", "add"))
+    assert(s01_has_node(ex5, "function", "subtract"))
+    let .Some(int_nd) = s01_find_node_any(ex5, "internal") else { assert(false); return }
+    assert(!int_nd.is_exported)
+
+    // JavaScript exported async arrow function
+    let ex6 = extract_file_source("api.js", "javascript", "export const fetchData = async () => {\n  const response = await fetch('/api/data');\n  return response.json();\n};\n")
+    let .Some(fd) = s01_find_node(ex6, "function", "fetchData") else { assert(false); return }
+    assert(fd.is_exported)
+}
+
+test "port/s01: extraction TypeScript type aliases generic tuple contract names and utility-type noise guard" {
+    // Exported type alias
+    let ex1 = extract_file_source("types.ts", "typescript", "export type AuthContextValue = {\n  user: User | null;\n  login: () => void;\n  logout: () => void;\n};\n")
+    let .Some(acv) = s01_find_node(ex1, "type_alias", "AuthContextValue") else { assert(false); return }
+    assert(acv.is_exported)
+
+    // Non-exported type alias
+    let ex2 = extract_file_source("internal.ts", "typescript", "type InternalState = {\n  loading: boolean;\n  error: string | null;\n};\n")
+    let .Some(ist) = s01_find_node(ex2, "type_alias", "InternalState") else { assert(false); return }
+    assert(!ist.is_exported)
+
+    // Multiple type aliases (3 total, 2 exported)
+    let ex3 = extract_file_source("config.ts", "typescript", "export type UnitSystem = 'metric' | 'imperial';\nexport type DateFormat = 'ISO' | 'US' | 'EU';\ntype Internal = string;\n")
+    assert(s01_count_nodes(ex3, "type_alias") == 3u64)
+    let exp_ta: u64 = 0u64
+    for i in 0..ex3.nodes.len() {
+        let nd = ex3.nodes[i]
+        if nd.kind == "type_alias" && nd.is_exported { exp_ta += 1u64 }
+    }
+    assert(exp_ta == 2u64)
+
+    // Generic tuple contract names (#634)
+    let c634 = "interface Service<Name extends string, Req, Resp> { name: Name; }\nexport type MyServiceList = [\n  Service<'query_apply_record', { pageNo: number }, { ok: boolean }>,\n  Service<'apply_confirm', { code: string }, { ok: boolean }>\n];\n"
+    let ex4 = extract_file_source("services/api.ts", "typescript", c634)
+    let .Some(alias_idx) = s01_find_node_idx(ex4, "type_alias", "MyServiceList") else { assert(false); return }
+    let .Some(qar_idx) = s01_find_node_idx(ex4, "method", "query_apply_record") else { assert(false); return }
+    assert(s01_has_node(ex4, "method", "apply_confirm"))
+    let qar = ex4.nodes[qar_idx.to_u64()]
+    assert(qar.qualified_name == "MyServiceList::query_apply_record" || qar.qualified_name.ends_with("::MyServiceList::query_apply_record"))
+    assert(qar.signature.contains("Service<'query_apply_record'"))
+    assert(s01_has_local_edge(ex4, alias_idx, qar_idx, 0u8))
+
+    // Noise guard (#634): utility types, nested generics, non-identifier routes, bare string tuples
+    let noise634 = "interface User { id: string; name: string; }\ninterface Service<Name extends string, Req, Resp> { name: Name; }\nexport type Picked = Pick<User, 'id' | 'name'>;\nexport type Rec = Record<'foo' | 'bar', number>;\nexport type Routes = [Service<'/api/users', Pick<User, 'id'>, {}>];\nexport type Names = ['alpha', 'beta'];\n"
+    let ex5 = extract_file_source("noise.ts", "typescript", noise634)
+    let banned: Vec<str> = ["id", "name", "foo", "bar", "alpha", "beta"]
+    for bi in 0..banned.len() {
+        let bn = banned[bi]
+        assert(!s01_has_node(ex5, "method", bn))
+        assert(!s01_has_node(ex5, "property", bn))
+    }
+}
+
+test "port/s01: extraction exported constants Zustand Zod XState no-dup with arrows and top-level init calls" {
+    // Zustand store const
+    let ex1 = extract_file_source("store.ts", "typescript", "export const useUIStore = create<UIState>((set) => ({\n  isOpen: false,\n  toggle: () => set((s) => ({ isOpen: !s.isOpen })),\n}));\n")
+    let .Some(ui) = s01_find_node(ex1, "constant", "useUIStore") else { assert(false); return }
+    assert(ui.is_exported)
+
+    // Object literal const
+    let ex2 = extract_file_source("config.ts", "typescript", "export const config = {\n  apiUrl: 'https://api.example.com',\n  timeout: 5000,\n};\n")
+    let .Some(cfg) = s01_find_node(ex2, "constant", "config") else { assert(false); return }
+    assert(cfg.is_exported)
+
+    // Array literal const
+    let ex3 = extract_file_source("constants.ts", "typescript", "export const SCREEN_NAMES = ['home', 'settings', 'profile'] as const;\n")
+    let .Some(sn) = s01_find_node(ex3, "constant", "SCREEN_NAMES") else { assert(false); return }
+    assert(sn.is_exported)
+
+    // Primitive value consts
+    let ex4 = extract_file_source("constants.ts", "typescript", "export const MAX_RETRIES = 3;\nexport const API_VERSION = \"v2\";\n")
+    assert(s01_count_nodes(ex4, "constant") == 2u64)
+    assert(s01_has_node(ex4, "constant", "MAX_RETRIES"))
+    assert(s01_has_node(ex4, "constant", "API_VERSION"))
+
+    // Arrow function NOT duplicated as variable/constant
+    let ex5 = extract_file_source("hooks.ts", "typescript", "export const useAuth = () => {\n  return useContext(AuthContext);\n};\n")
+    assert(s01_count_nodes_named(ex5, "function", "useAuth") == 1u64)
+    assert(s01_count_nodes_named(ex5, "variable", "useAuth") == 0u64)
+    assert(s01_count_nodes_named(ex5, "constant", "useAuth") == 0u64)
+
+    // Non-exported const
+    let ex6 = extract_file_source("internal.ts", "typescript", "const internalConfig = {\n  debug: true,\n};\n")
+    let .Some(ic) = s01_find_node_any(ex6, "internalConfig") else { assert(false); return }
+    assert((ic.kind == "variable" || ic.kind == "constant") && !ic.is_exported)
+
+    // Zod schema export
+    let ex7 = extract_file_source("schemas.ts", "typescript", "export const userSchema = z.object({\n  id: z.string(),\n  name: z.string(),\n  email: z.string().email(),\n});\n")
+    let .Some(zs) = s01_find_node(ex7, "constant", "userSchema") else { assert(false); return }
+    assert(zs.is_exported)
+
+    // XState machine export
+    let ex8 = extract_file_source("machine.ts", "typescript", "export const authMachine = createMachine({\n  id: \"auth\",\n  initial: \"idle\",\n  states: { idle: {}, authenticated: {} },\n});\n")
+    let .Some(xm) = s01_find_node(ex8, "constant", "authMachine") else { assert(false); return }
+    assert(xm.is_exported)
+
+    // Top-level variable initializer call (#425)
+    let ex9 = extract_file_source("app.ts", "typescript", "import { getTokenMp } from './api/upload';\nconst token = getTokenMp();\n")
+    assert(s01_has_ref(ex9, 1u8, "getTokenMp"))
+}
+
+test "port/s01: extraction file nodes and file-to-declaration containment edges" {
+    let ex_ts = extract_file_source("greeter.ts", "typescript", "export function greet(name: string): string {\n  return \"Hello \" + name;\n}\n")
+    let .Some(fn_ts) = s01_find_node(ex_ts, "file", "greeter.ts") else { assert(false); return }
+    assert(fn_ts.file_path == "greeter.ts")
+    assert(fn_ts.language == "typescript")
+    assert(fn_ts.start_line == 1u32)
+
+    let ex_py = extract_file_source("main.py", "python", "def main():\n    pass\n")
+    let .Some(fn_py) = s01_find_node(ex_py, "file", "main.py") else { assert(false); return }
+    assert(fn_py.language == "python")
+
+    // Containment edges from file node to top-level declarations
+    let ex_c = extract_file_source("fns.ts", "typescript", "export function foo() {}\nexport function bar() {}\n")
+    let .Some(f_idx) = s01_find_node_idx(ex_c, "file", "fns.ts") else { assert(false); return }
+    let contains_cnt: u64 = 0u64
+    for ei in 0..ex_c.local_edges.len() {
+        let e = ex_c.local_edges[ei]
+        if e.src_local == f_idx && e.kind_code == 0u8 { contains_cnt += 1u64 }
+    }
+    assert(contains_cnt >= 2u64)
+}
+
+test "port/s01: extraction Python and Go functions classes structs and receiver methods" {
+    // Python function
+    let py_fn = "def calculate_total(items: list, tax_rate: float) -> float:\n    \"\"\"Calculate total with tax.\"\"\"\n    subtotal = sum(item.price for item in items)\n    return subtotal * (1 + tax_rate)\n"
+    let ex_pf = extract_file_source("calc.py", "python", py_fn)
+    assert(s01_has_node(ex_pf, "file", "calc.py"))
+    let .Some(ct) = s01_find_node(ex_pf, "function", "calculate_total") else { assert(false); return }
+    assert(ct.language == "python")
+
+    // Python class
+    let py_cls = "class UserService:\n    \"\"\"Service for managing users.\"\"\"\n\n    def __init__(self, db):\n        self.db = db\n\n    def get_user(self, user_id: str) -> User:\n        return self.db.find_user(user_id)\n"
+    let ex_pc = extract_file_source("service.py", "python", py_cls)
+    assert(s01_has_node(ex_pc, "class", "UserService"))
+
+    // Go function
+    let go_fn = "package main\n\nfunc ProcessOrder(order Order) (Receipt, error) {\n    return Receipt{}, nil\n}\n"
+    let ex_gf = extract_file_source("main.go", "go", go_fn)
+    assert(s01_has_node(ex_gf, "function", "ProcessOrder"))
+
+    // Go receiver method
+    let go_m = "package main\n\ntype Service struct {\n    db *Database\n}\n\nfunc (s *Service) GetUser(id string) (*User, error) {\n    return s.db.FindUser(id)\n}\n"
+    let ex_gm = extract_file_source("service.go", "go", go_m)
+    assert(s01_has_node(ex_gm, "method", "GetUser"))
+}
+
+test "port/s01: extraction Rust functions structs traits impl-for implements supertrait extends and plain impl" {
+    // Function with public visibility
+    let rs_fn = "pub fn process_data(input: &str) -> Result<Output, Error> {\n    Ok(Output::new())\n}\n"
+    let ex_rf = extract_file_source("lib.rs", "rust", rs_fn)
+    let .Some(pd) = s01_find_node(ex_rf, "function", "process_data") else { assert(false); return }
+    assert(pd.visibility == "public")
+
+    // Struct
+    let rs_st = "pub struct User {\n    pub id: String,\n    pub name: String,\n    email: String,\n}\n"
+    let ex_rs = extract_file_source("models.rs", "rust", rs_st)
+    assert(s01_has_node(ex_rs, "struct", "User"))
+
+    // Trait
+    let rs_tr = "pub trait Repository {\n    fn find(&self, id: &str) -> Option<Entity>;\n    fn save(&mut self, entity: Entity) -> Result<(), Error>;\n}\n"
+    let ex_rt = extract_file_source("traits.rs", "rust", rs_tr)
+    assert(s01_has_node(ex_rt, "trait", "Repository"))
+
+    // impl Trait for Type -> implements ref sourced from struct MyCache
+    let rs_im = "pub struct MyCache {}\npub trait Cache {\n    fn get(&self, key: &str) -> Option<String>;\n}\nimpl Cache for MyCache {\n    fn get(&self, key: &str) -> Option<String> { None }\n}\n"
+    let ex_ri = extract_file_source("cache.rs", "rust", rs_im)
+    let .Some(mc_idx) = s01_find_node_idx(ex_ri, "struct", "MyCache") else { assert(false); return }
+    assert(s01_has_ref_from(ex_ri, mc_idx, 5u8, "Cache"))
+
+    // Trait supertrait -> extends ref sourced from trait Error
+    let rs_sup = "pub trait Display {}\npub trait Error: Display {\n    fn description(&self) -> &str;\n}\n"
+    let ex_sup = extract_file_source("error.rs", "rust", rs_sup)
+    let .Some(err_idx) = s01_find_node_idx(ex_sup, "trait", "Error") else { assert(false); return }
+    assert(s01_has_ref_from(ex_sup, err_idx, 4u8, "Display"))
+
+    // Plain impl Counter -> ZERO implements refs
+    let rs_plain = "pub struct Counter { count: u32 }\nimpl Counter {\n    pub fn new() -> Counter { Counter { count: 0 } }\n    pub fn increment(&mut self) { self.count += 1; }\n}\n"
+    let ex_pl = extract_file_source("counter.rs", "rust", rs_plain)
+    assert(s01_count_refs_by_kind(ex_pl, 5u8) == 0u64)
+}
+
+test "port/s01: extraction Java classes static methods package namespaces and anonymous class overrides" {
+    // Public class
+    let j1 = "public class UserService {\n    private final UserRepository repository;\n    public UserService(UserRepository repository) { this.repository = repository; }\n    public User getUser(String id) { return repository.findById(id); }\n}\n"
+    let ex_j1 = extract_file_source("UserService.java", "java", j1)
+    let .Some(us) = s01_find_node(ex_j1, "class", "UserService") else { assert(false); return }
+    assert(us.visibility == "public")
+
+    // Static method
+    let j2 = "public class Calculator {\n    public static int add(int a, int b) { return a + b; }\n}\n"
+    let ex_j2 = extract_file_source("Calculator.java", "java", j2)
+    let .Some(add_m) = s01_find_node(ex_j2, "method", "add") else { assert(false); return }
+    assert(add_m.is_static)
+
+    // Package namespace wrapping
+    let j3 = "package com.example.foo;\n\npublic class Bar {\n    public String greet() { return \"hi\"; }\n}\n"
+    let ex_j3 = extract_file_source("Bar.java", "java", j3)
+    assert(s01_has_node(ex_j3, "namespace", "com.example.foo"))
+    let .Some(bar_c) = s01_find_node(ex_j3, "class", "Bar") else { assert(false); return }
+    let .Some(greet_m) = s01_find_node(ex_j3, "method", "greet") else { assert(false); return }
+    assert(bar_c.qualified_name == "com.example.foo::Bar")
+    assert(greet_m.qualified_name == "com.example.foo::Bar::greet")
+
+    // No package declared -> no namespace node
+    let j4 = "public class Bar {\n    public String greet() { return \"hi\"; }\n}\n"
+    let ex_j4 = extract_file_source("Bar.java", "java", j4)
+    assert(s01_count_nodes(ex_j4, "namespace") == 0u64)
+    let .Some(bar_np) = s01_find_node(ex_j4, "class", "Bar") else { assert(false); return }
+    assert(bar_np.qualified_name == "Bar")
+
+    // Anonymous-class override from `new Base() { ... }`
+    let j5 = "package com.example;\nabstract class Base {\n  abstract int compute(int x);\n}\npublic class Factory {\n  public Base make() {\n    return new Base() {\n      @Override\n      int compute(int x) { return x + 1; }\n    };\n  }\n}\n"
+    let ex_j5 = extract_file_source("Factory.java", "java", j5)
+    let anon_idx: u32 = std.u32.MAX
+    let saw_anon_compute = false
+    for ni in 0..ex_j5.nodes.len() {
+        let nd = ex_j5.nodes[ni]
+        if nd.kind == "class" && nd.name.contains("Base$$anon@") { anon_idx = ni.to_u32() }
+        if nd.kind == "method" && nd.name == "compute" && nd.qualified_name.contains("Factory::make::<Base$$anon@") && nd.qualified_name.ends_with("::compute") {
+            saw_anon_compute = true
+        }
+    }
+    assert(anon_idx != std.u32.MAX)
+    assert(saw_anon_compute)
+    assert(s01_has_ref_from(ex_j5, anon_idx, 4u8, "Base"))
+    assert(s01_has_ref(ex_j5, 9u8, "Base"))
+
+    // Anonymous-class override inside a lambda body (Guava Splitter pattern)
+    let j6 = "package com.example;\ninterface Strategy { java.util.Iterator<String> iterator(String s); }\nabstract class BaseIter implements java.util.Iterator<String> { abstract int separatorStart(int start); }\npublic class Splitter {\n  private final Strategy strategy;\n  public Splitter(Strategy s) { this.strategy = s; }\n  public static Splitter on(char c) {\n    return new Splitter((seq) ->\n      new BaseIter() {\n        @Override int separatorStart(int start) { return start + 1; }\n        @Override public boolean hasNext() { return false; }\n        @Override public String next() { return null; }\n      });\n  }\n}\n"
+    let ex_j6 = extract_file_source("Splitter.java", "java", j6)
+    let saw_lam_anon = false
+    let saw_sep_start = false
+    for ni in 0..ex_j6.nodes.len() {
+        let nd = ex_j6.nodes[ni]
+        if nd.kind == "class" && nd.name.contains("BaseIter$$anon@") { saw_lam_anon = true }
+        if nd.kind == "method" && nd.name == "separatorStart" && nd.qualified_name.contains("$$anon@") {
+            saw_sep_start = true
+        }
+    }
+    assert(saw_lam_anon)
+    assert(saw_sep_start)
+}
+
+test "port/s01: extraction C# classes record forms primary-constructor keyed-DI and #if-guarded nested enum" {
+    // Public class
+    let cs1 = "public class OrderService\n{\n    private readonly IOrderRepository _repository;\n    public OrderService(IOrderRepository repository) { _repository = repository; }\n    public async Task<Order> GetOrderAsync(string id) { return await _repository.FindByIdAsync(id); }\n}\n"
+    let ex_c1 = extract_file_source("OrderService.cs", "csharp", cs1)
+    let .Some(os_cls) = s01_find_node(ex_c1, "class", "OrderService") else { assert(false); return }
+    assert(os_cls.visibility == "public")
+
+    // All record forms (#831)
+    let cs2 = "namespace Fixture;\npublic record SimplePositional(int A);\npublic record WithBody(int A) { public int DoubleIt() => A * 2; }\npublic record class ExplicitClassRec(string Name);\npublic record struct ValueRec(int X);\npublic readonly record struct ReadonlyRec(int X, int Y);\npublic record DerivedRec(int A, string B) : SimplePositional(A);\npublic record GenericRec<T>(T Value);\npublic partial record PartialRec(int A);\n"
+    let ex_c2 = extract_file_source("Records.cs", "csharp", cs2)
+    assert(s01_has_node(ex_c2, "class", "SimplePositional"))
+    assert(s01_has_node(ex_c2, "class", "WithBody"))
+    assert(s01_has_node(ex_c2, "class", "ExplicitClassRec"))
+    assert(s01_has_node(ex_c2, "class", "DerivedRec"))
+    assert(s01_has_node(ex_c2, "class", "GenericRec"))
+    assert(s01_has_node(ex_c2, "class", "PartialRec"))
+    assert(s01_has_node(ex_c2, "struct", "ValueRec"))
+    assert(s01_has_node(ex_c2, "struct", "ReadonlyRec"))
+    assert(s01_has_node(ex_c2, "method", "DoubleIt"))
+
+    // Primary-constructor classes incl. keyed-DI attribute params (#237)
+    let cs3 = "public class DataService(IMemoryCache cache)\n{\n    public void Warm() { }\n}\npublic class InstanceService(InstanceManager m, ProfileManager p)\n{\n    public void DeployAndLaunchAsync() { }\n    public void Deploy() { }\n}\npublic partial class UpdateService(int x) : ILifetimeService\n{\n    public void Run() { }\n}\npublic class K1KeyedDi([FromKeyedServices(\"primary\")] IMemoryCache cache)\n{\n    public void Warm() { }\n}\npublic record CatalogBrand(int Id, string Name);\n"
+    let ex_c3 = extract_file_source("Services.cs", "csharp", cs3)
+    assert(s01_has_node(ex_c3, "class", "DataService"))
+    assert(s01_has_node(ex_c3, "class", "InstanceService"))
+    assert(s01_has_node(ex_c3, "class", "UpdateService"))
+    assert(s01_has_node(ex_c3, "class", "K1KeyedDi"))
+    assert(s01_has_node(ex_c3, "class", "CatalogBrand"))
+    assert(s01_has_node(ex_c3, "method", "DeployAndLaunchAsync"))
+    assert(s01_has_node(ex_c3, "method", "Deploy"))
+    assert(s01_has_node(ex_c3, "method", "Run"))
+
+    // Nested enum with #if-guarded members (#237)
+    let cs4 = "public class Reader\n{\n    private enum ReadType\n    {\n#if HAVE_DATE_TIME_OFFSET\n        ReadAsDateTimeOffset,\n#endif\n        ReadAsDouble,\n        ReadAsString,\n    }\n    public void Open() { }\n    public void Close() { }\n    public int ReadInt() { return 0; }\n}\n"
+    let ex_c4 = extract_file_source("Reader.cs", "csharp", cs4)
+    assert(s01_has_node(ex_c4, "method", "Open"))
+    assert(s01_has_node(ex_c4, "method", "Close"))
+    assert(s01_has_node(ex_c4, "method", "ReadInt"))
+    assert(s01_has_node(ex_c4, "enum_member", "ReadAsDateTimeOffset"))
+    assert(s01_has_node(ex_c4, "enum_member", "ReadAsDouble"))
+}
+
+test "port/s01: extraction PHP classes inheritance interfaces and Swift classes structs protocols properties" {
+    // PHP class + methods
+    let php1 = "<?php\nclass UserController\n{\n    private UserService $$userService;\n    public function __construct(UserService $$userService) { $$this->userService = $$userService; }\n    public function show(string $$id): User { return $$this->userService->find($$id); }\n}\n"
+    let ex_p1 = extract_file_source("UserController.php", "php", php1)
+    assert(s01_has_node(ex_p1, "class", "UserController"))
+
+    // PHP extends + implements
+    let php2 = "<?php\nclass ChildController extends BaseController implements Serializable, JsonSerializable\n{\n    public function serialize(): string { return json_encode($$this); }\n}\n"
+    let ex_p2 = extract_file_source("ChildController.php", "php", php2)
+    assert(s01_has_node(ex_p2, "class", "ChildController"))
+    assert(s01_has_ref(ex_p2, 4u8, "BaseController"))
+    assert(s01_count_refs_by_kind(ex_p2, 5u8) == 2u64)
+    assert(s01_has_ref(ex_p2, 5u8, "Serializable"))
+    assert(s01_has_ref(ex_p2, 5u8, "JsonSerializable"))
+
+    // Swift class, functions, struct, protocol
+    let sw_cls = "public class NetworkManager {\n    private let session: URLSession\n    public init(session: URLSession = .shared) { self.session = session }\n    public func fetchData(from url: URL) async throws -> Data {\n        let (data, _) = try await session.data(from: url)\n        return data\n    }\n}\n"
+    let ex_s1 = extract_file_source("NetworkManager.swift", "swift", sw_cls)
+    assert(s01_has_node(ex_s1, "class", "NetworkManager"))
+
+    let sw_fn = "func calculateSum(_ numbers: [Int]) -> Int { return numbers.reduce(0, +) }\npublic func formatCurrency(amount: Double) -> String { return String(format: \"$$%.2f\", amount) }\n"
+    let ex_s2 = extract_file_source("utils.swift", "swift", sw_fn)
+    assert(s01_count_nodes(ex_s2, "function") >= 1u64)
+
+    let sw_st = "public struct User {\n    let id: UUID\n    var name: String\n    func displayName() -> String { return name }\n}\n"
+    let ex_s3 = extract_file_source("User.swift", "swift", sw_st)
+    assert(s01_has_node(ex_s3, "struct", "User"))
+
+    let sw_pr = "public protocol Repository {\n    associatedtype Entity\n    func find(id: String) async throws -> Entity?\n    func save(_ entity: Entity) async throws\n}\n"
+    let ex_s4 = extract_file_source("Repository.swift", "swift", sw_pr)
+    assert(s01_has_node(ex_s4, "interface", "Repository"))
+
+    // Swift inheritance & protocol conformance
+    let sw_inh = "class DataRequest: Request { func validate() {} }\nclass UploadRequest: DataRequest, Sendable { func upload() {} }\nenum AFError: Error { case invalidURL }\nstruct HTTPMethod: RawRepresentable { let rawValue: String }\nprotocol UploadConvertible: URLRequestConvertible { func asURLRequest() throws -> URLRequest }\n"
+    let ex_s5 = extract_file_source("Inheritance.swift", "swift", sw_inh)
+    assert(s01_has_ref(ex_s5, 4u8, "Request"))
+    assert(s01_has_ref(ex_s5, 4u8, "DataRequest"))
+    assert(s01_has_ref(ex_s5, 4u8, "Sendable"))
+    assert(s01_has_ref(ex_s5, 4u8, "Error"))
+    assert(s01_has_ref(ex_s5, 4u8, "RawRepresentable"))
+    assert(s01_has_ref(ex_s5, 4u8, "URLRequestConvertible"))
+
+    // Swift properties (#1020): computed -> property, stored -> field, static -> constant/variable
+    let sw_prop = "struct ReproConfig {\n    let reproStoredValue: Int\n    var reproComputedFlag: Bool {\n        reproStoredValue > 0\n    }\n    static let sharedLimit = 10\n    static var sharedCount = 0\n    func reproControlMethod() -> Bool { reproComputedFlag }\n}\nfinal class ReproService {\n    private let reproClassStored: String = \"x\"\n    var reproClassComputed: Int { reproClassStored.count }\n}\n"
+    let ex_s6 = extract_file_source("Repro.swift", "swift", sw_prop)
+    assert(s01_has_node(ex_s6, "property", "reproComputedFlag"))
+    assert(s01_has_node(ex_s6, "property", "reproClassComputed"))
+    assert(s01_has_node(ex_s6, "field", "reproStoredValue"))
+    assert(s01_has_node(ex_s6, "field", "reproClassStored"))
+    assert(s01_has_node(ex_s6, "constant", "sharedLimit"))
+    assert(s01_has_node(ex_s6, "variable", "sharedCount"))
+    assert(s01_has_node(ex_s6, "method", "reproControlMethod"))
+
+    // SwiftUI computed property getter calls attributed to `body`, local `prefix` not node-ified (#1020)
+    let sw_body = "struct GreetingView {\n    let name: String\n    var body: some View {\n        let prefix = \"Hi\"\n        return VStack {\n            Text(greeting(prefix))\n        }\n    }\n    func greeting(_ p: String) -> String { p }\n}\n"
+    let ex_s7 = extract_file_source("View.swift", "swift", sw_body)
+    let .Some(body_idx) = s01_find_node_idx(ex_s7, "property", "body") else { assert(false); return }
+    assert(s01_has_ref_from(ex_s7, body_idx, 1u8, "greeting"))
+    assert(s01_find_node_any(ex_s7, "prefix") is .None)
+
+    // Swift protocol property requirements (#1020)
+    let sw_pp = "protocol Themable {\n    var accentColor: Color { get }\n    var title: String { get set }\n}\n"
+    let ex_s8 = extract_file_source("Themable.swift", "swift", sw_pp)
+    assert(s01_has_node(ex_s8, "property", "accentColor"))
+    assert(s01_has_node(ex_s8, "property", "title"))
+}
+
+test "port/s01: extraction Kotlin classes suspend fun interface packages and Dart classes mixins extensions spans" {
+    // Kotlin class + functions + suspend async
+    let kt1 = "class UserRepository(private val database: Database) {\n    fun findById(id: String): User? { return database.query(id) }\n    suspend fun save(user: User) { database.insert(user) }\n}\n"
+    let ex_k1 = extract_file_source("UserRepository.kt", "kotlin", kt1)
+    assert(s01_has_node(ex_k1, "class", "UserRepository"))
+
+    let kt2 = "fun calculateTotal(items: List<Item>): Double { return items.sumOf { it.price } }\nsuspend fun fetchUserData(userId: String): User { return api.getUser(userId) }\n"
+    let ex_k2 = extract_file_source("utils.kt", "kotlin", kt2)
+    assert(s01_count_nodes(ex_k2, "function") >= 1u64)
+
+    let kt3 = "suspend fun loadData(): List<String> {\n    delay(1000)\n    return listOf(\"a\", \"b\", \"c\")\n}\n"
+    let ex_k3 = extract_file_source("loader.kt", "kotlin", kt3)
+    let .Some(ld) = s01_find_node(ex_k3, "function", "loadData") else { assert(false); return }
+    assert(ld.is_async)
+
+    // Kotlin fun interface (simple, nested sealed class, mixed with regular fun, @Throws annotated, nested inside interface)
+    let kt4 = "fun interface OnObjectRetainedListener {\n  fun onObjectRetained()\n}\n"
+    let ex_k4 = extract_file_source("listener.kt", "kotlin", kt4)
+    assert(s01_has_node(ex_k4, "interface", "OnObjectRetainedListener"))
+    let .Some(oor) = s01_find_node(ex_k4, "method", "onObjectRetained") else { assert(false); return }
+    assert(oor.qualified_name == "OnObjectRetainedListener::onObjectRetained")
+
+    let kt5 = "fun interface EventListener {\n  fun onEvent(event: Event)\n  sealed class Event {\n    class DumpingHeap : Event()\n  }\n}\n"
+    let ex_k5 = extract_file_source("events.kt", "kotlin", kt5)
+    assert(s01_has_node(ex_k5, "interface", "EventListener"))
+    assert(s01_has_node(ex_k5, "class", "Event"))
+    assert(s01_has_node(ex_k5, "class", "DumpingHeap"))
+
+    let kt6 = "fun interface MyCallback {\n  fun invoke(value: Int)\n}\nfun regularFunction(): String { return \"hello\" }\n"
+    let ex_k6 = extract_file_source("mixed.kt", "kotlin", kt6)
+    assert(s01_has_node(ex_k6, "interface", "MyCallback"))
+    assert(s01_has_node(ex_k6, "function", "regularFunction"))
+
+    let kt7 = "import java.io.IOException\nfun interface Interceptor {\n  @Throws(IOException::class)\n  fun intercept(chain: Chain): Response\n}\n"
+    let ex_k7 = extract_file_source("interceptor.kt", "kotlin", kt7)
+    assert(s01_has_node(ex_k7, "interface", "Interceptor"))
+
+    let kt8 = "interface WebSocket {\n  fun request(): Request\n  fun send(text: String): Boolean\n  fun cancel()\n  fun interface Factory {\n    fun newWebSocket(request: Request): WebSocket\n  }\n}\n"
+    let ex_k8 = extract_file_source("websocket.kt", "kotlin", kt8)
+    assert(s01_has_node(ex_k8, "interface", "WebSocket"))
+    let saw_req = false
+    let saw_snd = false
+    let saw_cnc = false
+    for ni in 0..ex_k8.nodes.len() {
+        let nd = ex_k8.nodes[ni]
+        if nd.kind == "method" && nd.qualified_name.starts_with("WebSocket::") {
+            if nd.name == "request" { saw_req = true }
+            if nd.name == "send" { saw_snd = true }
+            if nd.name == "cancel" { saw_cnc = true }
+        }
+    }
+    assert(saw_req && saw_snd && saw_cnc)
+
+    // Kotlin package namespaces (multi-segment, single-segment, none)
+    let kt9 = "package com.example.foo\nclass Bar {\n  fun greet(): String = \"hi\"\n}\nfun util(): Int = 42\n"
+    let ex_k9 = extract_file_source("Bar.kt", "kotlin", kt9)
+    assert(s01_has_node(ex_k9, "namespace", "com.example.foo"))
+    let .Some(k9_bar) = s01_find_node(ex_k9, "class", "Bar") else { assert(false); return }
+    let .Some(k9_grt) = s01_find_node(ex_k9, "method", "greet") else { assert(false); return }
+    let .Some(k9_utl) = s01_find_node(ex_k9, "function", "util") else { assert(false); return }
+    assert(k9_bar.qualified_name == "com.example.foo::Bar")
+    assert(k9_grt.qualified_name == "com.example.foo::Bar::greet")
+    assert(k9_utl.qualified_name == "com.example.foo::util")
+
+    let ex_k10 = extract_file_source("Bar.kt", "kotlin", "package foo\nclass Bar\n")
+    let .Some(k10_bar) = s01_find_node(ex_k10, "class", "Bar") else { assert(false); return }
+    assert(k10_bar.qualified_name == "foo::Bar")
+
+    let ex_k11 = extract_file_source("Bar.kt", "kotlin", "class Bar {\n  fun greet() = \"hi\"\n}\n")
+    assert(s01_count_nodes(ex_k11, "namespace") == 0u64)
+    let .Some(k11_bar) = s01_find_node(ex_k11, "class", "Bar") else { assert(false); return }
+    assert(k11_bar.qualified_name == "Bar")
+
+    // Dart class, async span, private visibility, top-level fn, enum, mixin, extension, static method
+    let dt1 = "class UserService {\n  final Database _db;\n  Future<User> findById(String id) async {\n    return await _db.query(id);\n  }\n  void _privateMethod() {}\n}\n"
+    let ex_d1 = extract_file_source("service.dart", "dart", dt1)
+    let .Some(dt_cls) = s01_find_node(ex_d1, "class", "UserService") else { assert(false); return }
+    assert(dt_cls.visibility == "public")
+    let .Some(dt_find) = s01_find_node(ex_d1, "method", "findById") else { assert(false); return }
+    assert(dt_find.is_async && dt_find.end_line > dt_find.start_line)
+    let .Some(dt_priv) = s01_find_node(ex_d1, "method", "_privateMethod") else { assert(false); return }
+    assert(dt_priv.visibility == "private")
+
+    let ex_d2 = extract_file_source("utils.dart", "dart", "void topLevelFunction(String name) {\n  print(name);\n}\n")
+    let .Some(dt_top) = s01_find_node(ex_d2, "function", "topLevelFunction") else { assert(false); return }
+    assert(dt_top.language == "dart")
+
+    let ex_d3 = extract_file_source("models.dart", "dart", "enum Status { active, inactive, pending }\n")
+    assert(s01_has_node(ex_d3, "enum", "Status"))
+
+    let ex_d4 = extract_file_source("mixins.dart", "dart", "mixin LoggerMixin {\n  void log(String message) {}\n}\n")
+    assert(s01_has_node(ex_d4, "class", "LoggerMixin"))
+    assert(s01_has_node(ex_d4, "method", "log"))
+
+    let ex_d5 = extract_file_source("extensions.dart", "dart", "extension StringExt on String {\n  bool get isBlank => trim().isEmpty;\n}\n")
+    assert(s01_has_node(ex_d5, "class", "StringExt"))
+
+    let ex_d6 = extract_file_source("utils.dart", "dart", "class Utils {\n  static void doWork() {}\n}\n")
+    let .Some(dt_st) = s01_find_node(ex_d6, "method", "doWork") else { assert(false); return }
+    assert(dt_st.is_static)
+
+    let ex_d7 = extract_file_source("api.dart", "dart", "Future<String> fetchData() async {\n  return await http.get('/data');\n}\n")
+    let .Some(dt_as) = s01_find_node(ex_d7, "function", "fetchData") else { assert(false); return }
+    assert(dt_as.is_async)
+
+    let ex_d8 = extract_file_source("helpers.dart", "dart", "void _privateHelper() {}\nvoid publicFunction() {}\n")
+    let .Some(dt_ph) = s01_find_node(ex_d8, "function", "_privateHelper") else { assert(false); return }
+    let .Some(dt_pf) = s01_find_node(ex_d8, "function", "publicFunction") else { assert(false); return }
+    assert(dt_ph.visibility == "private")
+    assert(dt_pf.visibility == "public")
+}

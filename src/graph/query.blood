@@ -175,15 +175,30 @@ pub fn search_symbols(g: IndexedGraph, query: str, kind_filter: str, limit: u64)
     let scores: Map<u64, i32> = Map.new()
     let cand_order: Vec<u64> = []
 
-    // 1. Exact & `#173` qualified lookup (`stage_apply::run`, `Session.request`, `billing.ApproveInvoice`)
+    // 1. Exact & `#173` qualified lookup (`stage_apply::run`, `Session.request`, `billing.ApproveInvoice`,
+    //    Erlang `mod:fn/arity`, Lua `logger:log`, dotted config keys `spring.datasource.password`)
     let empty_quals: Vec<str> = []
-    let (quals, bare, is_dot) = if !q_trim.contains(" ") {
+    let raw_low = ascii_lower(q_trim)
+    if !q_trim.contains(" ") {
+        if g.name_to_bucket.lookup(raw_low) is .Some(rbi) {
+            let exact = g.name_buckets[rbi]
+            for i in 0..exact.len() {
+                let idx = exact[i]
+                let nd = g.data.nodes[idx]
+                if !kind_filter.is_empty() && nd.kind != kind_filter { continue }
+                let sc: i32 = if nd.name == q_trim { 1200i32 } else { 1000i32 }
+                if !scores.contains(idx) { cand_order.push(idx) }
+                scores.insert(idx, sc)
+            }
+        }
+    }
+    let (quals, bare, is_dot) = if cand_order.is_empty() && !q_trim.contains(" ") {
         parse_symbol_lookup_query(q_trim)
     } else {
         (empty_quals, q_trim.clone(), false)
     }
     let q_low = ascii_lower(bare)
-    if !q_low.is_empty() {
+    if cand_order.is_empty() && !q_low.is_empty() {
         if g.name_to_bucket.lookup(q_low) is .Some(bi) {
             let exact = g.name_buckets[bi]
             for i in 0..exact.len() {
@@ -223,9 +238,21 @@ pub fn search_symbols(g: IndexedGraph, query: str, kind_filter: str, limit: u64)
 
     // 2. Segment vocabulary lookup with 3-class plural folding (#1145) + camelCase split
     let words = extract_prose_candidates(q_trim)
+    let raw_ws = q_trim.split(" ")
+    for ri in 0..raw_ws.len() {
+        let rt = raw_ws[ri].trim()
+        if is_compound_identifier(rt) {
+            let csegs = split_identifier_segments(rt)
+            for ci in 0..csegs.len() {
+                if !words.contains(csegs[ci]) { words.push(csegs[ci].clone()) }
+            }
+        }
+    }
     if words.is_empty() {
         let csegs = split_identifier_segments(q_trim)
-        for ci in 0..csegs.len() { words.push(csegs[ci].clone()) }
+        if csegs.len() >= 2u64 {
+            for ci in 0..csegs.len() { words.push(csegs[ci].clone()) }
+        }
     }
     for wi in 0..words.len() {
         let vars = segment_lookup_variants(words[wi])
@@ -277,7 +304,10 @@ pub fn search_symbols(g: IndexedGraph, query: str, kind_filter: str, limit: u64)
             } else if q_bytes.len() >= 3u64 && nd.kind != "file" {
                 match fm.score_only(q_bytes, nb) {
                     .Some(fscore) => 100i32 + fscore.to_i32()
-                    .None => -999999i32
+                    .None => {
+                        let ed = bounded_edit_distance(q_low, ascii_lower(nd.name), 2u32)
+                        if ed <= 2u32 { 220i32 - (ed.to_i32() * 40i32) } else { -999999i32 }
+                    }
                 }
             } else { -999999i32 }
             if raw_sc <= -999999i32 { continue }
@@ -440,70 +470,1294 @@ priv fn compute_affected_tests(g: IndexedGraph, changed_files: Vec<str>, max_dep
 }
 
 /// Reads a bounded source excerpt around `[start_line..end_line]` with line numbers.
-pub fn read_source_excerpt(root: str, rel_path: str, start_line: u32, max_lines: u32) -> str needs { std.sys.Fs } {
-    let .Some(raw) = read_text_opt("$root/$rel_path") else { return "" }
+/// Enforces `#527` lexical + symlink containment within `root` before any disk read.
+priv fn read_source_excerpt(root: str, rel_path: str, start_line: u32, max_lines: u32) -> str needs { std.sys.Fs } {
+    let .Some(real_p) = validate_path_within_root(root, rel_path, false) else { return "" }
+    let .Some(raw) = read_text_opt(real_p) else { return "" }
     let lines = raw.lines()
     if lines.is_empty() { return "" }
     let s0 = if start_line > 1u32 { (start_line - 1u32).to_u64() } else { 0u64 }
+    if s0 >= lines.len() { return "" }
     let e0 = if s0 + max_lines.to_u64() < lines.len() { s0 + max_lines.to_u64() } else { lines.len() }
     let out = std.bytes.Bytes.with_capacity(1024u64)
     for i in s0..e0 {
         out.push_u64(i + 1u64)
-        out.push_str(": ")
+        out.push_byte('\t')
         out.push_str(lines[i])
         out.push_byte('\n')
     }
     (bytes_to_str_opt(out) ?? "")
 }
 
-/// Formats one-shot `explore` output (matching `spannercg_explore` MCP tool).
-pub fn format_explore(g: IndexedGraph, query: str) -> str needs { std.sys.Fs } {
-    let hits = search_symbols(g, query, "", 5u64)
-    if hits.is_empty() { return "No symbols matched '$query'." }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("# SpannerCG-Blood Explore: ")
-    out.push_str(query)
-    out.push_str("\n\n")
-    for hi in 0..hits.len() {
-        let h = hits[hi]
-        out.push_str("## ")
-        out.push_str(h.kind)
-        out.push_str(" `")
-        out.push_str(h.name)
-        out.push_str("` — ")
-        out.push_str(h.file_path)
-        out.push_byte(':')
-        out.push_u64(h.start_line.to_u64())
-        out.push_str("\n")
-        if g.id_to_idx.lookup(h.id) is .Some(idx) {
-            let callers = traverse_bfs(g, idx, "incoming", 1u32, true, 8u64)
-            let callees = traverse_bfs(g, idx, "outgoing", 1u32, true, 8u64)
-            out.push_str("Callers (")
-            out.push_u64(callers.len())
-            out.push_str("): ")
-            for ci in 0..callers.len() {
-                if ci > 0u64 { out.push_str(", ") }
-                out.push_str(callers[ci].name)
-                out.push_str(" [")
-                out.push_str(callers[ci].provenance)
-                out.push_str("]")
+// ===========================================================================
+// Shared Explore Intelligence Engine (Used by `format_explore` & `explore_mmap`)
+// ===========================================================================
+
+priv struct ExploreDynLink {
+    pub src_name: str
+    pub dst_name: str
+    pub detail: str
+}
+
+priv struct ExploreDynBoundary {
+    pub sym_name: str
+    pub file_path: str
+    pub line: u32
+    pub kind_label: str
+    pub key_label: str
+    pub is_prefix: bool
+    pub candidates: Vec<(str, str, u32)>
+}
+
+priv struct ExploreIfaceDispatch {
+    pub iface_name: str
+    pub file_path: str
+    pub line: u32
+    pub impl_count: u64
+    pub sample_impls: Vec<str>
+}
+
+priv struct ExploreBlastEntry {
+    pub sym_name: str
+    pub file_path: str
+    pub line: u32
+    pub dep_count: u64
+    pub callers_sample: Vec<str>
+    pub direct_tests: Vec<str>
+    pub transitive_tests: Vec<str>
+}
+
+priv struct ExploreFilePlan {
+    pub file_path: str
+    pub nodes: Vec<GraphNode>
+    pub mode: u8 // 0=config-secret, 1=skeleton, 2=focused, 3=full
+    pub keep_classes: Set<str>
+    pub callers_hint: Vec<str>
+    pub callees_hint: Vec<str>
+}
+
+priv fn explore_strip_token_punct(raw: str) -> str {
+    let b: [u8] = raw
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi {
+        let c = b[lo]
+        if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+            || c == ',' || c == ';' || c == '?' || c == '!' || c == '"' || c == '\'' || c == '`' {
+            lo += 1u64
+        } else { break }
+    }
+    while hi > lo {
+        let c = b[hi - 1u64]
+        if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+            || c == ',' || c == ';' || c == '?' || c == '!' || c == '"' || c == '\'' || c == '`' {
+            hi -= 1u64
+        } else { break }
+    }
+    if lo < hi { raw[lo..hi].clone() } else { "" }
+}
+
+/// Tokenizes an explore query into:
+/// - `raw_toks`: cleaned whitespace tokens (len >= 2)
+/// - `seg_terms`: non-stopword prose terms + camelCase/snake_case sub-segments
+priv fn explore_tokenize_query(query: str) -> (Vec<str>, Vec<str>) {
+    let raw_toks: Vec<str> = []
+    let seg_terms: Vec<str> = []
+    let seen_seg: Set<str> = Set.new()
+    let parts = query.trim().split(" ")
+    for i in 0..parts.len() {
+        let tk = explore_strip_token_punct(parts[i].trim())
+        if tk.len() < 2u64 { continue }
+        raw_toks.push(tk.clone())
+        if is_compound_identifier(tk) {
+            let cs = split_identifier_segments(tk)
+            for ci in 0..cs.len() {
+                let sg = cs[ci]
+                if sg.len() >= 2u64 && !seen_seg.contains(sg) {
+                    seen_seg.insert(sg.clone())
+                    seg_terms.push(sg.clone())
+                }
             }
-            out.push_str("\nCallees (")
-            out.push_u64(callees.len())
-            out.push_str("): ")
-            for ci in 0..callees.len() {
-                if ci > 0u64 { out.push_str(", ") }
-                out.push_str(callees[ci].name)
-                out.push_str(" [")
-                out.push_str(callees[ci].provenance)
-                out.push_str("]")
-            }
-            out.push_str("\n```")
-            out.push_str(g.data.nodes[idx].language)
-            out.push_byte('\n')
-            out.push_str(read_source_excerpt(g.data.root, h.file_path, h.start_line, 14u32))
-            out.push_str("```\n\n")
         }
     }
-    (bytes_to_str_opt(out) ?? "")
+    let prose = extract_prose_candidates(query)
+    for pi in 0..prose.len() {
+        let pw = prose[pi]
+        if !seen_seg.contains(pw) {
+            seen_seg.insert(pw.clone())
+            seg_terms.push(pw.clone())
+        }
+    }
+    (raw_toks, seg_terms)
+}
+
+priv fn explore_read_lines_safe(root: str, rel_path: str) -> Vec<str> needs { std.sys.Fs } {
+    if root.is_empty() || rel_path.is_empty() { return [] }
+    if is_config_leaf_node("constant", detect_language(rel_path)) { return [] }
+    let .Some(real_p) = validate_path_within_root(root, rel_path, false) else { return [] }
+    let .Some(raw) = read_text_opt(real_p) else { return [] }
+    raw.lines()
+}
+
+/// Extracts the first single- or double-quoted literal inside `s`, returning `.Some(inner)`.
+priv fn explore_first_quoted(s: str) -> Option<str> {
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == '\'' || c == '"' {
+            let j = i + 1u64
+            while j < n && b[j] != c { j += 1u64 }
+            if j < n && j > i + 1u64 {
+                return .Some(s[(i + 1u64)..j].clone())
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reads an ASCII identifier starting at `pos` in `s`.
+priv fn explore_read_ident(s: str, pos: u64) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let i = pos
+    while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+    let start = i
+    while i < n {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+        if !ok { break }
+        i += 1u64
+    }
+    if i > start { s[start..i].clone() } else { "" }
+}
+
+/// Checks if `s` contains identifier `ident` as a standalone call `dispatch(<ident>(` or word.
+priv fn explore_line_has_dispatch_call(line: str, target_name: str) -> bool {
+    if target_name.is_empty() || !line.contains("dispatch(") { return false }
+    line.contains("dispatch($target_name(") || line.contains("dispatch( $target_name(")
+}
+
+/// Computes a safe 0-based exclusive end line index for a node, expanding via brace/indent scan
+/// if the extractor stored a single-line span (`end_line <= start_line`).
+priv fn explore_node_end_idx(ls: Vec<str>, start_line: u32, end_line: u32, max_span: u64) -> u64 {
+    let s0 = if start_line > 0u32 { (start_line - 1u32).to_u64() } else { 0u64 }
+    if s0 >= ls.len() { return ls.len() }
+    if end_line > start_line && end_line.to_u64() <= ls.len() {
+        return end_line.to_u64()
+    }
+    let lim = if s0 + max_span < ls.len() { s0 + max_span } else { ls.len() }
+    let depth: i32 = 0i32
+    let saw_open = false
+    for li in s0..lim {
+        let lb: [u8] = ls[li]
+        for bi in 0..lb.len() {
+            if lb[bi] == '{' { depth += 1i32; saw_open = true }
+            else if lb[bi] == '}' { depth -= 1i32 }
+        }
+        if saw_open && depth <= 0i32 { return li + 1u64 }
+    }
+    lim
+}
+
+/// Scans matched files for synthesized dynamic-dispatch links:
+/// 1. Redux Toolkit `createAsyncThunk` constant -> constant (`dispatch(otherThunk(...))`).
+/// 2. EventBus `.emit('key', ...)` -> `.on('key', handler)` / `.addEventListener` / `.subscribe`.
+priv fn explore_scan_dynamic_links(
+    root: str,
+    cand_files: Vec<str>,
+    matched_nodes: Vec<GraphNode>,
+) -> Vec<ExploreDynLink> needs { std.sys.Fs } {
+    let links: Vec<ExploreDynLink> = []
+    if root.is_empty() || cand_files.is_empty() { return links }
+    let seen_link: Set<str> = Set.new()
+
+    // Collect thunk constant declarations across matched files
+    let thunk_nodes: Vec<GraphNode> = []
+    let thunk_names: Set<str> = Set.new()
+    let file_lines_map: Map<str, Vec<str>> = Map.new()
+    for fi in 0..cand_files.len() {
+        let fp = cand_files[fi]
+        let ls = explore_read_lines_safe(root, fp)
+        file_lines_map.insert(fp.clone(), ls)
+    }
+
+    for ni in 0..matched_nodes.len() {
+        let nd = matched_nodes[ni]
+        if nd.kind == "constant" || nd.kind == "variable" {
+            if file_lines_map.lookup(nd.file_path) is .Some(ls) {
+                let s0 = if nd.start_line > 0u32 { (nd.start_line - 1u32).to_u64() } else { 0u64 }
+                if s0 < ls.len() && ls[s0].contains("createAsyncThunk") {
+                    if !thunk_names.contains(nd.name) {
+                        thunk_names.insert(nd.name.clone())
+                        thunk_nodes.push(nd.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Redux Toolkit thunk -> thunk dispatch
+    if thunk_nodes.len() >= 2u64 {
+        for ti in 0..thunk_nodes.len() {
+            let src_t = thunk_nodes[ti]
+            if file_lines_map.lookup(src_t.file_path) is .Some(ls) {
+                let s0 = if src_t.start_line > 0u32 { (src_t.start_line - 1u32).to_u64() } else { 0u64 }
+                let e0 = explore_node_end_idx(ls, src_t.start_line, src_t.end_line, 24u64)
+                for li in s0..e0 {
+                    let ln_txt = ls[li]
+                    for tj in 0..thunk_nodes.len() {
+                        if ti == tj { continue }
+                        let dst_t = thunk_nodes[tj]
+                        if explore_line_has_dispatch_call(ln_txt, dst_t.name) {
+                            let k = "${src_t.name}->${dst_t.name}"
+                            if !seen_link.contains(k) {
+                                seen_link.insert(k)
+                                links.push(ExploreDynLink {
+                                    src_name: src_t.name.clone(),
+                                    dst_name: dst_t.name.clone(),
+                                    detail: "dynamic: redux thunk @ ${src_t.file_path}:${li + 1u64}",
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. EventBus emit -> on/addEventListener/subscribe
+    //    emits: (emitter_name, event_key, file_path, line)
+    //    listeners: (event_key, handler_name)
+    let emits: Vec<(str, str, str, u32)> = []
+    let listeners: Vec<(str, str)> = []
+    for fi in 0..cand_files.len() {
+        let fp = cand_files[fi]
+        let ls = file_lines_map.lookup(fp) ?? []
+        for li in 0..ls.len() {
+            let t = ls[li].trim()
+            if t.starts_with("//") || t.starts_with("#") || t.starts_with("*") { continue }
+            let ln = (li + 1u64).to_u32()
+            // Check .emit( / .publish(
+            let em_pos = try { t.find(".emit(")? } catch {
+                std.NotFound => try { t.find(".publish(")? } catch { std.NotFound => std.u64.MAX }
+            }
+            if em_pos != std.u64.MAX {
+                let rest = t[em_pos..t.len()]
+                if explore_first_quoted(rest) is .Some(ev_key) {
+                    // Find enclosing function/method in matched_nodes
+                    let enc = ""
+                    for ni in 0..matched_nodes.len() {
+                        let nd = matched_nodes[ni]
+                        if nd.file_path == fp && (nd.kind == "function" || nd.kind == "method") {
+                            if ln >= nd.start_line && (nd.end_line == 0u32 || ln <= nd.end_line) {
+                                enc = nd.name.clone()
+                                break
+                            }
+                        }
+                    }
+                    if !enc.is_empty() {
+                        emits.push((enc, ev_key, fp.clone(), ln))
+                    }
+                }
+            }
+            // Check .on( / .addEventListener( / .subscribe(
+            let on_pos = try { t.find(".on(")? } catch {
+                std.NotFound => try { t.find(".addEventListener(")? } catch {
+                    std.NotFound => try { t.find(".subscribe(")? } catch { std.NotFound => std.u64.MAX }
+                }
+            }
+            if on_pos != std.u64.MAX {
+                let rest = t[on_pos..t.len()]
+                if explore_first_quoted(rest) is .Some(ev_key) {
+                    let comma = try { rest.find(",")? } catch { std.NotFound => std.u64.MAX }
+                    if comma != std.u64.MAX && comma + 1u64 < rest.len() {
+                        let hname = explore_read_ident(rest, comma + 1u64)
+                        if !hname.is_empty() {
+                            listeners.push((ev_key, hname))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ei in 0..emits.len() {
+        let (ename, ekey, efp, eln) = emits[ei]
+        for li in 0..listeners.len() {
+            let (lkey, hname) = listeners[li]
+            if ekey == lkey && ename != hname {
+                let k = "$ename->$hname@$ekey"
+                if !seen_link.contains(k) {
+                    seen_link.insert(k)
+                    links.push(ExploreDynLink {
+                        src_name: ename.clone(),
+                        dst_name: hname.clone(),
+                        detail: "dynamic: event `$ekey` @ $efp:$eln",
+                    })
+                }
+            }
+        }
+    }
+    links
+}
+
+/// Scans matched callable bodies for unresolved dynamic dispatch boundaries:
+/// - Computed member calls `obj[key](...)` (static literal key shortlist vs runtime key)
+/// - Python `getattr(obj, 'prefix_' + kind)` dispatch
+priv fn explore_scan_dynamic_boundaries(
+    root: str,
+    matched_nodes: Vec<GraphNode>,
+    cand_files: Vec<str>,
+) -> Vec<ExploreDynBoundary> needs { std.sys.Fs } {
+    let out: Vec<ExploreDynBoundary> = []
+    if root.is_empty() { return out }
+    let file_lines_map: Map<str, Vec<str>> = Map.new()
+    for fi in 0..cand_files.len() {
+        let fp = cand_files[fi]
+        file_lines_map.insert(fp.clone(), explore_read_lines_safe(root, fp))
+    }
+
+    let seen_b: Set<str> = Set.new()
+    for ni in 0..matched_nodes.len() {
+        let nd = matched_nodes[ni]
+        if nd.kind != "function" && nd.kind != "method" { continue }
+        let ls = match file_lines_map.lookup(nd.file_path) {
+            .Some(v) => v
+            .None => {
+                let r = explore_read_lines_safe(root, nd.file_path)
+                file_lines_map.insert(nd.file_path.clone(), r.clone())
+                r
+            }
+        }
+        let s0 = if nd.start_line > 0u32 { (nd.start_line - 1u32).to_u64() } else { 0u64 }
+        let e0 = explore_node_end_idx(ls, nd.start_line, nd.end_line, 24u64)
+
+        for li in s0..e0 {
+            let line = ls[li]
+            let t = line.trim()
+            if t.starts_with("//") || t.starts_with("#") || t.starts_with("*") { continue }
+            let ln = (li + 1u64).to_u32()
+
+            // 1. Computed member call: `<expr>[<inner>](`
+            let br_call = try { t.find("](")? } catch { std.NotFound => std.u64.MAX }
+            if br_call != std.u64.MAX && br_call > 1u64 {
+                let lb = try { t[0..br_call].rfind("[")? } catch { std.NotFound => std.u64.MAX }
+                if lb != std.u64.MAX && lb > 0u64 && lb + 1u64 < br_call {
+                    let inner = t[(lb + 1u64)..br_call].trim()
+                    let bk = "${nd.file_path}:$ln:cmc"
+                    if !seen_b.contains(bk) {
+                        seen_b.insert(bk)
+                        let ib: [u8] = inner
+                        let is_lit = ib.len() >= 3u64
+                            && ((ib[0] == '\'' && ib[ib.len() - 1u64] == '\'')
+                                || (ib[0] == '"' && ib[ib.len() - 1u64] == '"'))
+                        let key_s = if is_lit { inner[1..(ib.len() - 1u64)].clone() } else { "" }
+                        let cands: Vec<(str, str, u32)> = []
+                        if !key_s.is_empty() {
+                            let key_low = ascii_lower(key_s)
+                            let seen_c: Set<str> = Set.new()
+                            // Match symbols registered with `key_s` in candidate files or whose name matches `key_s`
+                            for fi in 0..cand_files.len() {
+                                let cfp = cand_files[fi]
+                                let cls = file_lines_map.lookup(cfp) ?? []
+                                for cli in 0..cls.len() {
+                                    let cl = cls[cli]
+                                    if cl.contains("\"$key_s\"") || cl.contains("'$key_s'") {
+                                        for mi in 0..matched_nodes.len() {
+                                            let m = matched_nodes[mi]
+                                            if m.id != nd.id && (m.kind == "function" || m.kind == "method") {
+                                                if cl.contains(m.name) && !seen_c.contains(m.id) {
+                                                    seen_c.insert(m.id.clone())
+                                                    cands.push((m.name.clone(), m.file_path.clone(), m.start_line))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for mi in 0..matched_nodes.len() {
+                                let m = matched_nodes[mi]
+                                if m.id != nd.id && (m.kind == "function" || m.kind == "method") && !seen_c.contains(m.id) {
+                                    if ascii_lower(m.name).contains(key_low) {
+                                        seen_c.insert(m.id.clone())
+                                        cands.push((m.name.clone(), m.file_path.clone(), m.start_line))
+                                    }
+                                }
+                            }
+                        }
+                        out.push(ExploreDynBoundary {
+                            sym_name: nd.name.clone(),
+                            file_path: nd.file_path.clone(),
+                            line: ln,
+                            kind_label: "computed member call",
+                            key_label: key_s,
+                            is_prefix: false,
+                            candidates: cands,
+                        })
+                    }
+                }
+            }
+
+            // 2. Python `getattr(...)`
+            let ga_pos = try { t.find("getattr(")? } catch { std.NotFound => std.u64.MAX }
+            if ga_pos != std.u64.MAX {
+                let bk = "${nd.file_path}:$ln:getattr"
+                if !seen_b.contains(bk) {
+                    seen_b.insert(bk)
+                    let rest = t[ga_pos..t.len()]
+                    let pfx = explore_first_quoted(rest) ?? ""
+                    let cands: Vec<(str, str, u32)> = []
+                    if !pfx.is_empty() {
+                        let seen_c: Set<str> = Set.new()
+                        for mi in 0..matched_nodes.len() {
+                            let m = matched_nodes[mi]
+                            if m.id != nd.id && m.name.starts_with(pfx) && !seen_c.contains(m.id) {
+                                seen_c.insert(m.id.clone())
+                                cands.push((m.name.clone(), m.file_path.clone(), m.start_line))
+                            }
+                        }
+                    }
+                    out.push(ExploreDynBoundary {
+                        sym_name: nd.name.clone(),
+                        file_path: nd.file_path.clone(),
+                        line: ln,
+                        kind_label: "getattr dispatch",
+                        key_label: pfx,
+                        is_prefix: true,
+                        candidates: cands,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Renders one file section in Read-style `<n>\t<line>` format with adaptive mode support:
+/// - `mode == 0`: config secret keys only (values withheld per `#383`)
+/// - `mode == 1`: skeleton (signatures only — off-spine polymorphic sibling)
+/// - `mode == 2`: focused (base + queried subclasses kept, unqueried subclasses elided)
+/// - `mode == 3`: full / char-budgeted source with language-neutral omission marker
+priv fn explore_render_file_section(
+    root: str,
+    plan: ExploreFilePlan,
+    budget_chars: u64,
+) -> (str, u64) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let sym_cnt: u64 = 0u64
+    for i in 0..plan.nodes.len() {
+        if plan.nodes[i].kind != "file" && plan.nodes[i].kind != "import" { sym_cnt += 1u64 }
+    }
+    if sym_cnt == 0u64 { sym_cnt = 1u64 }
+
+    // Mode 0: Config secret guard (#383) — NEVER dump disk lines!
+    if plan.mode == 0u8 || is_config_leaf_node("constant", detect_language(plan.file_path)) {
+        out.push_str("**`${plan.file_path}`** · config keys only\n")
+        for i in 0..plan.nodes.len() {
+            let nd = plan.nodes[i]
+            if nd.kind == "file" || nd.kind == "import" { continue }
+            out.push_str("- `${nd.name}` (${nd.kind}, line ${nd.start_line})\n")
+        }
+        out.push_byte('\n')
+        return ((bytes_into_str_opt(move out) ?? ""), sym_cnt)
+    }
+
+    let ls = explore_read_lines_safe(root, plan.file_path)
+
+    // Checkout-free fallback (empty root or missing file on disk)
+    if ls.is_empty() {
+        out.push_str("**`${plan.file_path}`**\n")
+        for i in 0..plan.nodes.len() {
+            let nd = plan.nodes[i]
+            if nd.kind == "file" || nd.kind == "import" { continue }
+            out.push_str("- `${nd.name}` (${nd.kind}, line ${nd.start_line})")
+            if !nd.signature.is_empty() { out.push_str(" — `${nd.signature}`") }
+            out.push_byte('\n')
+        }
+        if !plan.callers_hint.is_empty() {
+            out.push_str("Callers: ${std.text.join(plan.callers_hint, ", ")}\n")
+        }
+        if !plan.callees_hint.is_empty() {
+            out.push_str("Callees: ${std.text.join(plan.callees_hint, ", ")}\n")
+        }
+        out.push_byte('\n')
+        return ((bytes_into_str_opt(move out) ?? ""), sym_cnt)
+    }
+
+    // Mode 1: Skeleton (signatures only) for off-spine polymorphic siblings
+    if plan.mode == 1u8 {
+        out.push_str("**`${plan.file_path}`** · skeleton (signatures only)\n")
+        let emitted_lines: Set<u32> = Set.new()
+        let sorted_nodes = plan.nodes.clone()
+        sorted_nodes.sort_by { a, b => a.start_line.cmp(b.start_line) }
+        for i in 0..sorted_nodes.len() {
+            let nd = sorted_nodes[i]
+            if nd.kind == "file" || nd.kind == "import" { continue }
+            if nd.start_line == 0u32 || nd.start_line.to_u64() > ls.len() { continue }
+            if emitted_lines.contains(nd.start_line) { continue }
+            emitted_lines.insert(nd.start_line)
+            out.push_u64(nd.start_line.to_u64())
+            out.push_byte('\t')
+            out.push_str(ls[(nd.start_line - 1u32).to_u64()])
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+        return ((bytes_into_str_opt(move out) ?? ""), sym_cnt)
+    }
+
+    // Mode 2: Focused view for base + subclasses family file (`codec.ts`)
+    if plan.mode == 2u8 {
+        out.push_str("**`${plan.file_path}`** · focused\n")
+        let keep_ranges: Vec<(u32, u32)> = []
+        let omitted_cls: u64 = 0u64
+        for i in 0..plan.nodes.len() {
+            let nd = plan.nodes[i]
+            if nd.kind == "class" || nd.kind == "struct" || nd.kind == "interface" || nd.kind == "trait" {
+                if plan.keep_classes.contains(nd.name) {
+                    let sl = if nd.start_line > 0u32 { nd.start_line } else { 1u32 }
+                    let el = if nd.end_line >= sl && nd.end_line.to_u64() <= ls.len() { nd.end_line } else { ls.len().to_u32() }
+                    keep_ranges.push((sl, el))
+                } else {
+                    omitted_cls += 1u64
+                }
+            }
+        }
+        keep_ranges.sort_by { a, b => a.0.cmp(b.0) }
+        let printed_line: Set<u32> = Set.new()
+        let used: u64 = 0u64
+        for ri in 0..keep_ranges.len() {
+            let (sl, el) = keep_ranges[ri]
+            for ln in sl..(el + 1u32) {
+                if ln.to_u64() > ls.len() || printed_line.contains(ln) { continue }
+                let row = "$ln\t${ls[(ln - 1u32).to_u64()]}\n"
+                if used + row.len() > budget_chars { break }
+                printed_line.insert(ln)
+                out.push_str(row)
+                used += row.len()
+            }
+        }
+        if omitted_cls > 0u64 {
+            out.push_str("... ($omitted_cls other subclasses omitted)\n")
+        }
+        out.push_byte('\n')
+        return ((bytes_into_str_opt(move out) ?? ""), sym_cnt)
+    }
+
+    // Mode 3: Full / char-budgeted Read-style `<n>\t<line>` source view
+    out.push_str("**`${plan.file_path}`**\n")
+    let used: u64 = 0u64
+    let lines_emitted: u64 = 0u64
+    for li in 0..ls.len() {
+        let row = "${li + 1u64}\t${ls[li]}\n"
+        if used + row.len() > budget_chars && lines_emitted > 0u64 {
+            let rem = ls.len() - lines_emitted
+            out.push_str("... ($rem lines omitted)\n")
+            break
+        }
+        out.push_str(row)
+        used += row.len()
+        lines_emitted += 1u64
+    }
+    out.push_byte('\n')
+    ((bytes_into_str_opt(move out) ?? ""), sym_cnt)
+}
+
+/// Assembles the final curated explore output with guaranteed `#1046` header honesty
+/// (`Found N symbol(s) across M file(s).` strictly matching rendered `**\`<path>\`**` sections).
+priv fn explore_assemble_output(
+    root: str,
+    plans: Vec<ExploreFilePlan>,
+    overload_lines: Vec<str>,
+    flow_lines: Vec<str>,
+    dyn_links: Vec<ExploreDynLink>,
+    dyn_boundaries: Vec<ExploreDynBoundary>,
+    iface_dispatches: Vec<ExploreIfaceDispatch>,
+    blast_entries: Vec<ExploreBlastEntry>,
+) -> str needs { std.sys.Fs } {
+    // 1. Render file sections first under total budget so header count ALWAYS equals rendered files (#1046)
+    let total_budget: u64 = 9500u64
+    let used_budget: u64 = 0u64
+    let rendered_sections: Vec<str> = []
+    let total_syms: u64 = 0u64
+    for pi in 0..plans.len() {
+        if rendered_sections.len() >= 12u64 { break }
+        if used_budget >= total_budget && !rendered_sections.is_empty() { break }
+        let rem = if total_budget > used_budget { total_budget - used_budget } else { 800u64 }
+        let per_file_cap = if plans[pi].mode == 1u8 { 1200u64 } else if rem < 3200u64 { rem } else { 3200u64 }
+        let (sec, scnt) = explore_render_file_section(root, plans[pi], per_file_cap)
+        used_budget += sec.len()
+        total_syms += scnt
+        rendered_sections.push(sec)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(used_budget + 2048u64)
+    let n_files = rendered_sections.len()
+    let sym_w = if total_syms == 1u64 { "symbol" } else { "symbols" }
+    let file_w = if n_files == 1u64 { "file" } else { "files" }
+    out.push_str("Found $total_syms $sym_w across $n_files $file_w.\n\n")
+
+    if !overload_lines.is_empty() {
+        out.push_str("**Matched symbols**\n")
+        for i in 0..overload_lines.len() { out.push_str("${overload_lines[i]}\n") }
+        out.push_byte('\n')
+    }
+
+    if !flow_lines.is_empty() {
+        out.push_str("**Flow (call path among the symbols you queried)**\n")
+        for i in 0..flow_lines.len() { out.push_str("- ${flow_lines[i]}\n") }
+        out.push_byte('\n')
+    }
+
+    if !dyn_links.is_empty() {
+        out.push_str("**Dynamic-dispatch links among your symbols**\n")
+        for i in 0..dyn_links.len() {
+            let dl = dyn_links[i]
+            out.push_str("- `${dl.src_name}` → `${dl.dst_name}` (${dl.detail})\n")
+        }
+        out.push_byte('\n')
+    }
+
+    if !dyn_boundaries.is_empty() {
+        out.push_str("**Dynamic boundaries**\n")
+        for i in 0..dyn_boundaries.len() {
+            let db = dyn_boundaries[i]
+            out.push_str("- `${db.sym_name}` (${db.file_path}:${db.line}): ${db.kind_label}")
+            if !db.key_label.is_empty() && !db.candidates.is_empty() {
+                let lbl = if db.is_prefix { "candidates for prefix" } else { "candidates for key" }
+                out.push_str(" — $lbl `${db.key_label}`: ")
+                for ci in 0..db.candidates.len() {
+                    if ci > 0u64 { out.push_str(", ") }
+                    let (cn, cfp, cln) = db.candidates[ci]
+                    out.push_str("`$cn` ($cfp:$cln)")
+                }
+            } else if db.key_label.is_empty() {
+                out.push_str(" (runtime key)")
+            }
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+
+    if !iface_dispatches.is_empty() {
+        out.push_str("**Interface dispatch**\n")
+        for i in 0..iface_dispatches.len() {
+            let id = iface_dispatches[i]
+            out.push_str("- `${id.iface_name}` (${id.file_path}:${id.line}): ${id.impl_count} implementations")
+            if !id.sample_impls.is_empty() {
+                out.push_str(" (${std.text.join(id.sample_impls, ", ")})")
+            }
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+
+    if !blast_entries.is_empty() {
+        out.push_str("**Blast radius**\n")
+        for i in 0..blast_entries.len() {
+            let be = blast_entries[i]
+            out.push_str("- `${be.sym_name}` (${be.file_path}:${be.line}) — ${be.dep_count} dependent(s)")
+            if !be.callers_sample.is_empty() {
+                out.push_str(" (${std.text.join(be.callers_sample, ", ")})")
+            }
+            if !be.direct_tests.is_empty() {
+                out.push_str(" · tests: ${std.text.join(be.direct_tests, ", ")}")
+            } else if !be.transitive_tests.is_empty() {
+                out.push_str(" · tested via callers: ${std.text.join(be.transitive_tests, ", ")}")
+            } else {
+                out.push_str(" · no tests found within 3 caller hops")
+            }
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+
+    for i in 0..rendered_sections.len() {
+        out.push_str(rendered_sections[i])
+    }
+    (bytes_into_str_opt(move out) ?? "")
+}
+
+/// Formats one-shot `explore` output (matching `spannercg_explore` MCP tool):
+/// multi-term corroboration ranking, call spine, dynamic-dispatch links, dynamic boundaries,
+/// interface dispatch, `#1475` blast radius, adaptive sizing (skeleton / focused / full),
+/// `#383` config secret redaction, `#1046` curated file count header, and `<n>\t<line>` output.
+pub fn format_explore(g: IndexedGraph, query: str) -> str needs { std.sys.Fs } {
+    let q_trim = query.trim()
+    if q_trim.is_empty() { return "No symbols matched '$query'." }
+
+    let (raw_toks, seg_terms) = explore_tokenize_query(q_trim)
+
+    // 1. Gather candidate nodes via exact/qualified lookup per token + segment lookup + path corroboration
+    let file_scores: Map<str, i32> = Map.new()
+    let file_terms: Map<str, Set<str>> = Map.new()
+    let file_exact_nonstop: Map<str, u64> = Map.new()
+    let file_exact_all: Map<str, u64> = Map.new()
+    let file_matched_idxs: Map<str, Vec<u64>> = Map.new()
+    let all_matched_idxs: Vec<u64> = []
+    let seen_matched: Set<u64> = Set.new()
+    let exact_matched_idxs: Vec<u64> = []
+    let seen_exact: Set<u64> = Set.new()
+    let queried_names_low: Set<str> = Set.new()
+    let queried_class_names: Set<str> = Set.new()
+
+    // Exact & #173 qualified lookup for each token (and whole query if no spaces)
+    for ti in 0..raw_toks.len() {
+        let rt = raw_toks[ti]
+        let rt_low = ascii_lower(rt)
+        queried_names_low.insert(rt_low.clone())
+        let is_comp = is_compound_identifier(rt)
+        let is_stop = !is_comp && is_prose_stopword(rt_low)
+
+        // Direct exact lookup (handles dotted config keys + simple names)
+        let tok_hits: Vec<u64> = []
+        if g.name_to_bucket.lookup(rt_low) is .Some(bi) {
+            let idxs = g.name_buckets[bi]
+            for k in 0..idxs.len() {
+                let idx = idxs[k]
+                if g.data.nodes[idx].kind != "file" { tok_hits.push(idx) }
+            }
+        }
+        if tok_hits.is_empty() {
+            let (quals, bare, is_dot) = parse_symbol_lookup_query(rt)
+            if !quals.is_empty() && !bare.is_empty() {
+                if g.name_to_bucket.lookup(ascii_lower(bare)) is .Some(bi) {
+                    let idxs = g.name_buckets[bi]
+                    for k in 0..idxs.len() {
+                        let idx = idxs[k]
+                        let nd = g.data.nodes[idx]
+                        if nd.kind != "file" && node_matches_qualifiers(nd, quals, is_dot) {
+                            tok_hits.push(idx)
+                        }
+                    }
+                }
+            }
+        }
+
+        for hi in 0..tok_hits.len() {
+            let idx = tok_hits[hi]
+            let nd = g.data.nodes[idx]
+            if nd.kind == "class" || nd.kind == "struct" || nd.kind == "interface" || nd.kind == "trait" {
+                queried_class_names.insert(nd.name.clone())
+            }
+            if !seen_matched.contains(idx) { seen_matched.insert(idx); all_matched_idxs.push(idx) }
+            if !seen_exact.contains(idx) { seen_exact.insert(idx); exact_matched_idxs.push(idx) }
+            let fp = nd.file_path
+            if file_matched_idxs.lookup(fp) is .Some(v) {
+                if !v.contains(idx) { v.push(idx); file_matched_idxs.insert(fp.clone(), v) }
+            } else {
+                file_matched_idxs.insert(fp.clone(), [idx])
+            }
+            // Bare English stopword exact match ("check") gets tiny weight alone; non-stopword gets high weight
+            let add_sc: i32 = if is_stop { 40i32 } else if is_comp { 900i32 } else { 500i32 }
+            file_scores.insert(fp.clone(), (file_scores.lookup(fp) ?? 0i32) + add_sc)
+            file_exact_all.insert(fp.clone(), (file_exact_all.lookup(fp) ?? 0u64) + 1u64)
+            if !is_stop {
+                file_exact_nonstop.insert(fp.clone(), (file_exact_nonstop.lookup(fp) ?? 0u64) + 1u64)
+                if file_terms.lookup(fp) is .Some(ts) {
+                    ts.insert(rt_low.clone())
+                    file_terms.insert(fp.clone(), ts)
+                } else {
+                    let ts: Set<str> = Set.new()
+                    ts.insert(rt_low.clone())
+                    file_terms.insert(fp.clone(), ts)
+                }
+            }
+        }
+    }
+
+    // Segment vocabulary lookup (plural folding + camelCase split)
+    for si in 0..seg_terms.len() {
+        let term = seg_terms[si]
+        let vars = segment_lookup_variants(term)
+        let term_files: Set<str> = Set.new()
+        for vi in 0..vars.len() {
+            if g.seg_to_bucket.lookup(vars[vi]) is .Some(sbi) {
+                let nms = g.seg_buckets[sbi]
+                for ni in 0..nms.len() {
+                    let nl = ascii_lower(nms[ni])
+                    if g.name_to_bucket.lookup(nl) is .Some(nbi) {
+                        let idxs = g.name_buckets[nbi]
+                        for k in 0..idxs.len() {
+                            let idx = idxs[k]
+                            let nd = g.data.nodes[idx]
+                            if nd.kind == "file" || nd.kind == "import" { continue }
+                            if !seen_matched.contains(idx) { seen_matched.insert(idx); all_matched_idxs.push(idx) }
+                            let fp = nd.file_path
+                            if file_matched_idxs.lookup(fp) is .Some(v) {
+                                if !v.contains(idx) { v.push(idx); file_matched_idxs.insert(fp.clone(), v) }
+                            } else {
+                                file_matched_idxs.insert(fp.clone(), [idx])
+                            }
+                            if !term_files.contains(fp) {
+                                term_files.insert(fp.clone())
+                                file_scores.insert(fp.clone(), (file_scores.lookup(fp) ?? 0i32) + 250i32)
+                                if file_terms.lookup(fp) is .Some(ts) {
+                                    ts.insert(term.clone())
+                                    file_terms.insert(fp.clone(), ts)
+                                } else {
+                                    let ts: Set<str> = Set.new()
+                                    ts.insert(term.clone())
+                                    file_terms.insert(fp.clone(), ts)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Path-token corroboration across indexed files (e.g. `api/item/service.ts` for `"item service"`)
+    if !seg_terms.is_empty() {
+        for fi in 0..g.data.files.len() {
+            let fp = g.data.files[fi].path
+            let p_segs = split_identifier_segments(fp)
+            if p_segs.is_empty() { continue }
+            let p_hits: Vec<str> = []
+            for si in 0..seg_terms.len() {
+                let term = seg_terms[si]
+                let vars = segment_lookup_variants(term)
+                let matched = false
+                for vi in 0..vars.len() {
+                    for pi in 0..p_segs.len() {
+                        if p_segs[pi] == vars[vi] { matched = true; break }
+                    }
+                    if matched { break }
+                }
+                if matched { p_hits.push(term.clone()) }
+            }
+            if !p_hits.is_empty() {
+                file_scores.insert(fp.clone(), (file_scores.lookup(fp) ?? 0i32) + (p_hits.len().to_i32() * 200i32))
+                if file_terms.lookup(fp) is .Some(ts) {
+                    for hi in 0..p_hits.len() { ts.insert(p_hits[hi].clone()) }
+                    file_terms.insert(fp.clone(), ts)
+                } else {
+                    let ts: Set<str> = Set.new()
+                    for hi in 0..p_hits.len() { ts.insert(p_hits[hi].clone()) }
+                    file_terms.insert(fp.clone(), ts)
+                }
+                if !file_matched_idxs.contains(fp) {
+                    if g.file_to_range.lookup(fp) is .Some((_, fn0, fn1)) {
+                        let fns: Vec<u64> = []
+                        for ni in fn0..fn1 {
+                            let idx = ni.to_u64()
+                            if idx < g.data.nodes.len() && g.data.nodes[idx].kind != "file" && g.data.nodes[idx].kind != "import" {
+                                fns.push(idx)
+                                if !seen_matched.contains(idx) { seen_matched.insert(idx); all_matched_idxs.push(idx) }
+                            }
+                        }
+                        if !fns.is_empty() { file_matched_idxs.insert(fp.clone(), fns) }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to fuzzy `search_symbols` when nothing matched directly
+    if file_scores.is_empty() {
+        let fb = search_symbols(g, q_trim, "", 5u64)
+        if fb.is_empty() { return "No symbols matched '$query'." }
+        for i in 0..fb.len() {
+            if g.id_to_idx.lookup(fb[i].id) is .Some(idx) {
+                let fp = fb[i].file_path
+                file_scores.insert(fp.clone(), (file_scores.lookup(fp) ?? 0i32) + fb[i].score)
+                if !seen_matched.contains(idx) { seen_matched.insert(idx); all_matched_idxs.push(idx) }
+                if file_matched_idxs.lookup(fp) is .Some(v) {
+                    if !v.contains(idx) { v.push(idx); file_matched_idxs.insert(fp.clone(), v) }
+                } else {
+                    file_matched_idxs.insert(fp.clone(), [idx])
+                }
+            }
+        }
+    }
+
+    // 2. Call-spine detection among queried/matched symbols (`**Flow (call path among the symbols you queried)**`)
+    let spine_seeds: Vec<u64> = if !exact_matched_idxs.is_empty() { exact_matched_idxs.clone() } else { all_matched_idxs.clone() }
+    let spine_seed_set: Set<u64> = Set.new()
+    let seed_cap = if spine_seeds.len() > 32u64 { 32u64 } else { spine_seeds.len() }
+    for si in 0..seed_cap { spine_seed_set.insert(spine_seeds[si]) }
+
+    let flow_lines: Vec<str> = []
+    let seen_flow: Set<str> = Set.new()
+    let on_spine_nodes: Set<u64> = Set.new()
+    let on_spine_files: Set<str> = Set.new()
+    let static_connected_pairs: Set<str> = Set.new()
+    for si in 0..seed_cap {
+        let u = spine_seeds[si]
+        let u_nd = g.data.nodes[u]
+        // Skip constant->constant edges (RTK thunks are reported in Dynamic-dispatch links, never [calls])
+        if u_nd.kind == "constant" || u_nd.kind == "variable" { continue }
+        let hops = traverse_bfs_filtered(g, u, "outgoing", 2u32, ["calls", "instantiates"], [], 30u64)
+        for hi in 0..hops.len() {
+            let hp = hops[hi]
+            if g.id_to_idx.lookup(hp.id) is .Some(v) {
+                if v != u && spine_seed_set.contains(v) {
+                    let v_nd = g.data.nodes[v]
+                    if v_nd.kind == "constant" || v_nd.kind == "variable" { continue }
+                    let fk = "${u_nd.name}->${v_nd.name}"
+                    static_connected_pairs.insert(fk.clone())
+                    if !seen_flow.contains(fk) {
+                        seen_flow.insert(fk)
+                        on_spine_nodes.insert(u)
+                        on_spine_nodes.insert(v)
+                        on_spine_files.insert(u_nd.file_path.clone())
+                        on_spine_files.insert(v_nd.file_path.clone())
+                        if flow_lines.len() < 12u64 {
+                            flow_lines.push("`${u_nd.name}` → `${v_nd.name}` (${hp.edge_kind})")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Rank & curate candidate files (#1046, corroboration ranking, NL stopword collision)
+    let fkeys = file_scores.keys_view()
+    let max_terms: u64 = 0u64
+    let any_non_test = false
+    for i in 0..fkeys.len() {
+        let fp = fkeys[i]
+        if !is_test_path(fp) { any_non_test = true }
+        let tc = match file_terms.lookup(fp) { .Some(s) => s.len(), .None => 0u64 }
+        if !is_test_path(fp) && tc > max_terms { max_terms = tc }
+    }
+
+    let ranked_files: Vec<(i32, u64, str)> = []
+    for i in 0..fkeys.len() {
+        let fp = fkeys[i]
+        if any_non_test && is_test_path(fp) { continue }
+        let tc = match file_terms.lookup(fp) { .Some(s) => s.len(), .None => 0u64 }
+        let ex_ns = file_exact_nonstop.lookup(fp) ?? 0u64
+        let ex_all = file_exact_all.lookup(fp) ?? 0u64
+        let base_sc = file_scores.lookup(fp) ?? 0i32
+        let is_sp = on_spine_files.contains(fp)
+        // Curation gate: when high multi-term corroboration exists (>= 2 terms), drop uncorroborated 1-term noise
+        // unless this file has an exact non-stopword symbol match or is on the call spine or is a sibling bag (>= 2 exact)
+        if max_terms >= 2u64 && tc < 2u64 && ex_ns == 0u64 && ex_all < 2u64 && !is_sp {
+            continue
+        }
+        let corrob_b: i32 = (tc.to_i32() * 600i32) + (if ex_all >= 2u64 { ex_all.to_i32() * 300i32 } else { 0i32 })
+        let spine_b: i32 = if is_sp { 500i32 } else { 0i32 }
+        ranked_files.push((base_sc + corrob_b + spine_b, tc, fp.clone()))
+    }
+    if ranked_files.is_empty() {
+        for i in 0..fkeys.len() {
+            let fp = fkeys[i]
+            let tc = match file_terms.lookup(fp) { .Some(s) => s.len(), .None => 0u64 }
+            ranked_files.push((file_scores.lookup(fp) ?? 0i32, tc, fp.clone()))
+        }
+    }
+    ranked_files.sort_by { a, b =>
+        match b.0.cmp(a.0) {
+            .Equal => a.2.cmp(b.2)
+            other => other
+        }
+    }
+
+    let kept_files: Vec<str> = []
+    let max_f = if ranked_files.len() > 12u64 { 12u64 } else { ranked_files.len() }
+    for i in 0..max_f { kept_files.push(ranked_files[i].2.clone()) }
+
+    // Collect matched GraphNodes in kept files
+    let kept_matched_nodes: Vec<GraphNode> = []
+    for fi in 0..kept_files.len() {
+        let fp = kept_files[fi]
+        if file_matched_idxs.lookup(fp) is .Some(idxs) {
+            for k in 0..idxs.len() { kept_matched_nodes.push(g.data.nodes[idxs[k]].clone()) }
+        }
+    }
+
+    // 4. Synthesized dynamic-dispatch links (RTK thunks + EventBus)
+    let dyn_links = explore_scan_dynamic_links(g.data.root, kept_files, kept_matched_nodes)
+
+    // 5. Dynamic boundaries (ONLY when >= 2 query tokens & not connected statically or via dynamic-dispatch links)
+    let dyn_boundaries: Vec<ExploreDynBoundary> = if raw_toks.len() >= 2u64 && static_connected_pairs.is_empty() && dyn_links.is_empty() {
+        explore_scan_dynamic_boundaries(g.data.root, kept_matched_nodes, kept_files)
+    } else {
+        []
+    }
+
+    // 6. Interface dispatch (>= 5 implementations threshold)
+    let iface_dispatches: Vec<ExploreIfaceDispatch> = []
+    let seen_ifaces: Set<u64> = Set.new()
+    for mi in 0..all_matched_idxs.len() {
+        let idx = all_matched_idxs[mi]
+        let nd = g.data.nodes[idx]
+        let iface_cands: Vec<u64> = []
+        if nd.kind == "interface" || nd.kind == "trait" || nd.kind == "protocol" {
+            iface_cands.push(idx)
+        } else {
+            let ies = g.in_adj[idx]
+            for ei in 0..ies.len() {
+                let e = g.data.edges[ies[ei]]
+                if e.kind_code == 0u8 {
+                    let par = e.src_idx.to_u64()
+                    if par < g.data.nodes.len() {
+                        let pk = g.data.nodes[par].kind
+                        if pk == "interface" || pk == "trait" || pk == "protocol" {
+                            iface_cands.push(par)
+                        } else if pk == "class" || pk == "struct" {
+                            let poes = g.out_adj[par]
+                            for pei in 0..poes.len() {
+                                let pe = g.data.edges[poes[pei]]
+                                if pe.kind_code == 4u8 || pe.kind_code == 5u8 {
+                                    let b_idx = pe.dst_idx.to_u64()
+                                    if b_idx < g.data.nodes.len() {
+                                        let bk = g.data.nodes[b_idx].kind
+                                        if bk == "interface" || bk == "trait" || bk == "protocol" {
+                                            iface_cands.push(b_idx)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ii in 0..iface_cands.len() {
+            let i_idx = iface_cands[ii]
+            if seen_ifaces.contains(i_idx) { continue }
+            seen_ifaces.insert(i_idx)
+            let subs = traverse_bfs_filtered(g, i_idx, "incoming", 1u32, ["implements", "extends"], [], 64u64)
+            let uniq_subs: Vec<str> = []
+            let seen_sn: Set<str> = Set.new()
+            for si in 0..subs.len() {
+                if !seen_sn.contains(subs[si].id) {
+                    seen_sn.insert(subs[si].id.clone())
+                    uniq_subs.push(subs[si].name.clone())
+                }
+            }
+            if uniq_subs.len() >= 5u64 {
+                let ind = g.data.nodes[i_idx]
+                let sample: Vec<str> = if uniq_subs.len() > 5u64 { uniq_subs.slice(0u64, 5u64) } else { uniq_subs.clone() }
+                iface_dispatches.push(ExploreIfaceDispatch {
+                    iface_name: ind.name.clone(), file_path: ind.file_path.clone(),
+                    line: ind.start_line, impl_count: uniq_subs.len(), sample_impls: sample,
+                })
+            }
+        }
+    }
+
+    // 7. Blast radius (#1475: direct tests vs transitive caller tests vs bounded 3-hop untested claim; omit leaves)
+    let blast_entries: Vec<ExploreBlastEntry> = []
+    let blast_seen: Set<u64> = Set.new()
+    let blast_src: Vec<u64> = if !exact_matched_idxs.is_empty() { exact_matched_idxs.clone() } else { all_matched_idxs.clone() }
+    for bi in 0..blast_src.len() {
+        if blast_entries.len() >= 5u64 { break }
+        let idx = blast_src[bi]
+        if blast_seen.contains(idx) { continue }
+        blast_seen.insert(idx)
+        let nd = g.data.nodes[idx]
+        if nd.kind == "file" || nd.kind == "import" || is_test_path(nd.file_path) { continue }
+        let hops3 = traverse_bfs(g, idx, "incoming", 3u32, true, 200u64)
+        let uniq_deps: Set<str> = Set.new()
+        let callers_sample: Vec<str> = []
+        let seen_caller: Set<str> = Set.new()
+        let direct_tests: Vec<str> = []
+        let direct_test_set: Set<str> = Set.new()
+        let trans_tests: Vec<str> = []
+        let trans_test_set: Set<str> = Set.new()
+        for hi in 0..hops3.len() {
+            let hp = hops3[hi]
+            if hp.id == nd.id { continue }
+            if hp.kind == "file" && is_test_path(hp.file_path) {
+                if hp.depth == 1u32 {
+                    if !direct_test_set.contains(hp.file_path) {
+                        direct_test_set.insert(hp.file_path.clone())
+                        direct_tests.push(hp.file_path.clone())
+                    }
+                } else {
+                    if !direct_test_set.contains(hp.file_path) && !trans_test_set.contains(hp.file_path) {
+                        trans_test_set.insert(hp.file_path.clone())
+                        trans_tests.push(hp.file_path.clone())
+                    }
+                }
+                continue
+            }
+            if hp.kind == "file" { continue }
+            uniq_deps.insert(hp.id.clone())
+            if is_test_path(hp.file_path) {
+                if hp.depth == 1u32 {
+                    if !direct_test_set.contains(hp.file_path) {
+                        direct_test_set.insert(hp.file_path.clone())
+                        direct_tests.push(hp.file_path.clone())
+                    }
+                } else {
+                    if !direct_test_set.contains(hp.file_path) && !trans_test_set.contains(hp.file_path) {
+                        trans_test_set.insert(hp.file_path.clone())
+                        trans_tests.push(hp.file_path.clone())
+                    }
+                }
+            } else if hp.depth == 1u32 && callers_sample.len() < 4u64 && !seen_caller.contains(hp.id) {
+                seen_caller.insert(hp.id.clone())
+                callers_sample.push("${hp.name} in ${hp.file_path}:${hp.edge_line}")
+            }
+        }
+        // Filter out any test file that appeared in both direct & transitive
+        let clean_trans: Vec<str> = []
+        for ti in 0..trans_tests.len() {
+            if !direct_test_set.contains(trans_tests[ti]) { clean_trans.push(trans_tests[ti].clone()) }
+        }
+        if uniq_deps.is_empty() && direct_tests.is_empty() { continue } // Omit leaf with 0 dependents
+        direct_tests.sort()
+        clean_trans.sort()
+        blast_entries.push(ExploreBlastEntry {
+            sym_name: nd.name.clone(), file_path: nd.file_path.clone(), line: nd.start_line,
+            dep_count: uniq_deps.len(), callers_sample, direct_tests, transitive_tests: clean_trans,
+        })
+    }
+
+    // 8. Adaptive sizing plan per kept file (`adaptive-explore-sizing.test.ts`!)
+    let has_spine = !on_spine_nodes.is_empty()
+    let plans: Vec<ExploreFilePlan> = []
+    for fi in 0..kept_files.len() {
+        let fp = kept_files[fi]
+        let file_nodes: Vec<GraphNode> = []
+        let file_node_idxs: Vec<u64> = []
+        if g.file_to_range.lookup(fp) is .Some((_, fn0, fn1)) {
+            for ni in fn0..fn1 {
+                let idx = ni.to_u64()
+                if idx < g.data.nodes.len() {
+                    let nd = g.data.nodes[idx]
+                    if nd.kind != "file" && nd.kind != "import" {
+                        file_nodes.push(nd.clone())
+                        file_node_idxs.push(idx)
+                    }
+                }
+            }
+        }
+        if file_nodes.is_empty() {
+            if file_matched_idxs.lookup(fp) is .Some(idxs) {
+                for k in 0..idxs.len() {
+                    file_nodes.push(g.data.nodes[idxs[k]].clone())
+                    file_node_idxs.push(idxs[k])
+                }
+            }
+        }
+
+        let mode: u8 = 3u8
+        let keep_classes: Set<str> = Set.new()
+
+        if is_config_leaf_node("constant", detect_language(fp)) {
+            mode = 0u8
+        } else {
+            // Check base + >=3 subclasses in same file (`codec.ts` -> focused mode)
+            let local_cls_idxs: Vec<u64> = []
+            let local_cls_set: Set<u64> = Set.new()
+            for ni in 0..file_node_idxs.len() {
+                let idx = file_node_idxs[ni]
+                let k = g.data.nodes[idx].kind
+                if k == "class" || k == "struct" {
+                    local_cls_idxs.push(idx)
+                    local_cls_set.insert(idx)
+                }
+            }
+            let is_focused_family = false
+            for ci in 0..local_cls_idxs.len() {
+                let b_idx = local_cls_idxs[ci]
+                let b_nd = g.data.nodes[b_idx]
+                let local_sub_cnt: u64 = 0u64
+                let unqueried_sub = false
+                let ies = g.in_adj[b_idx]
+                for ei in 0..ies.len() {
+                    let e = g.data.edges[ies[ei]]
+                    if e.kind_code == 4u8 || e.kind_code == 5u8 { // extends / implements
+                        let s_idx = e.src_idx.to_u64()
+                        if local_cls_set.contains(s_idx) {
+                            local_sub_cnt += 1u64
+                            let sn = g.data.nodes[s_idx].name
+                            if queried_class_names.contains(sn) {
+                                keep_classes.insert(sn.clone())
+                            } else {
+                                unqueried_sub = true
+                            }
+                        }
+                    }
+                }
+                if local_sub_cnt >= 3u64 && unqueried_sub {
+                    is_focused_family = true
+                    keep_classes.insert(b_nd.name.clone())
+                }
+            }
+
+            if is_focused_family {
+                mode = 2u8
+            } else if has_spine && !on_spine_files.contains(fp) {
+                // Check off-spine polymorphic sibling (>= 3 subtypes of same base/interface)
+                let is_poly_sibling = false
+                for ci in 0..local_cls_idxs.len() {
+                    let c_idx = local_cls_idxs[ci]
+                    let oes = g.out_adj[c_idx]
+                    for ei in 0..oes.len() {
+                        let e = g.data.edges[oes[ei]]
+                        if e.kind_code == 4u8 || e.kind_code == 5u8 {
+                            let base_idx = e.dst_idx.to_u64()
+                            if base_idx < g.data.nodes.len() {
+                                let subs = traverse_bfs_filtered(g, base_idx, "incoming", 1u32, ["implements", "extends"], [], 32u64)
+                                let uniq_s: Set<str> = Set.new()
+                                for si in 0..subs.len() { uniq_s.insert(subs[si].id.clone()) }
+                                if uniq_s.len() >= 3u64 {
+                                    is_poly_sibling = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if is_poly_sibling { break }
+                }
+
+                // Check named-callable spare: a queried callable name unique across the entire graph spares the file!
+                let spared = false
+                if is_poly_sibling {
+                    for ni in 0..file_nodes.len() {
+                        let nd = file_nodes[ni]
+                        if nd.kind == "function" || nd.kind == "method" {
+                            let nl = ascii_lower(nd.name)
+                            if queried_names_low.contains(nl) {
+                                if g.name_to_bucket.lookup(nl) is .Some(bi) {
+                                    if g.name_buckets[bi].len() == 1u64 {
+                                        spared = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_poly_sibling && !spared {
+                    mode = 1u8
+                }
+            }
+        }
+
+        // Collect 1-hop callers/callees hints for checkout-free rendering
+        let callers_hint: Vec<str> = []
+        let callees_hint: Vec<str> = []
+        if g.data.root.is_empty() && !file_node_idxs.is_empty() {
+            let cs = traverse_bfs(g, file_node_idxs[0], "incoming", 1u32, true, 6u64)
+            let ces = traverse_bfs(g, file_node_idxs[0], "outgoing", 1u32, true, 6u64)
+            for ci in 0..cs.len() { callers_hint.push(cs[ci].name.clone()) }
+            for ci in 0..ces.len() { callees_hint.push(ces[ci].name.clone()) }
+        }
+        plans.push(ExploreFilePlan {
+            file_path: fp.clone(), nodes: file_nodes, mode, keep_classes, callers_hint, callees_hint,
+        })
+    }
+
+    let overload_lines: Vec<str> = []
+    if raw_toks.len() == 1u64 && exact_matched_idxs.len() >= 2u64 {
+        let ov_cap = if exact_matched_idxs.len() > 12u64 { 12u64 } else { exact_matched_idxs.len() }
+        for oi in 0..ov_cap {
+            let nd = g.data.nodes[exact_matched_idxs[oi]]
+            let own = extract_owner_part(nd.qualified_name)
+            let lbl = if !own.is_empty() { "$own.${nd.name}" } else { nd.name.clone() }
+            overload_lines.push("- `$lbl` (${nd.kind}, ${nd.file_path}:${nd.start_line})")
+        }
+    }
+
+    explore_assemble_output(g.data.root, plans, overload_lines, flow_lines, dyn_links, dyn_boundaries, iface_dispatches, blast_entries)
 }

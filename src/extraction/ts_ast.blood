@@ -34,7 +34,6 @@ pub struct GoAstSyms {
     pub f_field: u16
 }
 
-@derive(Copy)
 pub struct TsAstSyms {
     pub fn_decl: u16
     pub gen_fn_decl: u16
@@ -692,21 +691,24 @@ priv fn ast_upsert_node(
             // Upgrade kind when Tree-Sitter AST proves a more specific classification
             // and apply exact Tree-Sitter AST `end_line` / `start_col` / `end_col`!
             let ek = ex.nodes[ei].kind
-            if kind == "component" && (ek == "function" || ek == "class") {
+            if kind == "component" && (ek == "function" || ek == "class" || ek == "constant" || ek == "variable") {
                 ex.nodes[ei].kind = "component"
             } else if kind == "constant" && ek == "variable" {
                 ex.nodes[ei].kind = "constant"
             } else if kind == "method" && ek == "function" {
                 ex.nodes[ei].kind = "method"
-            } else if kind == "function" && ek == "method" && owner.is_empty() {
+            } else if kind == "function" && ek == "method" && owner.is_empty()
+                && !ex.nodes[ei].qualified_name.contains("$$anon@")
+                && ex.file.language != "kotlin" && ex.file.language != "swift" && ex.file.language != "rust"
+            {
                 ex.nodes[ei].kind = "function"
                 ex.nodes[ei].qualified_name = "${ex.file.path}::$name"
-            } else if (kind == "interface" || kind == "struct" || kind == "enum" || kind == "trait" || kind == "module" || kind == "namespace")
+            } else if ek != "property" && (kind == "interface" || kind == "struct" || kind == "enum" || kind == "trait" || kind == "module" || kind == "namespace")
                 && (ek == "class" || ek == "type_alias" || ek == "variable")
             {
                 ex.nodes[ei].kind = kind.clone()
             }
-            if !owner.is_empty() && !ex.nodes[ei].qualified_name.contains("$owner.") {
+            if !owner.is_empty() && !ex.nodes[ei].qualified_name.contains("$$anon@") && !ex.nodes[ei].qualified_name.contains("$owner.") && !ex.nodes[ei].qualified_name.contains("$owner::") {
                 ex.nodes[ei].qualified_name = "${ex.file.path}::$owner.$name"
             }
             ex.nodes[ei].end_line = el
@@ -716,7 +718,11 @@ priv fn ast_upsert_node(
         }
     }
     let rel = ex.file.path
-    let qn = if owner.is_empty() { "$rel::$name" } else { "$rel::$owner.$name" }
+    let qn = if owner.is_empty() {
+        "$rel::$name"
+    } else {
+        "$rel::$owner.$name"
+    }
     let nid = make_node_id(rel, qn)
     let new_local = ex.nodes.len().to_u32()
     let sig_end = if nd.end_byte > nd.start_byte + 140u32 { nd.start_byte + 140u32 } else { nd.end_byte }
@@ -787,7 +793,7 @@ priv fn ast_emit_route(
         ex.unresolved.push(UnresolvedRef {
             from_local: new_local,
             reference_name: handler.clone(),
-            reference_kind: 1u8,
+            reference_kind: 6u8,
             line: sl,
             col: nd.start_col.to_u16(),
         })
@@ -1302,6 +1308,18 @@ priv fn ast_emit_route(
                                                 // Keep explicit receiver prefix (`raw:prepare` or `RegistryStore:open`) so untyped external vars never misbind!
                                                 ast_var_call_init.insert(vnm.clone(), "$co_s:$pm0")
                                             }
+                                        } else if flat[co0.to_u64()].sym == s.member_expr {
+                                            let coo = ast_find_direct_field(flat, co0, s.f_object)
+                                            let cop = ast_find_direct_field(flat, co0, s.f_property)
+                                            if coo != std.u32.MAX && cop != std.u32.MAX && flat[coo.to_u64()].sym == s.this_kw {
+                                                if ast_this_types.lookup(ast_text(src, flat[cop.to_u64()])) is .Some(cty0) {
+                                                    ast_var_call_init.insert(vnm.clone(), "$cty0:$pm0")
+                                                } else {
+                                                    ast_var_call_init.insert(vnm.clone(), pm0)
+                                                }
+                                            } else {
+                                                ast_var_call_init.insert(vnm.clone(), pm0)
+                                            }
                                         } else {
                                             ast_var_call_init.insert(vnm.clone(), pm0)
                                         }
@@ -1399,7 +1417,10 @@ priv fn ast_emit_route(
                     let cf_i = ast_find_direct_field(flat, val_i, s.f_function)
                     if cf_i != std.u32.MAX {
                         let cf_txt = ast_text(src, flat[cf_i.to_u64()])
-                        if cf_txt == "memo" || cf_txt == "forwardRef" || cf_txt.ends_with(".memo") || cf_txt.ends_with(".forwardRef") || cf_txt == "connect" || cf_txt == "withTheme2" || cf_txt == "withTheme" {
+                        if cf_txt == "memo" || cf_txt == "forwardRef" || cf_txt.ends_with(".memo") || cf_txt.ends_with(".forwardRef")
+                            || cf_txt == "connect" || cf_txt == "withTheme2" || cf_txt == "withTheme"
+                            || cf_txt == "styled" || cf_txt.starts_with("styled.") || cf_txt.starts_with("styled(")
+                        {
                             is_hoc_comp = true
                         }
                     }
@@ -1656,7 +1677,10 @@ priv fn ast_emit_route(
                                 let io = ast_find_direct_field(flat, inner_fn, s.f_object)
                                 if ip != std.u32.MAX {
                                     let ip_s = ast_text(src, flat[ip.to_u64()])
-                                    if io != std.u32.MAX && flat[io.to_u64()].sym == s.ident {
+                                    if ip_s == "getState" {
+                                        // Zustand `useStore.getState().action()` -> preserve bare `action` call ref!
+                                        inner_nm = ""
+                                    } else if io != std.u32.MAX && flat[io.to_u64()].sym == s.ident {
                                         let io_s = ast_text(src, flat[io.to_u64()])
                                         if ast_var_types.lookup(io_s) is .Some(io_ty) {
                                             inner_nm = "$io_ty:$ip_s"
@@ -1666,12 +1690,27 @@ priv fn ast_emit_route(
                                             // Keep explicit receiver tag so untyped external `raw.prepare().all()` won't misbind to `SqliteAdapter.prepare()`!
                                             inner_nm = "$io_s:$ip_s"
                                         }
+                                    } else if io != std.u32.MAX && flat[io.to_u64()].sym == s.member_expr {
+                                        // `this.eng.prepareStmt(...).executeQuery()` -> resolve `this.eng` type via `ast_this_types`!
+                                        let ioo = ast_find_direct_field(flat, io, s.f_object)
+                                        let iop = ast_find_direct_field(flat, io, s.f_property)
+                                        if ioo != std.u32.MAX && iop != std.u32.MAX && flat[ioo.to_u64()].sym == s.this_kw {
+                                            if ast_this_types.lookup(ast_text(src, flat[iop.to_u64()])) is .Some(io_ty) {
+                                                inner_nm = "$io_ty:$ip_s"
+                                            } else {
+                                                inner_nm = ip_s
+                                            }
+                                        } else {
+                                            inner_nm = ip_s
+                                        }
                                     } else {
                                         inner_nm = ip_s
                                     }
                                 }
                             } else if flat[inner_fn.to_u64()].sym == s.ident {
-                                inner_nm = ast_text(src, flat[inner_fn.to_u64()])
+                                let cand_in = ast_text(src, flat[inner_fn.to_u64()])
+                                // Zustand `get().reset()` -> preserve bare `reset` call ref!
+                                if cand_in != "get" { inner_nm = cand_in }
                             }
                             if !inner_nm.is_empty() && !pnm.is_empty() {
                                 let enc = ast_owner_at(line_owner, ln_c)
@@ -1839,7 +1878,35 @@ priv fn ast_emit_route(
             if nm_i != std.u32.MAX {
                 let nm = ast_text(src, flat[nm_i.to_u64()])
                 let is_pub = nd.start_byte.to_u64() + 4u64 <= src.len() && b_starts(src, nd.start_byte.to_u64(), src.len(), b"pub ")
-                ast_upsert_node(mut ex, mut by_nl, k, nm, "", nd, is_pub, src)
+                let owner = ""
+                let eff_k = k
+                if sym == s.fn_item {
+                    let cur = nd.parent
+                    let hops: u32 = 0u32
+                    while cur != 0u32 && cur != std.u32.MAX && hops < 8u32 {
+                        let pn = flat[cur.to_u64()]
+                        if pn.sym == s.impl_item {
+                            let ty_i = ast_find_direct_field(flat, cur, s.f_type)
+                            if ty_i != std.u32.MAX {
+                                let raw_ty = ast_text(src, flat[ty_i.to_u64()])
+                                let lt_r = try { raw_ty.find("<")? } catch { std.NotFound => raw_ty.len() }
+                                let no_g = raw_ty[0..lt_r].trim().clone()
+                                let dc_r = try { no_g.rfind("::")? } catch { std.NotFound => std.u64.MAX }
+                                owner = if dc_r != std.u64.MAX && dc_r + 2u64 < no_g.len() { no_g[(dc_r + 2u64)..no_g.len()].trim().clone() } else { no_g }
+                                if !owner.is_empty() { eff_k = "method"; break }
+                            }
+                        } else if pn.sym == s.trait_item {
+                            let tr_i = ast_find_direct_field(flat, cur, s.f_name)
+                            if tr_i != std.u32.MAX {
+                                owner = ast_text(src, flat[tr_i.to_u64()])
+                                if !owner.is_empty() { eff_k = "method"; break }
+                            }
+                        }
+                        cur = pn.parent
+                        hops += 1u32
+                    }
+                }
+                ast_upsert_node(mut ex, mut by_nl, eff_k, nm, owner, nd, is_pub, src)
             }
         }
     }
@@ -1912,11 +1979,14 @@ pub fn ts_ast_augment_file(
     bank: TsGrammarBank,
     mut sc: TsWorkerScratch,
     lang: str,
-    src: [u8],
+    raw_src: [u8],
     mut ex: ExtractedFile,
 ) {
     // Skip gigantic generated files > 512 KB for AST pass (already extracted by byte scanner)
-    if src.is_empty() || src.len() > 524_288u64 { return }
+    if raw_src.is_empty() || raw_src.len() > 524_288u64 { return }
+    let norm_buf = std.bytes.Bytes.new()
+    let did_norm = normalize_source_into(raw_src, mut norm_buf)
+    let src: [u8] = if did_norm { norm_buf.view_of() } else { raw_src }
 
     sc.by_nl.clear()
     sc.seen_routes.clear()

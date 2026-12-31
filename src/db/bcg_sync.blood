@@ -70,6 +70,33 @@ pub fn sync_binary_splice_zero_decode(
     let old_n_ur = read_u32_le(d, mut px).to_u64()
     let ext6_data_off = px
 
+    // If any unresolved ref is still `pending` (#1187 interrupted run), fall back to full sweep.
+    let check_ux = ext6_data_off
+    for _ in 0..old_n_ur {
+        if check_ux + 14u64 > d.len() { break }
+        let rlen_c = peek_u16_le(d, check_ux + 4u64).to_u64()
+        let st_off = check_ux + 6u64 + rlen_c + 7u64
+        if st_off >= d.len() { break }
+        if d[st_off] == 1u8 {
+            close_mmap_ro(move mapped)
+            return .Err("fallback")
+        }
+        check_ux = st_off + 1u64
+    }
+
+    // If within bridge-synthesis budget (`<= 25k` nodes) and old snapshot carries hierarchy edges,
+    // fall back BEFORE mutating `delta_extracted`/`changed_set` so `run_sync_delta` reconciles bridges!
+    if old_nn <= 25000u64 {
+        let csr_out_edges_off_chk = h.off_csr_out + ((old_nn + 1u64) * 4u64)
+        for ei in 0..old_ne {
+            let e = peek_compact_edge(d, csr_out_edges_off_chk + (ei * 16u64))
+            if e.kind_code == 4u8 || e.kind_code == 5u8 || e.kind_code == 10u8 {
+                close_mmap_ro(move mapped)
+                return .Err("fallback")
+            }
+        }
+    }
+
     // 1. Decode ONLY `old_files` (14k–18k records, ~2ms) + prefix sums `old_file_base`!
     let old_files: Vec<FileRecord> = Vec.with_capacity<FileRecord>(old_nf)
     let old_file_base: Vec<u32> = Vec.with_capacity<u32>(old_nf)
@@ -278,10 +305,13 @@ pub fn sync_binary_splice_zero_decode(
                     let nc = ex.nodes.len().to_u32()
                     delta_file_base[di] = next_ni
                     delta_placed[di] = 1u8
+                    let mod_ms: i64 = if ex.file.mtime_ns > 0u64 { (ex.file.mtime_ns / 1_000_000u64).to_i64() } else { 0i64 }
+                    let idx_ms = current_indexed_at_ms("$root/.spannercg-blood", ex.file.mtime_ns)
                     new_files.push(FileRecord {
                         path: ex.file.path.clone(), content_hash: ex.file.content_hash.clone(),
                         language: ex.file.language.clone(), size: ex.file.size,
                         node_count: nc, scip_doc_hash: "", mtime_ns: ex.file.mtime_ns,
+                        modified_at: mod_ms, indexed_at: idx_ms,
                     })
                     for ni in 0..ex.nodes.len() { new_id_to_idx.insert(ex.nodes[ni].id.clone(), next_ni + ni.to_u32()) }
                     node_write_runs.push(NodeWriteRun { is_mmap: false, delta_idx: di, mmap_lo: 0u64, mmap_hi: 0u64, old_base: 0u32, cnt: nc })
@@ -328,10 +358,13 @@ pub fn sync_binary_splice_zero_decode(
             changed_seg_counts.push(ex.segments.len().to_u32())
             if delta_placed[di] == 0u8 {
                 delta_file_base[di] = next_ni
+                let mod_ms: i64 = if ex.file.mtime_ns > 0u64 { (ex.file.mtime_ns / 1_000_000u64).to_i64() } else { 0i64 }
+                let idx_ms = current_indexed_at_ms("$root/.spannercg-blood", ex.file.mtime_ns)
                 new_files.push(FileRecord {
                     path: ex.file.path.clone(), content_hash: ex.file.content_hash.clone(),
                     language: ex.file.language.clone(), size: ex.file.size,
                     node_count: nc, scip_doc_hash: "", mtime_ns: ex.file.mtime_ns,
+                    modified_at: mod_ms, indexed_at: idx_ms,
                 })
                 for ni in 0..ex.nodes.len() { new_id_to_idx.insert(ex.nodes[ni].id.clone(), next_ni + ni.to_u32()) }
                 node_write_runs.push(NodeWriteRun { is_mmap: false, delta_idx: di, mmap_lo: 0u64, mmap_hi: 0u64, old_base: 0u32, cnt: nc })
@@ -377,10 +410,13 @@ pub fn sync_binary_splice_zero_decode(
             let base = next_ni
             delta_file_base[di] = base
             let nc = ex.nodes.len().to_u32()
+            let mod_ms: i64 = if ex.file.mtime_ns > 0u64 { (ex.file.mtime_ns / 1_000_000u64).to_i64() } else { 0i64 }
+            let idx_ms = current_indexed_at_ms("$root/.spannercg-blood", ex.file.mtime_ns)
             new_files.push(FileRecord {
                 path: ex.file.path.clone(), content_hash: ex.file.content_hash.clone(),
                 language: ex.file.language.clone(), size: ex.file.size,
                 node_count: nc, scip_doc_hash: "", mtime_ns: ex.file.mtime_ns,
+                modified_at: mod_ms, indexed_at: idx_ms,
             })
             changed_paths_vec.push(ex.file.path.clone())
             changed_node_counts.push(nc)
@@ -628,8 +664,10 @@ pub fn sync_binary_splice_zero_decode(
     let new_edges: Vec<CompactEdge> = Vec.with_capacity<CompactEdge>(old_ne + (delta_extracted.len() * 24u64) + 64u64)
     let seen_edges: Set<(u64, u64)> = Set.with_capacity<(u64, u64)>((delta_extracted.len() * 48u64) + 64u64)
     let heur_edges_cnt: u32 = 0u32
+    let saw_hierarchy_edge = false
     for ei in 0..old_ne {
         let e = peek_compact_edge(d, csr_out_edges_off + (ei * 16u64))
+        if e.kind_code == 4u8 || e.kind_code == 5u8 || e.kind_code == 10u8 { saw_hierarchy_edge = true }
         let s_old = e.src_idx.to_u64()
         let d_old = e.dst_idx.to_u64()
         if s_old >= old_nn || d_old >= old_nn { continue }
@@ -810,6 +848,7 @@ pub fn sync_binary_splice_zero_decode(
                 }
             }
             if target_idx != std.u32.MAX && (target_idx != src_g || allow_self) {
+                if r.reference_kind == 4u8 || r.reference_kind == 5u8 || r.reference_kind == 10u8 { saw_hierarchy_edge = true }
                 let e = CompactEdge {
                     src_idx: src_g, dst_idx: target_idx,
                     line: r.line.to_i32(), col: r.col, kind_code: r.reference_kind, prov_code: 2u8,
@@ -821,6 +860,13 @@ pub fn sync_binary_splice_zero_decode(
             }
         }
         delta_edge_counts.push(added_for_file)
+    }
+
+    // If the graph is within bridge-synthesis budget (`<= 25k` nodes) and carries inheritance/interface
+    // edges, fall back to full `run_sync_delta` so `synthesize_graph_callback_edges` reconciles bridges!
+    if saw_hierarchy_edge && new_nn <= 25000u64 {
+        close_mmap_ro(move mapped)
+        return .Err("fallback")
     }
 
     // 6. Zero-Decode Raw-Byte `EXT6` Stream + `#1240` Retry Queue!
@@ -1092,7 +1138,11 @@ pub fn sync_binary_splice_zero_decode(
             let kcode = node_kind_code(nd.kind)
             let (o_lo, o_hi) = if kcode != 0u8 && nd.kind != "route" { owner_slice_bounds(nd.qualified_name, nd.name) } else { (0u64, 0u64) }
             let has_owner = o_hi > o_lo
-            let has_ext = nd.is_static || nd.is_abstract
+            let has_custom_qn = kcode != 0u8 && !nd.qualified_name.is_empty()
+                && !(nd.qualified_name.starts_with("${nd.file_path}::")
+                    && ((has_owner && nd.qualified_name.len() == nd.file_path.len() + 2u64 + (o_hi - o_lo) + 1u64 + nd.name.len() && nd.qualified_name.ends_with(".${nd.name}"))
+                        || (!has_owner && nd.qualified_name == "${nd.file_path}::${nd.name}")))
+            let has_ext = nd.is_static || nd.is_abstract || has_custom_qn
                 || (!nd.visibility.is_empty() && nd.visibility != (if nd.is_exported { "public" } else { "private" }))
                 || !nd.type_parameters.is_empty() || !nd.decorators.is_empty()
             let flags: u8 = (if nd.is_exported { 1u8 } else { 0u8 })
@@ -1124,12 +1174,15 @@ pub fn sync_binary_splice_zero_decode(
             }
             if !nd.return_type.is_empty() { push_u16_str(mut dcb, nd.return_type) }
             if has_ext {
-                let eflags: u8 = (if nd.is_static { 1u8 } else { 0u8 }) | (if nd.is_abstract { 2u8 } else { 0u8 })
+                let eflags: u8 = (if nd.is_static { 1u8 } else { 0u8 })
+                    | (if nd.is_abstract { 2u8 } else { 0u8 })
+                    | (if has_custom_qn { 4u8 } else { 0u8 })
                 dcb.push_byte(eflags)
                 push_u16_str(mut dcb, nd.visibility)
                 push_u16_str(mut dcb, nd.type_parameters)
                 let dj = if nd.decorators.is_empty() { "" } else { std.text.join(nd.decorators, "\n") }
                 push_u16_str(mut dcb, dj)
+                if has_custom_qn { push_u16_str(mut dcb, nd.qualified_name) }
             }
             let ni32 = base + ni.to_u32()
             delta_syms.push(SymIdxEntry { lower_hash: fnv1a_lower_str(nd.name), node_idx: ni32 })

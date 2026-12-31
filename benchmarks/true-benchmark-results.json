@@ -16,12 +16,12 @@
     "spannercg_orig_heuristic": {
       "t1_index": {
         "orig_rust_kernel": {
-          "median_s": 4.849,
-          "min_s": 4.615,
-          "max_s": 5.083,
-          "median_rss_mb": 1331.53,
+          "median_s": 5.032,
+          "min_s": 4.813,
+          "max_s": 5.251,
+          "median_rss_mb": 1443.12,
           "disk_mb": 54.47,
-          "files_per_sec": 112.6,
+          "files_per_sec": 108.5,
           "stats": {
             "files": 546,
             "nodes": 11074,
@@ -67,79 +67,83 @@
           }
         },
         "blood_bcg": {
-          "median_s": 0.204,
-          "min_s": 0.173,
-          "max_s": 0.236,
-          "median_rss_mb": 174.955,
-          "disk_mb": 4.44,
-          "files_per_sec": 2529.4,
+          "median_s": 0.578,
+          "min_s": 0.57,
+          "max_s": 0.587,
+          "median_rss_mb": 229.235,
+          "disk_mb": 4.85,
+          "files_per_sec": 958.5,
           "stats": {
-            "files": 516,
-            "nodes": 13256,
-            "edges": 48959,
+            "files": 554,
+            "nodes": 13685,
+            "edges": 53661,
             "scip_covered": 0,
             "scip_edges": 0,
-            "heuristic_edges": 34817
+            "heuristic_edges": 38333
           }
         },
         "blood_sqlite": {
-          "median_s": 0.175,
-          "min_s": 0.169,
-          "max_s": 0.181,
-          "median_rss_mb": 173.365,
-          "disk_mb": 17.53,
-          "files_per_sec": 2948.6,
+          "median_s": 0.639,
+          "min_s": 0.591,
+          "max_s": 0.687,
+          "median_rss_mb": 229.15,
+          "disk_mb": 19.05,
+          "files_per_sec": 867.0,
           "stats": {
-            "files": 516,
-            "nodes": 13248,
-            "edges": 48959,
+            "files": 554,
+            "nodes": 13667,
+            "edges": 53661,
             "scip_defs": 0,
             "scip_ext_refs": 0,
             "unresolved_refs": null,
             "nodes_by_kind": {
-              "function": 3513,
-              "method": 2603,
-              "import": 2364,
-              "property": 2161,
-              "constant": 1169,
-              "file": 516,
-              "interface": 303,
-              "variable": 160,
-              "class": 124,
-              "struct": 109,
-              "type_alias": 79,
-              "field": 67,
-              "route": 32,
-              "module": 31,
-              "enum": 17
+              "function": 3171,
+              "import": 2584,
+              "method": 2450,
+              "property": 2291,
+              "constant": 1175,
+              "file": 554,
+              "variable": 371,
+              "interface": 314,
+              "class": 259,
+              "struct": 129,
+              "type_alias": 102,
+              "field": 73,
+              "enum_member": 72,
+              "enum": 40,
+              "module": 35,
+              "component": 14,
+              "route": 12,
+              "namespace": 11,
+              "trait": 10
             },
             "edges_by_prov": {
-              "heuristic": 34817,
-              "tree-sitter": 14142
+              "heuristic": 38333,
+              "tree-sitter": 15328
             },
             "edges_by_kind": {
-              "calls": 20710,
-              "references": 13140,
-              "contains": 12740,
-              "imports": 1402,
-              "instantiates": 794,
-              "overrides": 101,
-              "decorates": 44,
-              "implements": 17,
-              "extends": 11
+              "calls": 20542,
+              "references": 15242,
+              "contains": 13084,
+              "imports": 3878,
+              "instantiates": 842,
+              "extends": 38,
+              "implements": 25,
+              "overrides": 9,
+              "decorates": 1
             }
           }
         }
       },
       "t4_accuracy": {
         "orig_core_decls": 5431,
-        "blood_core_decls": 5975,
-        "core_overlap": 4528,
-        "core_decl_recall_pct": 83.4,
-        "core_decl_precision_pct": 75.8,
+        "blood_core_decls": 6219,
+        "core_overlap": 5109,
+        "core_decl_recall_pct": 94.1,
+        "core_decl_precision_pct": 82.2,
         "golden_symbols_tested": 25,
         "golden_symbol_found_pct": 100.0,
-        "golden_caller_file_recall_pct": 84.3,
+        "golden_caller_file_recall_pct": 82.1,
         "orig_nodes_by_kind": {
           "class": 242,
           "component": 4,
@@ -162,33 +166,37 @@
           "variable": 373
         },
         "blood_nodes_by_kind": {
-          "class": 124,
-          "constant": 1169,
-          "enum": 17,
-          "field": 67,
-          "file": 516,
-          "function": 3513,
-          "import": 2364,
-          "interface": 303,
-          "method": 2603,
-          "module": 31,
-          "property": 2161,
-          "route": 32,
-          "struct": 109,
-          "type_alias": 79,
-          "variable": 160
+          "class": 259,
+          "component": 14,
+          "constant": 1175,
+          "enum": 40,
+          "enum_member": 72,
+          "field": 73,
+          "file": 554,
+          "function": 3171,
+          "import": 2584,
+          "interface": 314,
+          "method": 2450,
+          "module": 35,
+          "namespace": 11,
+          "property": 2291,
+          "route": 12,
+          "struct": 129,
+          "trait": 10,
+          "type_alias": 102,
+          "variable": 371
         }
       }
     },
     "spannercg_orig_scip": {
       "t1_index": {
         "orig_rust_kernel": {
-          "median_s": 4.978,
-          "min_s": 4.787,
-          "max_s": 5.17,
-          "median_rss_mb": 1284.565,
+          "median_s": 4.523,
+          "min_s": 4.421,
+          "max_s": 4.624,
+          "median_rss_mb": 1261.645,
           "disk_mb": 50.85,
-          "files_per_sec": 109.7,
+          "files_per_sec": 120.7,
           "stats": {
             "files": 546,
             "nodes": 11074,
@@ -235,80 +243,84 @@
           }
         },
         "blood_bcg": {
-          "median_s": 0.264,
-          "min_s": 0.258,
-          "max_s": 0.271,
-          "median_rss_mb": 175.52,
-          "disk_mb": 9.3,
-          "files_per_sec": 1954.5,
+          "median_s": 0.663,
+          "min_s": 0.659,
+          "max_s": 0.667,
+          "median_rss_mb": 244.245,
+          "disk_mb": 9.68,
+          "files_per_sec": 835.6,
           "stats": {
-            "files": 516,
-            "nodes": 14154,
-            "edges": 66938,
+            "files": 554,
+            "nodes": 14513,
+            "edges": 69906,
             "scip_covered": 218,
-            "scip_edges": 33558,
-            "heuristic_edges": 18340
+            "scip_edges": 33634,
+            "heuristic_edges": 20116
           }
         },
         "blood_sqlite": {
-          "median_s": 0.289,
-          "min_s": 0.264,
-          "max_s": 0.314,
-          "median_rss_mb": 174.155,
-          "disk_mb": 31.06,
-          "files_per_sec": 1785.5,
+          "median_s": 0.607,
+          "min_s": 0.585,
+          "max_s": 0.629,
+          "median_rss_mb": 242.03,
+          "disk_mb": 32.32,
+          "files_per_sec": 912.7,
           "stats": {
-            "files": 516,
-            "nodes": 14146,
-            "edges": 66938,
-            "scip_defs": 6060,
-            "scip_ext_refs": 25411,
+            "files": 554,
+            "nodes": 14495,
+            "edges": 69906,
+            "scip_defs": 6090,
+            "scip_ext_refs": 25396,
             "unresolved_refs": null,
             "nodes_by_kind": {
-              "function": 3513,
-              "property": 2976,
-              "method": 2686,
-              "import": 2364,
-              "constant": 1169,
-              "file": 516,
-              "interface": 303,
-              "variable": 160,
-              "class": 124,
-              "struct": 109,
-              "type_alias": 79,
-              "field": 67,
-              "route": 32,
-              "module": 31,
-              "enum": 17
+              "function": 3171,
+              "property": 3039,
+              "import": 2584,
+              "method": 2530,
+              "constant": 1175,
+              "file": 554,
+              "variable": 371,
+              "interface": 314,
+              "class": 259,
+              "struct": 129,
+              "type_alias": 102,
+              "field": 73,
+              "enum_member": 72,
+              "enum": 40,
+              "module": 35,
+              "component": 14,
+              "route": 12,
+              "namespace": 11,
+              "trait": 10
             },
             "edges_by_prov": {
-              "heuristic": 18340,
-              "scip": 33558,
-              "tree-sitter": 15040
+              "heuristic": 20116,
+              "scip": 33634,
+              "tree-sitter": 16156
             },
             "edges_by_kind": {
-              "references": 27975,
-              "calls": 22966,
-              "contains": 13638,
-              "imports": 1402,
-              "instantiates": 763,
-              "overrides": 105,
-              "decorates": 39,
-              "extends": 35,
-              "implements": 15
+              "references": 29303,
+              "calls": 23001,
+              "contains": 13912,
+              "imports": 2720,
+              "instantiates": 807,
+              "overrides": 79,
+              "extends": 60,
+              "implements": 23,
+              "decorates": 1
             }
           }
         }
       },
       "t4_accuracy": {
         "orig_core_decls": 5431,
-        "blood_core_decls": 6055,
-        "core_overlap": 4528,
-        "core_decl_recall_pct": 83.4,
-        "core_decl_precision_pct": 74.8,
+        "blood_core_decls": 6296,
+        "core_overlap": 5109,
+        "core_decl_recall_pct": 94.1,
+        "core_decl_precision_pct": 81.1,
         "golden_symbols_tested": 25,
         "golden_symbol_found_pct": 100.0,
-        "golden_caller_file_recall_pct": 90.5,
+        "golden_caller_file_recall_pct": 88.2,
         "orig_nodes_by_kind": {
           "class": 242,
           "component": 4,
@@ -331,21 +343,25 @@
           "variable": 373
         },
         "blood_nodes_by_kind": {
-          "class": 124,
-          "constant": 1169,
-          "enum": 17,
-          "field": 67,
-          "file": 516,
-          "function": 3513,
-          "import": 2364,
-          "interface": 303,
-          "method": 2686,
-          "module": 31,
-          "property": 2976,
-          "route": 32,
-          "struct": 109,
-          "type_alias": 79,
-          "variable": 160
+          "class": 259,
+          "component": 14,
+          "constant": 1175,
+          "enum": 40,
+          "enum_member": 72,
+          "field": 73,
+          "file": 554,
+          "function": 3171,
+          "import": 2584,
+          "interface": 314,
+          "method": 2530,
+          "module": 35,
+          "namespace": 11,
+          "property": 3039,
+          "route": 12,
+          "struct": 129,
+          "trait": 10,
+          "type_alias": 102,
+          "variable": 371
         }
       },
       "t4b_scip_oracle": {
@@ -361,13 +377,13 @@
           "predicted": 2063
         },
         "blood_heuristic": {
-          "precision_pct": 96.53,
-          "recall_pct": 96.17,
-          "f1_pct": 96.35,
-          "tp": 2282,
-          "fp": 82,
-          "fn": 91,
-          "predicted": 2364
+          "precision_pct": 96.28,
+          "recall_pct": 96.0,
+          "f1_pct": 96.14,
+          "tp": 2278,
+          "fp": 88,
+          "fn": 95,
+          "predicted": 2366
         },
         "orig_with_scip": {
           "precision_pct": 100.0,
@@ -379,25 +395,25 @@
           "predicted": 1779
         },
         "blood_with_scip": {
-          "precision_pct": 99.57,
+          "precision_pct": 97.56,
           "recall_pct": 97.56,
-          "f1_pct": 98.55,
+          "f1_pct": 97.56,
           "tp": 2315,
-          "fp": 10,
+          "fp": 58,
           "fn": 58,
-          "predicted": 2325
+          "predicted": 2373
         }
       }
     },
     "kubernetes": {
       "t1_index": {
         "orig_rust_kernel": {
-          "median_s": 85.77,
-          "min_s": 82.934,
-          "max_s": 88.606,
-          "median_rss_mb": 5878.765,
+          "median_s": 87.742,
+          "min_s": 85.487,
+          "max_s": 89.996,
+          "median_rss_mb": 6023.385,
           "disk_mb": 1078.85,
-          "files_per_sec": 240.9,
+          "files_per_sec": 235.5,
           "stats": {
             "files": 20663,
             "nodes": 277279,
@@ -434,217 +450,217 @@
           }
         },
         "blood_bcg": {
-          "median_s": 2.13,
-          "min_s": 2.078,
-          "max_s": 2.182,
-          "median_rss_mb": 876.495,
-          "disk_mb": 96.68,
-          "files_per_sec": 6589.7,
+          "median_s": 2.984,
+          "min_s": 2.964,
+          "max_s": 3.005,
+          "median_rss_mb": 1240.86,
+          "disk_mb": 156.22,
+          "files_per_sec": 6964.8,
           "stats": {
-            "files": 14036,
-            "nodes": 342308,
-            "edges": 1894017,
+            "files": 20783,
+            "nodes": 547130,
+            "edges": 1872041,
             "scip_covered": 0,
             "scip_edges": 0,
-            "heuristic_edges": 1505001
+            "heuristic_edges": 1263627
           }
         },
         "blood_sqlite": {
-          "median_s": 7.8,
-          "min_s": 6.681,
-          "max_s": 8.919,
-          "median_rss_mb": 1427.635,
-          "disk_mb": 581.72,
-          "files_per_sec": 1799.5,
+          "median_s": 3.607,
+          "min_s": 3.607,
+          "max_s": 3.607,
+          "median_rss_mb": 2112.86,
+          "disk_mb": 776.89,
+          "files_per_sec": 5761.9,
           "stats": {
-            "files": 14036,
-            "nodes": 342308,
-            "edges": 1894017,
+            "files": 20783,
+            "nodes": 547130,
+            "edges": 1872041,
             "scip_defs": 0,
             "scip_ext_refs": 0,
             "unresolved_refs": null,
             "nodes_by_kind": {
-              "import": 99317,
-              "method": 68249,
-              "function": 58417,
-              "property": 45947,
-              "variable": 23236,
-              "struct": 14883,
-              "file": 14036,
-              "constant": 10872,
-              "type_alias": 3721,
+              "constant": 220296,
+              "import": 99440,
+              "method": 68314,
+              "function": 58491,
+              "property": 45970,
+              "file": 20783,
+              "struct": 14888,
+              "variable": 11726,
+              "type_alias": 3723,
               "interface": 3262,
-              "route": 340,
+              "route": 209,
               "enum": 24,
               "class": 4
             },
             "edges_by_prov": {
-              "heuristic": 1505001,
-              "tree-sitter": 389016
+              "heuristic": 1263627,
+              "tree-sitter": 608414
             },
             "edges_by_kind": {
-              "references": 685079,
-              "calls": 590577,
-              "contains": 328272,
-              "instantiates": 212431,
-              "imports": 60744,
-              "implements": 12390,
-              "extends": 4524
+              "references": 560392,
+              "contains": 546125,
+              "calls": 473157,
+              "instantiates": 213265,
+              "imports": 60879,
+              "implements": 13679,
+              "extends": 4544
             }
           }
         }
       },
       "t2_sync": {
         "orig_rust_kernel": {
-          "noop_median_ms": 1608.045,
-          "noop_rss_mb": 217.895,
-          "line_shift_median_ms": 3623.87,
-          "line_shift_rss_mb": 520.865,
-          "edit_plus_new_median_ms": 10798.41,
-          "edit_plus_new_rss_mb": 1478.885
+          "noop_median_ms": 1767.405,
+          "noop_rss_mb": 218.315,
+          "line_shift_median_ms": 3738.135,
+          "line_shift_rss_mb": 518.06,
+          "edit_plus_new_median_ms": 11140.84,
+          "edit_plus_new_rss_mb": 1478.91
         },
         "blood_bcg": {
-          "noop_median_ms": 122.105,
-          "noop_rss_mb": 22.775,
-          "line_shift_median_ms": 541.91,
-          "line_shift_rss_mb": 222.63,
-          "edit_plus_new_median_ms": 601.925,
-          "edit_plus_new_rss_mb": 224.86
+          "noop_median_ms": 126.72,
+          "noop_rss_mb": 39.365,
+          "line_shift_median_ms": 1051.97,
+          "line_shift_rss_mb": 276.785,
+          "edit_plus_new_median_ms": 1013.865,
+          "edit_plus_new_rss_mb": 275.06
         },
         "blood_sqlite": {
-          "noop_median_ms": 118.505,
-          "noop_rss_mb": 22.5,
-          "line_shift_median_ms": 1858.85,
-          "line_shift_rss_mb": 495.34,
-          "edit_plus_new_median_ms": 1047.485,
-          "edit_plus_new_rss_mb": 493.795
+          "noop_median_ms": 127.52,
+          "noop_rss_mb": 39.4,
+          "line_shift_median_ms": 2706.805,
+          "line_shift_rss_mb": 800.57,
+          "edit_plus_new_median_ms": 1668.75,
+          "edit_plus_new_rss_mb": 795.72
         }
       },
       "t3a_cold_cli": {
         "query": {
-          "orig_p50_ms": 649.98,
-          "orig_p95_ms": 700.04,
-          "orig_rss_mb": 353.34,
-          "blood_p50_ms": 3.635,
-          "blood_p95_ms": 8.96,
-          "blood_rss_mb": 7.0,
-          "speedup_p50_x": 178.8
+          "orig_p50_ms": 673.77,
+          "orig_p95_ms": 755.65,
+          "orig_rss_mb": 353.78,
+          "blood_p50_ms": 4.05,
+          "blood_p95_ms": 4.68,
+          "blood_rss_mb": 6.91,
+          "speedup_p50_x": 166.4
         },
         "callers": {
-          "orig_p50_ms": 740.44,
-          "orig_p95_ms": 862.15,
-          "orig_rss_mb": 368.14,
-          "blood_p50_ms": 4.09,
-          "blood_p95_ms": 9.84,
-          "blood_rss_mb": 7.2,
-          "speedup_p50_x": 181.0
+          "orig_p50_ms": 757.725,
+          "orig_p95_ms": 929.86,
+          "orig_rss_mb": 367.625,
+          "blood_p50_ms": 4.48,
+          "blood_p95_ms": 13.37,
+          "blood_rss_mb": 11.03,
+          "speedup_p50_x": 169.1
         },
         "impact_d2": {
-          "orig_p50_ms": 809.935,
-          "orig_p95_ms": 2098.23,
-          "orig_rss_mb": 397.42,
-          "blood_p50_ms": 4.675,
-          "blood_p95_ms": 11.73,
-          "blood_rss_mb": 12.325,
-          "speedup_p50_x": 173.2
+          "orig_p50_ms": 864.895,
+          "orig_p95_ms": 2236.77,
+          "orig_rss_mb": 397.465,
+          "blood_p50_ms": 5.47,
+          "blood_p95_ms": 10.7,
+          "blood_rss_mb": 12.6,
+          "speedup_p50_x": 158.1
         },
         "explore": {
-          "orig_p50_ms": 2926.31,
-          "orig_p95_ms": 3422.16,
-          "orig_rss_mb": 483.345,
-          "blood_p50_ms": 4.865,
-          "blood_p95_ms": 11.44,
-          "blood_rss_mb": 10.065,
-          "speedup_p50_x": 601.5
+          "orig_p50_ms": 2996.105,
+          "orig_p95_ms": 3892.34,
+          "orig_rss_mb": 484.795,
+          "blood_p50_ms": 7.61,
+          "blood_p95_ms": 10.6,
+          "blood_rss_mb": 28.62,
+          "speedup_p50_x": 393.7
         }
       },
       "t3b_warm_mcp": {
         "orig_mcp": {
-          "init_ms": 394.28,
+          "init_ms": 411.14,
           "total_calls": 126,
           "ok_calls": 126,
-          "total_s": 57.974,
-          "calls_per_sec": 2.2,
-          "p50_ms": 53.218,
-          "p95_ms": 2077.534,
-          "p99_ms": 2492.756,
-          "steady_rss_mb": 56.62,
-          "steady_rss_anon_mb": 12.41,
-          "steady_rss_file_mb": 44.21,
+          "total_s": 59.991,
+          "calls_per_sec": 2.1,
+          "p50_ms": 56.061,
+          "p95_ms": 2211.596,
+          "p99_ms": 2590.678,
+          "steady_rss_mb": 57.28,
+          "steady_rss_anon_mb": 11.9,
+          "steady_rss_file_mb": 45.38,
           "per_tool": {
             "spannercg_search": {
-              "p50_ms": 37.804,
-              "p95_ms": 51.27,
+              "p50_ms": 38.25,
+              "p95_ms": 56.452,
               "n": 25
             },
             "spannercg_node": {
-              "p50_ms": 18.718,
-              "p95_ms": 136.644,
+              "p50_ms": 20.117,
+              "p95_ms": 130.109,
               "n": 25
             },
             "spannercg_callers": {
-              "p50_ms": 52.826,
-              "p95_ms": 163.334,
+              "p50_ms": 55.086,
+              "p95_ms": 169.166,
               "n": 25
             },
             "spannercg_impact": {
-              "p50_ms": 74.762,
-              "p95_ms": 719.811,
+              "p50_ms": 78.766,
+              "p95_ms": 685.297,
               "n": 25
             },
             "spannercg_explore": {
-              "p50_ms": 1934.585,
-              "p95_ms": 2492.756,
+              "p50_ms": 2045.708,
+              "p95_ms": 2590.678,
               "n": 25
             },
             "spannercg_status": {
-              "p50_ms": 88.227,
-              "p95_ms": 88.227,
+              "p50_ms": 78.511,
+              "p95_ms": 78.511,
               "n": 1
             }
           }
         },
         "blood_mcp": {
-          "init_ms": 0.82,
+          "init_ms": 0.54,
           "total_calls": 126,
           "ok_calls": 126,
-          "total_s": 0.044,
-          "calls_per_sec": 2895.1,
-          "p50_ms": 0.14,
-          "p95_ms": 0.939,
-          "p99_ms": 3.048,
-          "steady_rss_mb": 82.62,
-          "steady_rss_anon_mb": 1.7,
-          "steady_rss_file_mb": 80.93,
+          "total_s": 0.055,
+          "calls_per_sec": 2282.1,
+          "p50_ms": 0.239,
+          "p95_ms": 1.329,
+          "p99_ms": 3.324,
+          "steady_rss_mb": 94.2,
+          "steady_rss_anon_mb": 1.77,
+          "steady_rss_file_mb": 92.43,
           "per_tool": {
             "spannercg_search": {
-              "p50_ms": 0.101,
-              "p95_ms": 0.663,
+              "p50_ms": 0.154,
+              "p95_ms": 0.25,
               "n": 25
             },
             "spannercg_node": {
-              "p50_ms": 0.11,
-              "p95_ms": 0.806,
+              "p50_ms": 0.622,
+              "p95_ms": 2.48,
               "n": 25
             },
             "spannercg_callers": {
-              "p50_ms": 0.125,
-              "p95_ms": 0.661,
+              "p50_ms": 0.256,
+              "p95_ms": 1.232,
               "n": 25
             },
             "spannercg_impact": {
-              "p50_ms": 0.384,
-              "p95_ms": 0.805,
+              "p50_ms": 0.249,
+              "p95_ms": 0.855,
               "n": 25
             },
             "spannercg_explore": {
-              "p50_ms": 0.209,
-              "p95_ms": 1.194,
+              "p50_ms": 0.236,
+              "p95_ms": 1.178,
               "n": 25
             },
             "spannercg_status": {
-              "p50_ms": 0.03,
-              "p95_ms": 0.03,
+              "p50_ms": 0.065,
+              "p95_ms": 0.065,
               "n": 1
             }
           }
@@ -652,13 +668,13 @@
       },
       "t4_accuracy": {
         "orig_core_decls": 119052,
-        "blood_core_decls": 121049,
-        "core_overlap": 118970,
-        "core_decl_recall_pct": 99.9,
-        "core_decl_precision_pct": 98.3,
+        "blood_core_decls": 121208,
+        "core_overlap": 119052,
+        "core_decl_recall_pct": 100.0,
+        "core_decl_precision_pct": 98.2,
         "golden_symbols_tested": 25,
         "golden_symbol_found_pct": 100.0,
-        "golden_caller_file_recall_pct": 76.5,
+        "golden_caller_file_recall_pct": 59.1,
         "orig_nodes_by_kind": {
           "class": 4,
           "constant": 10602,
@@ -674,30 +690,30 @@
         },
         "blood_nodes_by_kind": {
           "class": 4,
-          "constant": 10872,
+          "constant": 220296,
           "enum": 24,
-          "file": 14036,
-          "function": 58417,
-          "import": 99317,
+          "file": 20783,
+          "function": 58491,
+          "import": 99440,
           "interface": 3262,
-          "method": 68249,
-          "property": 45947,
-          "route": 340,
-          "struct": 14883,
-          "type_alias": 3721,
-          "variable": 23236
+          "method": 68314,
+          "property": 45970,
+          "route": 209,
+          "struct": 14888,
+          "type_alias": 3723,
+          "variable": 11726
         }
       }
     },
     "grafana": {
       "t1_index": {
         "orig_rust_kernel": {
-          "median_s": 82.815,
-          "min_s": 82.548,
-          "max_s": 83.082,
-          "median_rss_mb": 6177.795,
+          "median_s": 83.15,
+          "min_s": 82.576,
+          "max_s": 83.725,
+          "median_rss_mb": 6084.865,
           "disk_mb": 1284.52,
-          "files_per_sec": 228.9,
+          "files_per_sec": 227.9,
           "stats": {
             "files": 18953,
             "nodes": 320896,
@@ -738,219 +754,219 @@
           }
         },
         "blood_bcg": {
-          "median_s": 2.29,
-          "min_s": 2.268,
-          "max_s": 2.313,
-          "median_rss_mb": 1002.375,
-          "disk_mb": 105.85,
-          "files_per_sec": 8173.8,
+          "median_s": 3.175,
+          "min_s": 3.131,
+          "max_s": 3.218,
+          "median_rss_mb": 1101.785,
+          "disk_mb": 120.25,
+          "files_per_sec": 6372.6,
           "stats": {
-            "files": 18718,
-            "nodes": 383419,
-            "edges": 1441039,
+            "files": 20233,
+            "nodes": 392446,
+            "edges": 1433646,
             "scip_covered": 0,
             "scip_edges": 0,
-            "heuristic_edges": 997985
+            "heuristic_edges": 966310
           }
         },
         "blood_sqlite": {
-          "median_s": 2.948,
-          "min_s": 2.947,
-          "max_s": 2.948,
-          "median_rss_mb": 1696.305,
-          "disk_mb": 553.34,
-          "files_per_sec": 6349.4,
+          "median_s": 3.764,
+          "min_s": 3.733,
+          "max_s": 3.795,
+          "median_rss_mb": 1833.035,
+          "disk_mb": 592.01,
+          "files_per_sec": 5375.4,
           "stats": {
-            "files": 18718,
-            "nodes": 383419,
-            "edges": 1441039,
+            "files": 20233,
+            "nodes": 392009,
+            "edges": 1433646,
             "scip_defs": 0,
             "scip_ext_refs": 0,
             "unresolved_refs": null,
             "nodes_by_kind": {
-              "import": 132267,
-              "property": 65610,
-              "function": 56644,
-              "method": 47593,
-              "file": 18718,
-              "constant": 18420,
-              "struct": 11442,
-              "variable": 8098,
-              "interface": 7930,
-              "type_alias": 7639,
-              "component": 4190,
+              "import": 132670,
+              "property": 69044,
+              "function": 57066,
+              "method": 39968,
+              "constant": 31270,
+              "file": 20233,
+              "struct": 11450,
+              "interface": 7939,
+              "type_alias": 7644,
+              "variable": 5089,
+              "component": 4738,
               "enum_member": 2337,
-              "route": 1383,
-              "class": 640,
+              "route": 1412,
+              "class": 641,
               "enum": 508
             },
             "edges_by_prov": {
-              "heuristic": 997985,
-              "tree-sitter": 443054
+              "heuristic": 966310,
+              "tree-sitter": 467336
             },
             "edges_by_kind": {
-              "calls": 469398,
-              "references": 433670,
-              "contains": 364701,
-              "instantiates": 88517,
-              "imports": 78353,
-              "implements": 4227,
-              "extends": 2173
+              "calls": 422301,
+              "references": 396623,
+              "contains": 375040,
+              "imports": 142633,
+              "instantiates": 88823,
+              "implements": 5180,
+              "extends": 3046
             }
           }
         }
       },
       "t2_sync": {
         "orig_rust_kernel": {
-          "noop_median_ms": 1727.865,
-          "noop_rss_mb": 199.615,
-          "line_shift_median_ms": 3136.02,
-          "line_shift_rss_mb": 416.295,
-          "edit_plus_new_median_ms": 10243.275,
-          "edit_plus_new_rss_mb": 1428.015
+          "noop_median_ms": 1745.955,
+          "noop_rss_mb": 199.805,
+          "line_shift_median_ms": 3178.755,
+          "line_shift_rss_mb": 415.61,
+          "edit_plus_new_median_ms": 11027.98,
+          "edit_plus_new_rss_mb": 1429.17
         },
         "blood_bcg": {
-          "noop_median_ms": 94.79,
-          "noop_rss_mb": 28.715,
-          "line_shift_median_ms": 604.32,
-          "line_shift_rss_mb": 227.805,
-          "edit_plus_new_median_ms": 591.705,
-          "edit_plus_new_rss_mb": 227.245
+          "noop_median_ms": 95.035,
+          "noop_rss_mb": 52.81,
+          "line_shift_median_ms": 519.29,
+          "line_shift_rss_mb": 241.69,
+          "edit_plus_new_median_ms": 630.525,
+          "edit_plus_new_rss_mb": 241.96
         },
         "blood_sqlite": {
-          "noop_median_ms": 89.19,
-          "noop_rss_mb": 28.565,
-          "line_shift_median_ms": 1787.225,
-          "line_shift_rss_mb": 556.325,
-          "edit_plus_new_median_ms": 986.53,
-          "edit_plus_new_rss_mb": 555.605
+          "noop_median_ms": 96.33,
+          "noop_rss_mb": 53.15,
+          "line_shift_median_ms": 1991.285,
+          "line_shift_rss_mb": 611.765,
+          "edit_plus_new_median_ms": 1254.495,
+          "edit_plus_new_rss_mb": 610.62
         }
       },
       "t3a_cold_cli": {
         "query": {
-          "orig_p50_ms": 643.765,
-          "orig_p95_ms": 708.78,
-          "orig_rss_mb": 384.63,
-          "blood_p50_ms": 4.085,
-          "blood_p95_ms": 7.82,
-          "blood_rss_mb": 6.145,
-          "speedup_p50_x": 157.6
+          "orig_p50_ms": 688.765,
+          "orig_p95_ms": 792.79,
+          "orig_rss_mb": 386.975,
+          "blood_p50_ms": 4.045,
+          "blood_p95_ms": 5.01,
+          "blood_rss_mb": 5.485,
+          "speedup_p50_x": 170.3
         },
         "callers": {
-          "orig_p50_ms": 693.485,
-          "orig_p95_ms": 764.27,
-          "orig_rss_mb": 389.45,
-          "blood_p50_ms": 4.44,
-          "blood_p95_ms": 10.67,
-          "blood_rss_mb": 7.175,
-          "speedup_p50_x": 156.2
+          "orig_p50_ms": 742.455,
+          "orig_p95_ms": 914.13,
+          "orig_rss_mb": 389.425,
+          "blood_p50_ms": 4.605,
+          "blood_p95_ms": 10.1,
+          "blood_rss_mb": 7.16,
+          "speedup_p50_x": 161.2
         },
         "impact_d2": {
-          "orig_p50_ms": 738.905,
-          "orig_p95_ms": 1374.45,
-          "orig_rss_mb": 398.785,
-          "blood_p50_ms": 5.085,
-          "blood_p95_ms": 11.47,
-          "blood_rss_mb": 11.175,
-          "speedup_p50_x": 145.3
+          "orig_p50_ms": 784.01,
+          "orig_p95_ms": 1069.29,
+          "orig_rss_mb": 397.545,
+          "blood_p50_ms": 4.685,
+          "blood_p95_ms": 13.95,
+          "blood_rss_mb": 10.175,
+          "speedup_p50_x": 167.3
         },
         "explore": {
-          "orig_p50_ms": 3436.39,
-          "orig_p95_ms": 4057.15,
-          "orig_rss_mb": 491.29,
-          "blood_p50_ms": 5.435,
-          "blood_p95_ms": 33.68,
-          "blood_rss_mb": 7.405,
-          "speedup_p50_x": 632.3
+          "orig_p50_ms": 3197.015,
+          "orig_p95_ms": 3851.51,
+          "orig_rss_mb": 490.0,
+          "blood_p50_ms": 8.09,
+          "blood_p95_ms": 10.14,
+          "blood_rss_mb": 23.79,
+          "speedup_p50_x": 395.2
         }
       },
       "t3b_warm_mcp": {
         "orig_mcp": {
-          "init_ms": 442.68,
+          "init_ms": 425.61,
           "total_calls": 126,
           "ok_calls": 126,
-          "total_s": 60.81,
+          "total_s": 60.21,
           "calls_per_sec": 2.1,
-          "p50_ms": 55.315,
-          "p95_ms": 2420.515,
-          "p99_ms": 2664.406,
-          "steady_rss_mb": 57.88,
-          "steady_rss_anon_mb": 12.46,
-          "steady_rss_file_mb": 45.42,
+          "p50_ms": 56.935,
+          "p95_ms": 2344.893,
+          "p99_ms": 2626.069,
+          "steady_rss_mb": 57.7,
+          "steady_rss_anon_mb": 12.31,
+          "steady_rss_file_mb": 45.39,
           "per_tool": {
             "spannercg_search": {
-              "p50_ms": 44.604,
-              "p95_ms": 59.552,
+              "p50_ms": 46.772,
+              "p95_ms": 60.284,
               "n": 25
             },
             "spannercg_node": {
-              "p50_ms": 15.335,
-              "p95_ms": 72.894,
+              "p50_ms": 14.688,
+              "p95_ms": 78.754,
               "n": 25
             },
             "spannercg_callers": {
-              "p50_ms": 50.501,
-              "p95_ms": 75.062,
+              "p50_ms": 54.505,
+              "p95_ms": 84.77,
               "n": 25
             },
             "spannercg_impact": {
-              "p50_ms": 91.015,
-              "p95_ms": 305.71,
+              "p50_ms": 82.569,
+              "p95_ms": 319.471,
               "n": 25
             },
             "spannercg_explore": {
-              "p50_ms": 2233.1,
-              "p95_ms": 2664.406,
+              "p50_ms": 2165.915,
+              "p95_ms": 2626.069,
               "n": 25
             },
             "spannercg_status": {
-              "p50_ms": 103.956,
-              "p95_ms": 103.956,
+              "p50_ms": 96.552,
+              "p95_ms": 96.552,
               "n": 1
             }
           }
         },
         "blood_mcp": {
-          "init_ms": 0.71,
+          "init_ms": 0.75,
           "total_calls": 126,
           "ok_calls": 126,
-          "total_s": 0.032,
-          "calls_per_sec": 3989.8,
-          "p50_ms": 0.105,
-          "p95_ms": 0.756,
-          "p99_ms": 2.42,
-          "steady_rss_mb": 81.98,
-          "steady_rss_anon_mb": 1.41,
-          "steady_rss_file_mb": 80.57,
+          "total_s": 0.045,
+          "calls_per_sec": 2828.0,
+          "p50_ms": 0.235,
+          "p95_ms": 1.006,
+          "p99_ms": 3.897,
+          "steady_rss_mb": 78.61,
+          "steady_rss_anon_mb": 0.87,
+          "steady_rss_file_mb": 77.75,
           "per_tool": {
             "spannercg_search": {
-              "p50_ms": 0.059,
-              "p95_ms": 0.444,
+              "p50_ms": 0.143,
+              "p95_ms": 0.344,
               "n": 25
             },
             "spannercg_node": {
-              "p50_ms": 0.091,
-              "p95_ms": 0.303,
+              "p50_ms": 0.439,
+              "p95_ms": 1.308,
               "n": 25
             },
             "spannercg_callers": {
-              "p50_ms": 0.096,
-              "p95_ms": 0.329,
+              "p50_ms": 0.265,
+              "p95_ms": 0.56,
               "n": 25
             },
             "spannercg_impact": {
-              "p50_ms": 0.391,
-              "p95_ms": 0.923,
+              "p50_ms": 0.308,
+              "p95_ms": 0.766,
               "n": 25
             },
             "spannercg_explore": {
-              "p50_ms": 0.13,
-              "p95_ms": 0.427,
+              "p50_ms": 0.215,
+              "p95_ms": 0.391,
               "n": 25
             },
             "spannercg_status": {
-              "p50_ms": 0.031,
-              "p95_ms": 0.031,
+              "p50_ms": 0.033,
+              "p95_ms": 0.033,
               "n": 1
             }
           }
@@ -958,13 +974,13 @@
       },
       "t4_accuracy": {
         "orig_core_decls": 117522,
-        "blood_core_decls": 119924,
-        "core_overlap": 109902,
-        "core_decl_recall_pct": 93.5,
-        "core_decl_precision_pct": 91.6,
+        "blood_core_decls": 115875,
+        "core_overlap": 110268,
+        "core_decl_recall_pct": 93.8,
+        "core_decl_precision_pct": 95.2,
         "golden_symbols_tested": 25,
         "golden_symbol_found_pct": 100.0,
-        "golden_caller_file_recall_pct": 64.1,
+        "golden_caller_file_recall_pct": 55.2,
         "orig_nodes_by_kind": {
           "class": 662,
           "component": 304,
@@ -983,21 +999,21 @@
           "variable": 4322
         },
         "blood_nodes_by_kind": {
-          "class": 640,
-          "component": 4190,
-          "constant": 18420,
+          "class": 641,
+          "component": 4738,
+          "constant": 31270,
           "enum": 508,
           "enum_member": 2337,
-          "file": 18718,
-          "function": 56644,
-          "import": 132267,
-          "interface": 7930,
-          "method": 47593,
-          "property": 65610,
-          "route": 1383,
-          "struct": 11442,
-          "type_alias": 7639,
-          "variable": 8098
+          "file": 20233,
+          "function": 57066,
+          "import": 132670,
+          "interface": 7939,
+          "method": 39968,
+          "property": 69044,
+          "route": 1412,
+          "struct": 11450,
+          "type_alias": 7644,
+          "variable": 5089
         }
       }
     }
@@ -1006,30 +1022,30 @@
     "semantic_diff_bench": {
       "summary": {
         "file_path": "pkg/kubelet/kubelet.go",
-        "total_nodes_after": 423,
-        "total_edges_after": 538,
+        "total_nodes_after": 451,
+        "total_edges_after": 591,
         "nodes_inserted": 0,
         "nodes_updated": 0,
         "nodes_deleted": 0,
-        "nodes_unchanged": 423,
+        "nodes_unchanged": 451,
         "edges_inserted": 0,
-        "edges_updated_inplace": 9,
+        "edges_updated_inplace": 11,
         "edges_deleted": 0,
-        "edges_unchanged": 529,
+        "edges_unchanged": 580,
         "incoming_edges_spared": 120,
-        "span_blob_bytes": 20321,
-        "decoupled_row_mutations": 11,
-        "decoupled_total_mutations": 11,
-        "legacy_row_mutations": 2164,
-        "legacy_total_mutations": 7710,
-        "reduction_factor_x10": 7009
+        "span_blob_bytes": 21665,
+        "decoupled_row_mutations": 13,
+        "decoupled_total_mutations": 13,
+        "legacy_row_mutations": 2326,
+        "legacy_total_mutations": 8258,
+        "reduction_factor_x10": 6352
       },
-      "proto_bytes": 28667,
-      "grpc_frame_bytes": 28672,
-      "exact_nav_verified_nodes": 423,
-      "exact_nav_verified_edges": 538,
+      "proto_bytes": 30691,
+      "grpc_frame_bytes": 30696,
+      "exact_nav_verified_nodes": 451,
+      "exact_nav_verified_edges": 591,
       "nav_mismatches": 0,
-      "diff_and_encode_us": 590
+      "diff_and_encode_us": 638
     },
     "local_grpc_500_repos": {
       "endpoint": "127.0.0.1:50087",
@@ -1044,7 +1060,7 @@
       "encode_ms": 0,
       "rpc_ms": 2,
       "total_ms": 2,
-      "rpc_throughput_mb_s": 379
+      "rpc_throughput_mb_s": 357
     }
   }
 }

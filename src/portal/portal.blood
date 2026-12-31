@@ -83,6 +83,12 @@ pub fn format_portal_text_status(summary: PortalSummary, repos: Vec<FleetRepoRec
     out.push_str("SpannerCG Fleet Status (${summary.total_repos} repos)\n")
     out.push_str("  healthy=${summary.healthy} indexing=${summary.indexing} stale=${summary.stale} failed=${summary.failed} wedged=${summary.wedged} never=${summary.never}\n")
     out.push_str("  files=${summary.total_files} nodes=${summary.total_nodes} edges=${summary.total_edges} scip=${summary.scip_coverage_pct}% unresolved=${summary.total_unresolved}\n")
+    if repos.is_empty() {
+        out.push_str("\nNo repos indexed on this instance yet.\n")
+        out.push_str("Run `spannercg index` in a repository to index and push its code graph.\n")
+        return (bytes_into_str_opt(move out) ?? "")
+    }
+    out.push_str("\n  REPO  STATUS  FILES  NODES  EDGES  SCIP\n")
     let lim = if repos.len() > 50u64 { 50u64 } else { repos.len() }
     for i in 0..lim {
         let r = repos[i]
@@ -90,6 +96,9 @@ pub fn format_portal_text_status(summary: PortalSummary, repos: Vec<FleetRepoRec
         let pct = if r.files_count > 0u32 { (r.scip_covered * 100u32) / r.files_count } else { 0u32 }
         out.push_str("  - ${r.repo_id} [$st] files=${r.files_count} nodes=${r.nodes_count} edges=${r.edges_count} scip=$pct%\n")
     }
+    out.push_str("\nExplore:\n")
+    out.push_str("  spannercg status --repo <name>   inspect one repository\n")
+    out.push_str("  spannercg status --dashboard     open local web dashboard\n")
     (bytes_into_str_opt(move out) ?? "")
 }
 
@@ -99,23 +108,29 @@ priv fn html_escape(s: str) -> str {
 
 pub fn render_portal_html(summary: PortalSummary, repos: Vec<FleetRepoRecord>, now_ms: i64) -> str {
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>SpannerCG Portal</title>")
-    out.push_str("<style>body{font-family:system-ui,sans-serif;margin:2rem;background:#0b1020;color:#e5e7eb}table{border-collapse:collapse;width:100%;margin-top:1rem}th,td{padding:.5rem .75rem;border-bottom:1px solid #1f2937;text-align:left}.kpi{display:flex;gap:1.5rem;flex-wrap:wrap}.card{background:#111827;padding:1rem 1.25rem;border-radius:8px;border:1px solid #1f2937}.ok{color:#34d399}.warn{color:#fbbf24}.err{color:#f87171}</style></head><body>")
-    out.push_str("<h1>SpannerCG Code Graph Portal</h1><div class=\"kpi\">")
+    out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>SpannerCG Code Graph Portal</title>")
+    out.push_str("<style>:root{--bg:#f6f7f9;--surface:#ffffff;--ink:#111827;--muted:#4b5563;--border:#e5e7eb;--ok:#047857;--warn:#b45309;--err:#b91c1c}body{font-family:system-ui,sans-serif;margin:2rem;background:var(--bg);color:var(--ink)}table{border-collapse:collapse;width:100%;margin-top:1rem;background:var(--surface)}th,td{padding:.5rem .75rem;border-bottom:1px solid var(--border);text-align:left}.kpi{display:flex;gap:1.5rem;flex-wrap:wrap}.card{background:var(--surface);padding:1rem 1.25rem;border-radius:8px;border:1px solid var(--border)}.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}.empty{margin-top:1.5rem;padding:1.5rem;background:var(--surface);border:1px solid var(--border);border-radius:8px;color:var(--muted)}</style></head><body>")
+    out.push_str("<h1>Spanner<b>CG</b> Code Graph Portal</h1><div class=\"kpi\">")
     out.push_str("<div class=\"card\"><strong>Repos</strong><div>${summary.total_repos}</div></div>")
     out.push_str("<div class=\"card\"><strong>Healthy</strong><div class=\"ok\">${summary.healthy}</div></div>")
     out.push_str("<div class=\"card\"><strong>Stale/Wedged</strong><div class=\"warn\">${summary.stale + summary.wedged}</div></div>")
     out.push_str("<div class=\"card\"><strong>Failed</strong><div class=\"err\">${summary.failed}</div></div>")
     out.push_str("<div class=\"card\"><strong>SCIP Coverage</strong><div>${summary.scip_coverage_pct}%</div></div>")
-    out.push_str("</div><table><thead><tr><th>Repository</th><th>Status</th><th>Files</th><th>Nodes</th><th>Edges</th><th>SCIP</th></tr></thead><tbody>")
-    let lim = if repos.len() > 200u64 { 200u64 } else { repos.len() }
-    for i in 0..lim {
-        let r = repos[i]
-        let st = derive_repo_status(r, now_ms)
-        let pct = if r.files_count > 0u32 { (r.scip_covered * 100u32) / r.files_count } else { 0u32 }
-        out.push_str("<tr><td>${html_escape(r.repo_id)}</td><td>$st</td><td>${r.files_count}</td><td>${r.nodes_count}</td><td>${r.edges_count}</td><td>$pct%</td></tr>")
+    out.push_str("</div>")
+    if repos.is_empty() {
+        out.push_str("<div class=\"empty\"><p>No repositories indexed on this instance yet.</p><p>Run <code>spannercg index</code> in a repository to get started.</p></div>")
+    } else {
+        out.push_str("<table><thead><tr><th>Repository</th><th>Status</th><th>Files</th><th>Nodes</th><th>Edges</th><th>SCIP</th></tr></thead><tbody>")
+        let lim = if repos.len() > 200u64 { 200u64 } else { repos.len() }
+        for i in 0..lim {
+            let r = repos[i]
+            let st = derive_repo_status(r, now_ms)
+            let pct = if r.files_count > 0u32 { (r.scip_covered * 100u32) / r.files_count } else { 0u32 }
+            out.push_str("<tr><td>${html_escape(r.repo_id)}</td><td>$st</td><td>${r.files_count}</td><td>${r.nodes_count}</td><td>${r.edges_count}</td><td>$pct%</td></tr>")
+        }
+        out.push_str("</tbody></table>")
     }
-    out.push_str("</tbody></table></body></html>")
+    out.push_str("</body></html>")
     (bytes_into_str_opt(move out) ?? "")
 }
 

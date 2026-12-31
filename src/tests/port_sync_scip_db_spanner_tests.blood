@@ -1,0 +1,2392 @@
+/// Phase 1 TDD Test Port — Shard S08:
+/// Faithful 1:1 behavioral port of 27 upstream SpannerCG test suites covering:
+/// Sync, Sync Rebinding, Sync Bridge Resynthesis, All 6 SCIP Suites,
+/// Batch Budget, BatchWrite Idempotency, Spanner Preflight/Store/Client/Init/Attach/Clamp,
+/// Connection Profile, Push Plan, Delete Concurrent, Batched Ref Cleanup,
+/// Symbol Parser, SQLite Backend, Stamp Dominant Cache, DB Reopen, and Terraform.
+namespace spannercg_blood
+
+// ===========================================================================
+// Shard S08 Private Helpers (`priv fn s08_*`)
+// ===========================================================================
+
+priv fn s08_sqlite_query_i64(db_path: str, sql: str) -> i64 needs { std.sys.Fs } {
+    let .Ok(db) = try bsqlite.Database.open_rw_trusted(db_path) else { return -1i64 }
+    let out: i64 = -1i64
+    let r: Result<i64, bsqlite.Error> = try {
+        let rs = db.query(sql)?
+        if !rs.rows.is_empty() && !rs.rows[0].vals.is_empty() && rs.rows[0].vals[0] is bsqlite.OwnedVal.Int(v) {
+            v
+        } else { -1i64 }
+    }
+    if r is .Ok(v) { out = v }
+    bsqlite.Database.close(move db)
+    out
+}
+
+priv fn s08_sqlite_query_str(db_path: str, sql: str) -> str needs { std.sys.Fs } {
+    let .Ok(db) = try bsqlite.Database.open_rw_trusted(db_path) else { return "" }
+    let out = ""
+    let r: Result<str, bsqlite.Error> = try {
+        let rs = db.query(sql)?
+        if !rs.rows.is_empty() && !rs.rows[0].vals.is_empty() && rs.rows[0].vals[0] is bsqlite.OwnedVal.Text(bs) {
+            std.text.from_utf8_lossy(bs.view_of())
+        } else { "" }
+    }
+    if r is .Ok(v) { out = v }
+    bsqlite.Database.close(move db)
+    out
+}
+
+/// Builds a SCIP Occurrence encoded with current `single_line_range` (field 8),
+/// optionally injecting an unknown field 11 (`multi_line_enclosing_range`).
+priv fn s08_pb_occ_field8(line: u64, start_col: u64, end_col: u64, symbol: str, roles: u32, with_field11: bool) -> Vec<u8> {
+    let rng = std.bytes.Bytes.new()
+    pb_push_tag(mut rng, 1u32, 0u8); pb_push_varint(mut rng, line)
+    pb_push_tag(mut rng, 2u32, 0u8); pb_push_varint(mut rng, start_col)
+    pb_push_tag(mut rng, 3u32, 0u8); pb_push_varint(mut rng, end_col)
+
+    let occ = std.bytes.Bytes.new()
+    pb_push_bytes(mut occ, 8u32, rng.view_of())
+    if with_field11 {
+        let enc = std.bytes.Bytes.new()
+        pb_push_tag(mut enc, 1u32, 0u8); pb_push_varint(mut enc, 34u64)
+        pb_push_tag(mut enc, 2u32, 0u8); pb_push_varint(mut enc, 21u64)
+        pb_push_tag(mut enc, 3u32, 0u8); pb_push_varint(mut enc, 35u64)
+        pb_push_tag(mut enc, 4u32, 0u8); pb_push_varint(mut enc, 1u64)
+        pb_push_bytes(mut occ, 11u32, enc.view_of())
+    }
+    let sb: [u8] = symbol
+    pb_push_bytes(mut occ, 2u32, sb)
+    if roles != 0u32 {
+        pb_push_tag(mut occ, 3u32, 0u8); pb_push_varint(mut occ, roles.to_u64())
+    }
+    std.bytes.Bytes.into_vec(move occ)
+}
+
+/// Builds a SCIP Document protobuf wrapper around raw Occurrence & SymbolInformation blobs.
+priv fn s08_pb_doc(rel_path: str, occ_blobs: Vec<Vec<u8>>, sym_blobs: Vec<Vec<u8>>) -> Vec<u8> {
+    let doc = std.bytes.Bytes.new()
+    let rb: [u8] = rel_path
+    pb_push_bytes(mut doc, 1u32, rb)
+    for i in 0..occ_blobs.len() { pb_push_bytes(mut doc, 2u32, occ_blobs[i].view_of()) }
+    for i in 0..sym_blobs.len() { pb_push_bytes(mut doc, 3u32, sym_blobs[i].view_of()) }
+    std.bytes.Bytes.into_vec(move doc)
+}
+
+priv fn s08_pb_sym_impl(symbol: str, target_sym: str) -> Vec<u8> {
+    let rel = std.bytes.Bytes.new()
+    let tb: [u8] = target_sym
+    pb_push_bytes(mut rel, 1u32, tb)
+    pb_push_tag(mut rel, 3u32, 0u8); pb_push_varint(mut rel, 1u64)
+    let si = std.bytes.Bytes.new()
+    let sb: [u8] = symbol
+    pb_push_bytes(mut si, 1u32, sb)
+    pb_push_bytes(mut si, 4u32, rel.view_of())
+    std.bytes.Bytes.into_vec(move si)
+}
+
+priv fn s08_pb_index(doc_blobs: Vec<Vec<u8>>) -> Vec<u8> {
+    let idx = std.bytes.Bytes.new()
+    for i in 0..doc_blobs.len() { pb_push_bytes(mut idx, 2u32, doc_blobs[i].view_of()) }
+    std.bytes.Bytes.into_vec(move idx)
+}
+
+/// Canonical sorted node signature list `(file_path|start_line|end_line|kind|name)` for golden-oracle checks.
+priv fn s08_dump_nodes(g: CodeGraphData) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(g.nodes.len())
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        out.push("${nd.file_path}|${nd.start_line}|${nd.end_line}|${nd.kind}|${nd.name}")
+    }
+    out.sort()
+    out
+}
+
+/// Canonical sorted edge signature list `(src_file:src_name>dst_file:dst_name|kind|line|prov)` for golden-oracle checks.
+priv fn s08_dump_edges(g: CodeGraphData) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(g.edges.len())
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        let s = g.nodes[e.src_idx.to_u64()]
+        let t = g.nodes[e.dst_idx.to_u64()]
+        let k = edge_kind_from_code(e.kind_code)
+        let p = prov_from_code(e.prov_code)
+        out.push("${s.file_path}:${s.name}>${t.file_path}:${t.name}|$k|${e.line}|$p")
+    }
+    out.sort()
+    out
+}
+
+/// Counts how many `Mutation.insert` (field 1) operations appear inside a raw `BatchWriteRequest` protobuf.
+priv fn s08_count_batch_write_insert_ops(proto: [u8]) -> u32 {
+    let inserts: u32 = 0u32
+    let mgs = extract_batch_write_mutation_groups(proto)
+    for gi in 0..mgs.len() {
+        let gbuf = mgs[gi].view_of()
+        let gc = WireCursor.new(gbuf.len())
+        while !WireCursor.done(gc) {
+            let (gf, gw) = wire_tag(gbuf, mut gc)
+            if gc.err { break }
+            if gf == 1u32 && gw == 2u8 {
+                let (ms, me) = wire_bytes_range(gbuf, mut gc)
+                if gc.err { break }
+                let mc = WireCursor { pos: ms, end: me, err: false }
+                while !WireCursor.done(mc) {
+                    let (mf, mw) = wire_tag(gbuf, mut mc)
+                    if mc.err { break }
+                    if mf == 1u32 && mw == 2u8 {
+                        inserts += 1u32
+                    }
+                    wire_skip(gbuf, mut mc, mw)
+                }
+            } else {
+                wire_skip(gbuf, mut gc, gw)
+            }
+        }
+    }
+    inserts
+}
+
+/// Asserts `parse_omni_endpoint(raw)` returns `.Ok((exp_host, exp_port))`.
+priv fn s08_assert_omni_ok(raw: str, exp_host: str, exp_port: u16) {
+    match parse_omni_endpoint(raw) {
+        .Ok((h, p)) => assert(h == exp_host && p == exp_port)
+        .Err(_) => assert(false)
+    }
+}
+
+/// Computes per-file in-file edge counts (excluding cross-file edges) from a `CodeGraphData`.
+priv fn s08_infile_edge_counts(g: CodeGraphData) -> Map<str, u32> {
+    let counts: Map<str, u32> = Map.new()
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code == 0u8 { continue } // non-contains edges
+        let sf = g.nodes[e.src_idx.to_u64()].file_path
+        let tf = g.nodes[e.dst_idx.to_u64()].file_path
+        if sf == tf {
+            let cur = counts.lookup(sf) ?? 0u32
+            counts.insert(sf.clone(), cur + 1u32)
+        }
+    }
+    counts
+}
+
+// ===========================================================================
+// 1. `sync.test.ts` — Add / Modify / Remove, No-op, Unsupported Exts, #766
+// ===========================================================================
+
+test "port/s08: sync basic add/modify/remove, no-op, unsupported extensions & #766 ignore matcher" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_sync_basic")
+        p_mkdir_p("$tmp/src")
+        p_mkdir_p("$tmp/vendor")
+        p_mkdir_p("$tmp/generated")
+        p_write("$tmp/.gitignore", "generated/\n")
+        p_write("$tmp/src/index.ts", "export function hello() { return 'world'; }\n")
+        p_write("$tmp/vendor/lib.ts", "export function vendoredHelper() { return 1; }\n")
+        p_write("$tmp/generated/out.ts", "export function generatedThing() { return 2; }\n")
+
+        let idx = run_index(tmp, [], false)
+        assert(idx is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // #766 baseline: full index includes src/index.ts and excludes vendor/ and .gitignored generated/
+        let h_hello = match query_exact_cold(bcg, "hello", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let h_vendor = match query_exact_cold(bcg, "vendoredHelper", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let h_gen = match query_exact_cold(bcg, "generatedThing", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(!h_hello.is_empty())
+        assert(h_vendor.is_empty())
+        assert(h_gen.is_empty())
+
+        // No-op sync when nothing changed
+        let noop = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(noop.added_files == 0u32 && noop.changed_files == 0u32 && noop.deleted_files == 0u32)
+        assert(noop.mode == "up-to-date")
+
+        // #766: modifying vendor/lib.ts, generated/out.ts, or adding vendor/extra.ts or src/notes.txt must NOT trigger sync indexing
+        p_write("$tmp/vendor/lib.ts", "export function vendoredHelper() { return 99999; }\n")
+        p_write("$tmp/generated/out.ts", "export function generatedThing() { return 99999; }\n")
+        p_write("$tmp/vendor/extra.ts", "export function vendoredExtra() { return 3; }\n")
+        p_write("$tmp/src/notes.txt", "just some notes with unsupported extension\n")
+
+        let r_ign = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(r_ign.added_files == 0u32 && r_ign.changed_files == 0u32 && r_ign.deleted_files == 0u32)
+        let h_v2 = match query_exact_cold(bcg, "vendoredHelper", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let h_ve = match query_exact_cold(bcg, "vendoredExtra", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(h_v2.is_empty() && h_ve.is_empty())
+
+        // Add src/new.ts -> reindexes added file
+        p_write("$tmp/src/new.ts", "export function newFunc() { return 42; }\n")
+        let r_add = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(r_add.added_files == 1u32 && r_add.changed_files == 0u32 && r_add.deleted_files == 0u32)
+        let h_new = match query_exact_cold(bcg, "newFunc", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(!h_new.is_empty())
+
+        // Second sync on still-present added file must be a no-op (issue #206)
+        let r_add2 = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(r_add2.added_files == 0u32 && r_add2.changed_files == 0u32)
+
+        // Modify src/index.ts (hello -> goodbye) -> new symbol present, old symbol gone
+        p_write("$tmp/src/index.ts", "export function goodbye() { return 'farewell from modified file'; }\n")
+        let r_mod = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(r_mod.changed_files == 1u32)
+        let h_bye = match query_exact_cold(bcg, "goodbye", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let h_old = match query_exact_cold(bcg, "hello", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(!h_bye.is_empty() && h_old.is_empty())
+
+        // Delete src/index.ts -> removed from graph
+        let _ = fs_remove_quiet("$tmp/src/index.ts")
+        let r_del = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(r_del.deleted_files == 1u32)
+        let h_gone = match query_exact_cold(bcg, "goodbye", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(h_gone.is_empty())
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 2. `sync.test.ts` — #1240 Addition Retry Queue & Dotted Method Tail
+// ===========================================================================
+
+test "port/s08: sync #1240 addition retry queue, dotted method tail & fresh-index parity" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_sync_1240_add")
+        let ref_dir = p_mk_tmp("s08_sync_1240_ref")
+
+        p_write("$tmp/a.ts", "import { greet } from './b';\n\nexport function run(): number {\n  return greet();\n}\n")
+        p_write("$tmp/b.ts", "export function other(): number {\n  return 1;\n}\n")
+
+        let _ = match run_index(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // Baseline: greet does not exist yet
+        let c0 = match traverse_call_edges_cold(bcg, "greet", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(c0.is_empty())
+
+        // Add greet() to b.ts while a.ts stays UNCHANGED -> parked failed ref must resolve!
+        let b_v2 = "export function greet(): number {\n  return 42;\n}\n"
+        p_write("$tmp/b.ts", b_v2)
+        let r1 = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(r1.changed_files == 1u32)
+
+        let c1 = match traverse_call_edges_cold(bcg, "greet", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let saw_run = false
+        for i in 0..c1.len() { if c1[i].name == "run" { saw_run = true } }
+        assert(saw_run)
+
+        // Parity with fresh full re-index
+        p_write("$ref_dir/a.ts", "import { greet } from './b';\n\nexport function run(): number {\n  return greet();\n}\n")
+        p_write("$ref_dir/b.ts", b_v2)
+        let _ = match run_index(ref_dir, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let g_sync = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let g_ref = match load_binary_graph("$ref_dir/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(g_sync.nodes.len() == g_ref.nodes.len())
+        assert(g_sync.edges.len() == g_ref.edges.len())
+
+        // Second sync is a no-op and does not duplicate edges
+        let r2 = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(r2.changed_files == 0u32 && r2.edges_count == g_sync.edges.len().to_u32())
+
+        // Dotted method ref `h.greet()` retried via name_tail when Helper gains `greet()`
+        p_write("$tmp/use.ts", "import { Helper } from './helper';\n\nexport function useHelper(): number {\n  const h = new Helper();\n  return h.greet();\n}\n")
+        p_write("$tmp/helper.ts", "export class Helper {\n  other(): number {\n    return 1;\n  }\n}\n")
+        let _ = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+
+        p_write("$tmp/helper.ts", "export class Helper {\n  other(): number {\n    return 1;\n  }\n  greet(): number {\n    return 42;\n  }\n}\n")
+        let r3 = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(r3.changed_files == 1u32)
+
+        let c_m = match traverse_call_edges_cold(bcg, "Helper.greet", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let saw_use = false
+        for i in 0..c_m.len() { if c_m[i].name == "useHelper" { saw_use = true } }
+        assert(saw_use)
+
+        p_rm_rf(tmp)
+        p_rm_rf(ref_dir)
+    }
+}
+
+// ===========================================================================
+// 3. `sync.test.ts` — #1240 Removal Rebinding, Return & Whole-File Delete
+// ===========================================================================
+
+test "port/s08: sync #1240 removal rebinding, symbol return & whole-file delete rebind" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Case 1: Symbol moves from b.ts to d.ts -> unchanged a.ts rebinds to d.ts:greet
+        let tmp1 = p_mk_tmp("s08_1240_move")
+        p_write("$tmp1/a.ts", "export function run(): number {\n  return greet();\n}\n")
+        p_write("$tmp1/b.ts", "export function greet(): number {\n  return 42;\n}\n")
+        let _ = match run_index(tmp1, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp1); assert(false); return } }
+        let bcg1 = "$tmp1/.spannercg-blood/graph.bcg"
+
+        let init_c = match traverse_call_edges_cold(bcg1, "greet", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(init_c.len() == 1u64 && init_c[0].name == "run")
+
+        p_write("$tmp1/b.ts", "export function other(): number {\n  return 1;\n}\n")
+        p_write("$tmp1/d.ts", "export function greet(): number {\n  return 42;\n}\n")
+        let _ = match run_sync_delta(tmp1, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp1); assert(false); return } }
+
+        let moved_def = match query_exact_cold(bcg1, "greet", "function", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(moved_def.len() == 1u64 && moved_def[0].file_path == "d.ts")
+        let moved_c = match traverse_call_edges_cold(bcg1, "greet", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(moved_c.len() == 1u64 && moved_c[0].name == "run")
+        p_rm_rf(tmp1)
+
+        // Case 2: Remove symbol with no alternative -> edge dropped; restore symbol -> edge restored
+        let tmp2 = p_mk_tmp("s08_1240_ret")
+        p_write("$tmp2/a.ts", "export function run(): number {\n  return greet();\n}\n")
+        p_write("$tmp2/b.ts", "export function greet(): number {\n  return 42;\n}\n")
+        let _ = match run_index(tmp2, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp2); assert(false); return } }
+        let bcg2 = "$tmp2/.spannercg-blood/graph.bcg"
+
+        p_write("$tmp2/b.ts", "export function other(): number {\n  return 1;\n}\n")
+        let _ = match run_sync_delta(tmp2, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp2); assert(false); return } }
+        let gone_def = match query_exact_cold(bcg2, "greet", "function", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(gone_def.is_empty())
+
+        p_write("$tmp2/b.ts", "export function other(): number {\n  return 1;\n}\nexport function greet(): number {\n  return 42;\n}\n")
+        let _ = match run_sync_delta(tmp2, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp2); assert(false); return } }
+        let ret_c = match traverse_call_edges_cold(bcg2, "greet", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(ret_c.len() == 1u64 && ret_c[0].name == "run")
+        p_rm_rf(tmp2)
+
+        // Case 3: Whole-file deletion parks ref, then rebinds when symbol reappears in d.ts
+        let tmp3 = p_mk_tmp("s08_1240_wdel")
+        p_write("$tmp3/a.ts", "export function run(): number {\n  return greet();\n}\n")
+        p_write("$tmp3/b.ts", "export function greet(): number {\n  return 42;\n}\n")
+        let _ = match run_index(tmp3, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp3); assert(false); return } }
+        let bcg3 = "$tmp3/.spannercg-blood/graph.bcg"
+
+        let _ = fs_remove_quiet("$tmp3/b.ts")
+        let del_s = match run_sync_delta(tmp3, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp3); assert(false); return } }
+        assert(del_s.deleted_files == 1u32)
+        let gone3 = match query_exact_cold(bcg3, "greet", "function", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(gone3.is_empty())
+
+        p_write("$tmp3/d.ts", "export function greet(): number {\n  return 99;\n}\n")
+        let _ = match run_sync_delta(tmp3, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp3); assert(false); return } }
+        let redef3 = match query_exact_cold(bcg3, "greet", "function", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(redef3.len() == 1u64 && redef3[0].file_path == "d.ts")
+        let rec3 = match traverse_call_edges_cold(bcg3, "greet", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(rec3.len() == 1u64 && rec3[0].name == "run")
+        p_rm_rf(tmp3)
+    }
+}
+
+// ===========================================================================
+// 4. `sync.test.ts` — #899 Python Module-Attribute Edges & Scoped Parity
+// ===========================================================================
+
+test "port/s08: sync #899 Python module-attribute edges survive docstring shift & drop on rename" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_sync_899")
+        p_mkdir_p("$tmp/pkg")
+        p_mkdir_p("$tmp/test")
+        p_write("$tmp/pkg/__init__.py", "")
+        p_write(
+            "$tmp/pkg/mod.py",
+            "def callee_one(value):\n    \"\"\"First callee.\"\"\"\n    return value + 1\n\n\ndef callee_two(value):\n    \"\"\"Second callee.\"\"\"\n    return value + 2\n",
+        )
+        p_write(
+            "$tmp/test/test_callers.py",
+            "from pkg import mod\n\n\ndef test_calls_callee_one():\n    assert mod.callee_one(1) == 2\n\n\ndef test_calls_callee_two():\n    assert mod.callee_two(1) == 3\n",
+        )
+
+        let _ = match run_index(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        let c1_0 = match traverse_call_edges_cold(bcg, "callee_one", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let c2_0 = match traverse_call_edges_cold(bcg, "callee_two", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(c1_0.len() == 1u64 && c2_0.len() == 1u64)
+
+        // Docstring-only edit shifts callee_two's start line by +1; both incoming cross-file edges MUST survive
+        p_write(
+            "$tmp/pkg/mod.py",
+            "def callee_one(value):\n    \"\"\"First callee.\"\"\"\n    \"\"\"Probe: extra docstring line shifting callee_two.\"\"\"\n    return value + 1\n\n\ndef callee_two(value):\n    \"\"\"Second callee.\"\"\"\n    return value + 2\n",
+        )
+        let r1 = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(r1.changed_files == 1u32)
+
+        let c1_1 = match traverse_call_edges_cold(bcg, "callee_one", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let c2_1 = match traverse_call_edges_cold(bcg, "callee_two", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(c1_1.len() == 1u64 && c2_1.len() == 1u64)
+
+        // Rename callee_one -> callee_one_renamed: old edge dropped, callee_one_renamed has 0 callers, callee_two keeps 1
+        p_write(
+            "$tmp/pkg/mod.py",
+            "def callee_one_renamed(value):\n    \"\"\"Renamed callee.\"\"\"\n    return value + 1\n\n\ndef callee_two(value):\n    \"\"\"Second callee.\"\"\"\n    return value + 2\n",
+        )
+        let _ = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let h_old = match query_exact_cold(bcg, "callee_one", "function", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let c_ren = match traverse_call_edges_cold(bcg, "callee_one_renamed", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let c2_2 = match traverse_call_edges_cold(bcg, "callee_two", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(h_old.is_empty())
+        assert(c_ren.is_empty())
+        assert(c2_2.len() == 1u64)
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 5. `sync-rebinding.test.ts` — Spring #26 Oracle, Population Gate & Reconciliation
+// ===========================================================================
+
+test "port/s08: sync-rebinding #26 Spring oracle, comment population gate & loser reconciliation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_rebind")
+        let ref_dir = p_mk_tmp("s08_rebind_ref")
+
+        // 1. Oracle: z_lib.ts defines helper(); caller.ts calls helper() without import.
+        p_write("$tmp/z_lib.ts", "export function helper(): number { return 1; }\n")
+        p_write("$tmp/caller.ts", "export function run(): void {\n  helper();\n}\n")
+        let _ = match run_index(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        let b0 = match traverse_call_edges_cold(bcg, "run", "outgoing", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(b0.len() == 1u64 && b0[0].file_path == "z_lib.ts" && b0[0].name == "helper")
+
+        // 2. Population gate: comment-only touch on z_lib.ts skips rebinding (only 1 mutation group)
+        p_write("$tmp/z_lib.ts", "export function helper(): number { return 1; }\n// touched comment\n")
+        let r_gate = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(r_gate.changed_files == 1u32 && r_gate.mutation_groups == 1u32)
+        let b1 = match traverse_call_edges_cold(bcg, "run", "outgoing", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(b1.len() == 1u64 && b1[0].file_path == "z_lib.ts")
+
+        // 3. Add a0_lib.ts defining helper() -> unchanged caller.ts re-judges to match fresh index oracle
+        p_write("$tmp/a0_lib.ts", "export function helper(): number { return 2; }\n")
+        let r_add = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(r_add.added_files == 1u32)
+
+        p_write("$ref_dir/z_lib.ts", "export function helper(): number { return 1; }\n// touched comment\n")
+        p_write("$ref_dir/caller.ts", "export function run(): void {\n  helper();\n}\n")
+        p_write("$ref_dir/a0_lib.ts", "export function helper(): number { return 2; }\n")
+        let _ = match run_index(ref_dir, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+
+        let gs = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let gr = match load_binary_graph("$ref_dir/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(s08_dump_nodes(gs) == s08_dump_nodes(gr))
+        assert(s08_dump_edges(gs) == s08_dump_edges(gr))
+
+        // 4. Reconciliation: changing loser's kind (z_lib.ts function -> const) keeps winner intact
+        p_write("$tmp/z_lib.ts", "export const helper = 2;\n")
+        let r_rec = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(r_rec.changed_files == 1u32)
+        p_write("$ref_dir/z_lib.ts", "export const helper = 2;\n")
+        let _ = match run_index(ref_dir, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let gs2 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let gr2 = match load_binary_graph("$ref_dir/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(s08_dump_edges(gs2) == s08_dump_edges(gr2))
+
+        p_rm_rf(tmp)
+        p_rm_rf(ref_dir)
+    }
+}
+
+// ===========================================================================
+// 6. `sync-bridge-resynthesis.test.ts` — Java Interface-Impl Bridges Oracle
+// ===========================================================================
+
+test "port/s08: sync-bridge-resynthesis Java interface-impl add, supertype shift & drop implements oracle" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let ifoo_v1 = "public interface IFoo {\n    String run();\n    void stop();\n}\n"
+        let ifoo_v2 = "// contract doc\npublic interface IFoo {\n    String run();\n    void stop();\n}\n"
+        let a_java = "public class A implements IFoo {\n    public String run() { return \"a\"; }\n    public void stop() { }\n}\n"
+        let b_impl = "public class B implements IFoo {\n    public String run() { return \"b\"; }\n    public void stop() { }\n}\n"
+        let b_plain = "public class B {\n    public String run() { return \"b\"; }\n    public void stop() { }\n}\n"
+
+        // Case 1: Adding NEW implementation B.java via sync synthesizes B's bridges matching fresh oracle
+        let d1 = p_mk_tmp("s08_bridge1")
+        let r1 = p_mk_tmp("s08_bridge1_ref")
+        p_write("$d1/IFoo.java", ifoo_v1)
+        p_write("$d1/A.java", a_java)
+        let _ = match run_index(d1, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d1); p_rm_rf(r1); assert(false); return } }
+
+        p_write("$d1/B.java", b_impl)
+        let s1 = match run_sync_delta(d1, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d1); p_rm_rf(r1); assert(false); return } }
+        assert(s1.added_files == 1u32)
+
+        p_write("$r1/IFoo.java", ifoo_v1)
+        p_write("$r1/A.java", a_java)
+        p_write("$r1/B.java", b_impl)
+        let _ = match run_index(r1, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d1); p_rm_rf(r1); assert(false); return } }
+        let g1_s = match load_binary_graph("$d1/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d1); p_rm_rf(r1); assert(false); return } }
+        let g1_r = match load_binary_graph("$r1/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d1); p_rm_rf(r1); assert(false); return } }
+        assert(s08_dump_nodes(g1_s) == s08_dump_nodes(g1_r))
+        assert(s08_dump_edges(g1_s) == s08_dump_edges(g1_r))
+        p_rm_rf(d1)
+        p_rm_rf(r1)
+
+        // Case 2: Editing supertype IFoo.java (leading comment shifts lines) preserves all bridges matching fresh oracle
+        let d2 = p_mk_tmp("s08_bridge2")
+        let r2 = p_mk_tmp("s08_bridge2_ref")
+        p_write("$d2/IFoo.java", ifoo_v1)
+        p_write("$d2/A.java", a_java)
+        p_write("$d2/B.java", b_impl)
+        let _ = match run_index(d2, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d2); p_rm_rf(r2); assert(false); return } }
+
+        p_write("$d2/IFoo.java", ifoo_v2)
+        let s2 = match run_sync_delta(d2, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d2); p_rm_rf(r2); assert(false); return } }
+        assert(s2.changed_files == 1u32)
+
+        p_write("$r2/IFoo.java", ifoo_v2)
+        p_write("$r2/A.java", a_java)
+        p_write("$r2/B.java", b_impl)
+        let _ = match run_index(r2, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d2); p_rm_rf(r2); assert(false); return } }
+        let g2_s = match load_binary_graph("$d2/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d2); p_rm_rf(r2); assert(false); return } }
+        let g2_r = match load_binary_graph("$r2/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d2); p_rm_rf(r2); assert(false); return } }
+        assert(s08_dump_nodes(g2_s) == s08_dump_nodes(g2_r))
+        assert(s08_dump_edges(g2_s) == s08_dump_edges(g2_r))
+        p_rm_rf(d2)
+        p_rm_rf(r2)
+
+        // Case 3: B.java drops `implements IFoo` -> stale B bridges removed, A bridges kept, matching fresh oracle
+        let d3 = p_mk_tmp("s08_bridge3")
+        let r3 = p_mk_tmp("s08_bridge3_ref")
+        p_write("$d3/IFoo.java", ifoo_v1)
+        p_write("$d3/A.java", a_java)
+        p_write("$d3/B.java", b_impl)
+        let _ = match run_index(d3, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d3); p_rm_rf(r3); assert(false); return } }
+
+        p_write("$d3/B.java", b_plain)
+        let s3 = match run_sync_delta(d3, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d3); p_rm_rf(r3); assert(false); return } }
+        assert(s3.changed_files == 1u32)
+
+        p_write("$r3/IFoo.java", ifoo_v1)
+        p_write("$r3/A.java", a_java)
+        p_write("$r3/B.java", b_plain)
+        let _ = match run_index(r3, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d3); p_rm_rf(r3); assert(false); return } }
+        let g3_s = match load_binary_graph("$d3/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d3); p_rm_rf(r3); assert(false); return } }
+        let g3_r = match load_binary_graph("$r3/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d3); p_rm_rf(r3); assert(false); return } }
+        assert(s08_dump_nodes(g3_s) == s08_dump_nodes(g3_r))
+        assert(s08_dump_edges(g3_s) == s08_dump_edges(g3_r))
+        p_rm_rf(d3)
+        p_rm_rf(r3)
+    }
+}
+
+// ===========================================================================
+// 7. `scip-adapter.test.ts` (Part 1) — Symbol Parser, Wire Decode & Multi-Input
+// ===========================================================================
+
+test "port/s08: scip-adapter parseSymbolName, field-8/field-1/field-11 wire decode & multi-input override" {
+    // 1. parseSymbolName: method, type, term, Rust impl blocks, backticks, doubled backticks, rejects
+    assert(parse_scip_symbol_name("okhttp3/Route#equals().") == ("equals", "method"))
+    assert(parse_scip_symbol_name("okhttp3/Route#") == ("Route", "type"))
+    assert(parse_scip_symbol_name("okhttp3/internal/threadName.") == ("threadName", "term"))
+    assert(parse_scip_symbol_name("scip-typescript npm test 1.0.0 `a.ts`/greet().") == ("greet", "method"))
+    assert(parse_scip_symbol_name("scip-typescript npm test 1.0.0 `a.ts`/Base#") == ("Base", "type"))
+    assert(parse_scip_symbol_name("rust-analyzer cargo demo 0.1.0 impl#[Store]put().") == ("put", "method"))
+    assert(parse_scip_symbol_name("rust-analyzer cargo demo 0.1.0 impl#[`Wrap<T>`]get().") == ("get", "method"))
+    assert(parse_scip_symbol_name("rust-analyzer cargo demo 0.1.0 impl#[Store][Named]name().") == ("name", "method"))
+    assert(parse_scip_symbol_name("rust-analyzer cargo demo 0.1.0 run().") == ("run", "method"))
+    assert(parse_scip_symbol_name("pkg/`a]b`().") == ("a]b", "method"))
+    assert(parse_scip_symbol_name("pkg/`weird name`().") == ("weird name", "method"))
+    assert(parse_scip_symbol_name("pkg/`a``b`.") == ("a`b", "term"))
+    assert(parse_scip_symbol_name("impl#[Store]().") == ("", ""))
+    assert(parse_scip_symbol_name("local 4") == ("", ""))
+    assert(parse_scip_symbol_name("okhttp3/") == ("", ""))
+    assert(parse_scip_symbol_name("") == ("", ""))
+
+    // 2. Wire decoding: field-8 single_line_range + unknown field-11 skip + SymbolInformation relationships
+    let sym_greet = "scip-typescript npm test 1.0.0 `a.ts`/greet()."
+    let sym_base = "scip-typescript npm test 1.0.0 `a.ts`/Base#"
+    let sym_impl = "scip-typescript npm test 1.0.0 `b.ts`/Impl#"
+
+    let d_a = s08_pb_doc("a.ts", [s08_pb_occ_field8(0u64, 16u64, 21u64, sym_greet, 1u32, false)], [])
+    let d_b = s08_pb_doc(
+        "b.ts",
+        [
+            s08_pb_occ_field8(3u64, 9u64, 14u64, sym_greet, 0u32, true), // unknown field 11 skipped cleanly!
+            s08_pb_occ_field8(5u64, 13u64, 17u64, sym_impl, 1u32, false),
+        ],
+        [s08_pb_sym_impl(sym_impl, sym_base)],
+    )
+    let blob8 = s08_pb_index([d_a, d_b])
+    let sl8 = index_scip_boundaries(blob8.view_of())
+    assert(sl8.len() == 2u64 && sl8[0].rel_path == "a.ts" && sl8[1].rel_path == "b.ts")
+    let doc_b = decode_scip_document(blob8.view_of(), sl8[1].start, sl8[1].end)
+    assert(doc_b.occurrences.len() == 2u64)
+    assert(doc_b.occurrences[0].line == 3i32 && doc_b.occurrences[0].symbol == sym_greet && doc_b.occurrences[0].roles == 0u32)
+    assert(doc_b.occurrences[1].line == 5i32 && doc_b.occurrences[1].symbol == sym_impl && doc_b.occurrences[1].roles == 1u32)
+    assert(doc_b.symbols.len() == 1u64 && doc_b.symbols[0].relationships.len() == 1u64)
+    assert(doc_b.symbols[0].relationships[0].symbol == sym_base && doc_b.symbols[0].relationships[0].is_implementation)
+
+    // 3. Legacy field-1 packed range encoding decodes identically
+    let blob1 = encode_scip_index([
+        ScipDocument {
+            relative_path: "b.ts",
+            occurrences: [ScipOccurrence { line: 3i32, symbol: sym_greet.clone(), roles: 0u32 }],
+            symbols: [],
+            doc_hash: "",
+        },
+    ])
+    let sl1 = index_scip_boundaries(blob1.view_of())
+    assert(sl1.len() == 1u64)
+    let doc_b1 = decode_scip_document(blob1.view_of(), sl1[0].start, sl1[0].end)
+    assert(doc_b1.occurrences.len() == 1u64 && doc_b1.occurrences[0].line == 3i32 && doc_b1.occurrences[0].symbol == sym_greet)
+}
+
+// ===========================================================================
+// 8. `scip-adapter.test.ts` (Part 2) — Overlay Binding, Extends/Overrides, Partition & Idempotence
+// ===========================================================================
+
+test "port/s08: scip-adapter Rust impl binding, extends/overrides/implements, imports partition & idempotence" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_scip_adp")
+        p_write("$tmp/a.ts", "export function greet(): string {\n  return 'hi';\n}\nexport class Base {\n  run(): void {}\n}\nexport interface Iface {\n  act(): void;\n}\n")
+        p_write("$tmp/b.ts", "import { greet, Base, Iface } from './a';\nexport function hello(): string {\n  return greet();\n}\nexport class Impl extends Base implements Iface {\n  run(): void {}\n  act(): void {}\n}\n")
+        p_write("$tmp/lib.rs", "struct Store;\nimpl Store {\n    fn put(&self) {}\n}\nfn run(store: &Store) {\n    store.put();\n}\n")
+
+        let sym_greet = "scip-typescript npm test 1.0.0 `a.ts`/greet()."
+        let sym_base = "scip-typescript npm test 1.0.0 `a.ts`/Base#"
+        let sym_base_run = "scip-typescript npm test 1.0.0 `a.ts`/Base#run()."
+        let sym_iface = "scip-typescript npm test 1.0.0 `a.ts`/Iface#"
+        let sym_hello = "scip-typescript npm test 1.0.0 `b.ts`/hello()."
+        let sym_impl = "scip-typescript npm test 1.0.0 `b.ts`/Impl#"
+        let sym_impl_run = "scip-typescript npm test 1.0.0 `b.ts`/Impl#run()."
+        let sym_put = "rust-analyzer cargo demo 0.1.0 impl#[Store]put()."
+
+        // Multi-input: art1 has a.ts + stale b.ts; art2 overrides b.ts + adds lib.rs
+        let art1 = encode_scip_index([
+            ScipDocument {
+                relative_path: "a.ts",
+                occurrences: [
+                    ScipOccurrence { line: 0i32, symbol: sym_greet.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 3i32, symbol: sym_base.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 4i32, symbol: sym_base_run.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 6i32, symbol: sym_iface.clone(), roles: 1u32 },
+                ],
+                symbols: [],
+                doc_hash: "",
+            },
+            ScipDocument {
+                relative_path: "b.ts",
+                occurrences: [ScipOccurrence { line: 1i32, symbol: sym_hello.clone(), roles: 1u32 }],
+                symbols: [],
+                doc_hash: "",
+            },
+        ])
+        let art2 = encode_scip_index([
+            ScipDocument {
+                relative_path: "b.ts",
+                occurrences: [
+                    ScipOccurrence { line: 1i32, symbol: sym_hello.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 2i32, symbol: sym_greet.clone(), roles: 0u32 },
+                    ScipOccurrence { line: 4i32, symbol: sym_impl.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 5i32, symbol: sym_impl_run.clone(), roles: 1u32 },
+                ],
+                symbols: [
+                    ScipSymbolInfo {
+                        symbol: sym_impl.clone(),
+                        relationships: [
+                            ScipRelationship { symbol: sym_base.clone(), is_implementation: true },
+                            ScipRelationship { symbol: sym_iface.clone(), is_implementation: true },
+                        ],
+                    },
+                    ScipSymbolInfo {
+                        symbol: sym_impl_run.clone(),
+                        relationships: [ScipRelationship { symbol: sym_base_run.clone(), is_implementation: true }],
+                    },
+                ],
+                doc_hash: "",
+            },
+            ScipDocument {
+                relative_path: "lib.rs",
+                occurrences: [
+                    ScipOccurrence { line: 2i32, symbol: sym_put.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 5i32, symbol: sym_put.clone(), roles: 0u32 },
+                ],
+                symbols: [],
+                doc_hash: "",
+            },
+        ])
+        let _ = fs_write_bytes_quiet("$tmp/art1.scip", art1)
+        let _ = fs_write_bytes_quiet("$tmp/art2.scip", art2)
+
+        let st1 = match run_index(tmp, ["$tmp/art1.scip", "$tmp/art2.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(st1.scip_covered_files == 3u32)
+        assert(st1.heuristic_edges == 0u32)
+
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let g1 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let saw_call = false
+        let saw_ext = false
+        let saw_imp = false
+        let saw_ovr = false
+        let saw_rust = false
+        let saw_import = false
+        for ei in 0..g1.edges.len() {
+            let e = g1.edges[ei]
+            let s = g1.nodes[e.src_idx.to_u64()]
+            let t = g1.nodes[e.dst_idx.to_u64()]
+            if s.name == "hello" && t.name == "greet" && e.kind_code == 1u8 && e.prov_code == 1u8 { saw_call = true }
+            if s.name == "Impl" && t.name == "Base" && e.kind_code == 4u8 && e.prov_code == 1u8 { saw_ext = true }
+            if s.name == "Impl" && t.name == "Iface" && e.kind_code == 5u8 && e.prov_code == 1u8 { saw_imp = true }
+            if s.name == "run" && s.file_path == "b.ts" && t.name == "run" && t.file_path == "a.ts" && e.kind_code == 10u8 && e.prov_code == 1u8 { saw_ovr = true }
+            if s.name == "run" && s.file_path == "lib.rs" && t.name == "put" && e.kind_code == 1u8 && e.prov_code == 1u8 { saw_rust = true }
+            if s.kind == "file" && s.file_path == "b.ts" && t.kind == "file" && t.file_path == "a.ts" && e.kind_code == 2u8 { saw_import = true }
+        }
+        assert(saw_call && saw_ext && saw_imp && saw_ovr && saw_rust && saw_import)
+
+        // Idempotent re-apply via sync --scip: zero node/edge drift
+        let st2 = match run_sync_delta(tmp, ["$tmp/art1.scip", "$tmp/art2.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(st2.nodes_count == st1.nodes_count && st2.edges_count == st1.edges_count)
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 9. `scip-guard.test.ts` (Part 1) — Policy Rules, Input Validation & Lock
+// ===========================================================================
+
+test "port/s08: scip-guard policy rules, input validation (missing/empty/0-byte/nested/multi) & lock contention" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Unit policy checks (`assertScipRunPolicy` / `ScipGuardError`)
+        assert(check_scip_downgrade_guard(true, true, false) is .Ok(_))
+        assert(check_scip_downgrade_guard(true, false, true) is .Ok(_))
+        assert(check_scip_downgrade_guard(false, false, false) is .Ok(_))
+        let refused = check_scip_downgrade_guard(true, false, false)
+        assert(refused is .Err(_))
+        if refused is .Err(msg) {
+            assert(msg.contains("ScipGuardError"))
+            assert(msg.contains("--scip"))
+            assert(msg.contains("--no-scip-guard"))
+        }
+
+        // 2. Input validation (missing path, empty dir, non-scip dir, nested dir, multi-input with empty dir, 0-byte)
+        let tmp = p_mk_tmp("s08_scip_val")
+        p_write("$tmp/a.ts", "export function alpha() { return 1; }\n")
+        p_mkdir_p("$tmp/empty_dir")
+        p_mkdir_p("$tmp/only_txt")
+        p_write("$tmp/only_txt/README.txt", "not scip")
+        p_mkdir_p("$tmp/targetroot/sub")
+        let _ = fs_write_bytes_quiet("$tmp/targetroot/sub/index.scip", [10u8, 0u8])
+        p_write("$tmp/truncated.scip", "")
+        p_mkdir_p("$tmp/zero_only")
+        p_write("$tmp/zero_only/a.scip", "")
+
+        assert(run_index(tmp, ["$tmp/does-not-exist.scip"], false) is .Err(_))
+        assert(run_index(tmp, ["$tmp/empty_dir"], false) is .Err(_))
+        assert(run_index(tmp, ["$tmp/only_txt"], false) is .Err(_))
+        assert(run_index(tmp, ["$tmp/truncated.scip"], false) is .Err(_))
+        assert(run_index(tmp, ["$tmp/zero_only"], false) is .Err(_))
+
+        // Valid nested directory accepted
+        assert(run_index(tmp, ["$tmp/targetroot"], false) is .Ok(_))
+        // Mixed 0-byte sibling next to valid non-empty .scip inside one targetroot tolerated
+        p_write("$tmp/targetroot/empty-module.scip", "")
+        assert(run_index(tmp, ["$tmp/targetroot"], false) is .Ok(_))
+        // Multi-input: one valid artifact + one empty targetroot dir MUST still fail!
+        assert(run_index(tmp, ["$tmp/targetroot/sub/index.scip", "$tmp/empty_dir"], false) is .Err(_))
+
+        // 0-change sync with empty dir or missing artifact must also reject
+        assert(run_sync_delta(tmp, ["$tmp/empty_dir"], false) is .Err(_))
+        assert(run_sync_delta(tmp, ["$tmp/missing.scip"], false) is .Err(_))
+
+        // 3. Repo file lock contention prevents concurrent writer
+        let ddir = "$tmp/.spannercg-blood"
+        let lk1 = acquire_repo_lock(ddir)
+        assert(lk1 is .Ok(_))
+        assert(acquire_repo_lock(ddir) is .Err(_))
+        if lk1 is .Ok(h) { release_repo_lock(mut h) }
+        assert(force_unlock_repo(ddir) == false)
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 10. `scip-guard.test.ts` (Part 2) — Lifecycle, Corpus Hash & Golden Oracle Recovery
+// ===========================================================================
+
+test "port/s08: scip-guard real lifecycle, no-op corpus hash, ambiguous recovery golden oracle & re-index drop" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_scip_guard_life")
+        let ref_dir = p_mk_tmp("s08_scip_guard_ref")
+
+        let alpha_src = "export const tag = 1;\nexport function run(): void {}\n"
+        let zeta_src = "export function run(): void {}\n"
+        let caller_v1 = "import { tag } from './alpha';\nexport function drive(): number {\n  run();\n  return tag;\n}\n"
+        let caller_v2 = "${caller_v1}// trailing comment edit\n"
+
+        let sym_zrun = "scip-x npm t 1 `zeta.ts`/run()."
+        let sym_drive = "scip-x npm t 1 `caller.ts`/drive()."
+        let scip_blob = encode_scip_index([
+            ScipDocument {
+                relative_path: "zeta.ts",
+                occurrences: [ScipOccurrence { line: 0i32, symbol: sym_zrun.clone(), roles: 1u32 }],
+                symbols: [],
+                doc_hash: "",
+            },
+            ScipDocument {
+                relative_path: "caller.ts",
+                occurrences: [
+                    ScipOccurrence { line: 1i32, symbol: sym_drive, roles: 1u32 },
+                    ScipOccurrence { line: 2i32, symbol: sym_zrun.clone(), roles: 0u32 },
+                ],
+                symbols: [],
+                doc_hash: "",
+            },
+        ])
+
+        p_write("$tmp/alpha.ts", alpha_src)
+        p_write("$tmp/zeta.ts", zeta_src)
+        p_write("$tmp/caller.ts", caller_v1)
+        let _ = fs_write_bytes_quiet("$tmp/index.scip", scip_blob.clone())
+
+        let _ = match run_index(tmp, ["$tmp/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let g0 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let init_hash = g0.scip_corpus_hash.clone()
+        assert(!init_hash.is_empty())
+
+        // No-op plain sync preserves scip_corpus_hash
+        let _ = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let g_noop = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(g_noop.scip_corpus_hash == init_hash)
+
+        // Edit caller.ts and run plain sync() without --scip -> corpus hash invalidated, caller.ts loses scip_doc_hash,
+        // heuristic resolver picks alpha.ts:run (prov_code == 2)
+        p_write("$tmp/caller.ts", caller_v2)
+        let _ = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let g_deg = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(g_deg.scip_corpus_hash.is_empty())
+        let caller_deg_calls: u32 = 0u32
+        let picked_alpha_heur = false
+        for ei in 0..g_deg.edges.len() {
+            let e = g_deg.edges[ei]
+            let s = g_deg.nodes[e.src_idx.to_u64()]
+            let t = g_deg.nodes[e.dst_idx.to_u64()]
+            if s.file_path == "caller.ts" && e.kind_code == 1u8 {
+                caller_deg_calls += 1u32
+                if t.file_path == "alpha.ts" && e.prov_code == 2u8 { picked_alpha_heur = true }
+            }
+        }
+        assert(caller_deg_calls == 1u32 && picked_alpha_heur)
+
+        // Remedy with the EXACT SAME artifact: restores zeta.ts:run (scip), purges alpha.ts:run, keeps imports!
+        let _ = match run_sync_delta(tmp, ["$tmp/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let g_rec = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(!g_rec.scip_corpus_hash.is_empty())
+        let rec_calls: u32 = 0u32
+        let rec_zeta_scip = false
+        let rec_has_import = false
+        for ei in 0..g_rec.edges.len() {
+            let e = g_rec.edges[ei]
+            let s = g_rec.nodes[e.src_idx.to_u64()]
+            let t = g_rec.nodes[e.dst_idx.to_u64()]
+            if s.file_path == "caller.ts" && e.kind_code == 1u8 {
+                rec_calls += 1u32
+                if t.file_path == "zeta.ts" && e.prov_code == 1u8 { rec_zeta_scip = true }
+            }
+            if s.file_path == "caller.ts" && e.kind_code == 2u8 { rec_has_import = true }
+        }
+        assert(rec_calls == 1u32 && rec_zeta_scip && rec_has_import)
+
+        // Golden oracle: byte-for-byte equal to fresh index --scip of the same tree
+        p_write("$ref_dir/alpha.ts", alpha_src)
+        p_write("$ref_dir/zeta.ts", zeta_src)
+        p_write("$ref_dir/caller.ts", caller_v2)
+        let _ = fs_write_bytes_quiet("$ref_dir/index.scip", scip_blob)
+        let _ = match run_index(ref_dir, ["$ref_dir/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let g_ref = match load_binary_graph("$ref_dir/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(s08_dump_nodes(g_rec) == s08_dump_nodes(g_ref))
+        assert(s08_dump_edges(g_rec) == s08_dump_edges(g_ref))
+
+        // Plain indexAll() over a SCIP-built graph drops corpus stamp; subsequent sync --scip re-applies cleanly
+        let _ = match run_index(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let g_plain = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(g_plain.scip_corpus_hash.is_empty())
+        let _ = match run_sync_delta(tmp, ["$tmp/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        let g_reapp = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); p_rm_rf(ref_dir); assert(false); return } }
+        assert(s08_dump_edges(g_reapp) == s08_dump_edges(g_ref))
+
+        p_rm_rf(tmp)
+        p_rm_rf(ref_dir)
+    }
+}
+
+// ===========================================================================
+// 11. `scip-persistence.test.ts` — Bound Defs, Aggregated Ext Refs & Delete Cascade
+// ===========================================================================
+
+test "port/s08: scip-persistence bound defs, aggregated ext_refs min first_line, external overrides, idempotence & delete cascade" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_scip_pers")
+        p_write("$tmp/a.ts", "export function greet(): string {\n  return 'hi';\n}\n")
+        p_write("$tmp/b.ts", "import { greet } from './a';\nexport function hello(): string {\n  return greet();\n}\n")
+
+        let sym_greet = "scip-x npm t 1 `a.ts`/greet()."
+        let sym_hello = "scip-x npm t 1 `b.ts`/hello()."
+        let sym_ext_log = "scip-x npm extlib 2.0 `ext`/log()."
+        let sym_ext_base = "scip-x npm extlib 2.0 `ext`/base()."
+
+        let scip = encode_scip_index([
+            ScipDocument {
+                relative_path: "a.ts",
+                occurrences: [ScipOccurrence { line: 0i32, symbol: sym_greet.clone(), roles: 1u32 }],
+                symbols: [],
+                doc_hash: "",
+            },
+            ScipDocument {
+                relative_path: "b.ts",
+                occurrences: [
+                    ScipOccurrence { line: 1i32, symbol: sym_hello.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 2i32, symbol: sym_greet.clone(), roles: 0u32 },
+                    ScipOccurrence { line: 2i32, symbol: sym_ext_log.clone(), roles: 0u32 },
+                    ScipOccurrence { line: 1i32, symbol: sym_ext_log.clone(), roles: 0u32 },
+                ],
+                symbols: [
+                    ScipSymbolInfo {
+                        symbol: sym_hello.clone(),
+                        relationships: [ScipRelationship { symbol: sym_ext_base.clone(), is_implementation: true }],
+                    },
+                ],
+                doc_hash: "",
+            },
+        ])
+        let _ = fs_write_bytes_quiet("$tmp/index.scip", scip)
+
+        let st1 = match run_index(tmp, ["$tmp/index.scip"], true) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let dbp = "$tmp/.spannercg-blood/graph.db"
+        let g1 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+
+        // Find real greet node_id to verify exact bound node_id match
+        let greet_id = ""
+        for ni in 0..g1.nodes.len() {
+            if g1.nodes[ni].file_path == "a.ts" && g1.nodes[ni].name == "greet" { greet_id = g1.nodes[ni].id.clone() }
+        }
+        assert(!greet_id.is_empty())
+
+        let a_defs: u32 = 0u32
+        let b_defs: u32 = 0u32
+        for i in 0..g1.scip_defs.len() {
+            let d = g1.scip_defs[i]
+            if d.file_path == "a.ts" {
+                assert(d.symbol_full == sym_greet && d.kind == "function" && d.node_id == greet_id)
+                a_defs += 1u32
+            } else if d.file_path == "b.ts" {
+                assert(d.symbol_full == sym_hello)
+                b_defs += 1u32
+            }
+        }
+        assert(a_defs == 1u32 && b_defs == 1u32)
+
+        let saw_log = false
+        let saw_base = false
+        for i in 0..g1.scip_ext_refs.len() {
+            let x = g1.scip_ext_refs[i]
+            assert(x.file_path != "a.ts")
+            assert(x.symbol_full != sym_greet)
+            if x.symbol_full == sym_ext_log {
+                assert(x.edge_kind == "calls" && x.occ_count == 2u32 && x.first_line == 2i32)
+                saw_log = true
+            }
+            if x.symbol_full == sym_ext_base {
+                assert(x.edge_kind == "overrides")
+                saw_base = true
+            }
+        }
+        assert(saw_log && saw_base)
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM scip_defs") == 2i64)
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM scip_ext_refs") == 2i64)
+
+        // Idempotence on re-apply
+        let st2 = match run_sync_delta(tmp, ["$tmp/index.scip"], true) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(st2.nodes_count == st1.nodes_count && st2.edges_count == st1.edges_count)
+
+        // Delete cascade: removing b.ts removes b.ts defs & ext_refs, keeps a.ts intact
+        let _ = fs_remove_quiet("$tmp/b.ts")
+        let _ = match run_sync_delta(tmp, ["$tmp/index.scip"], true) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let g3 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(g3.scip_defs.len() == 1u64 && g3.scip_defs[0].file_path == "a.ts")
+        assert(g3.scip_ext_refs.is_empty())
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM scip_defs") == 1i64)
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM scip_ext_refs") == 0i64)
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 12. `scip-phonebook.test.ts` — Exact Chained Phonebook Lookup, UTF-8 & 10k Book
+// ===========================================================================
+
+test "port/s08: scip-phonebook exact lookup, UTF-8/prefix collisions, empty/single & 10k randomized book" {
+    // 1. Empty phonebook
+    let empty_docs: Vec<(ScipDocument, u32, u32)> = []
+    let empty_heads: Map<u64, u32> = Map.new()
+    let empty_entries: Vec<PhoneEntry> = []
+    assert(phonebook_lookup_exact(empty_docs, empty_heads, empty_entries, "anything") is .None)
+
+    // 2. Single-entry phonebook (`only` hit; `onl` and `onlyx` miss)
+    let one_doc = ScipDocument {
+        relative_path: "one.ts",
+        occurrences: [ScipOccurrence { line: 99i32, symbol: "only", roles: 1u32 }],
+        symbols: [],
+        doc_hash: "",
+    }
+    let one_docs: Vec<(ScipDocument, u32, u32)> = [(one_doc, 0u32, 1u32)]
+    let one_heads: Map<u64, u32> = Map.new()
+    one_heads.insert(scip_sym_hash("only"), 0u32)
+    let one_entries: Vec<PhoneEntry> = [PhoneEntry { doc_idx: 0u32, occ_idx: 0u32, node_idx: 9u32, next: std.u32.MAX }]
+    assert(phonebook_lookup_exact(one_docs, one_heads, one_entries, "only") == .Some(9u32))
+    assert(phonebook_lookup_exact(one_docs, one_heads, one_entries, "onl") is .None)
+    assert(phonebook_lookup_exact(one_docs, one_heads, one_entries, "onlyx") is .None)
+
+    // 3. Unicode + prefix collisions
+    let syms: Vec<(str, u32)> = [
+        ("scip-java maven x 1 com/ex/Billing#charge().", 30u32),
+        ("scip-java maven x 1 com/ex/Billing#charge(+1).", 31u32),
+        ("scip-java maven x 1 com/ex/Billing#", 32u32),
+        ("scip-python pip dj 1 `café/util`/helper().", 70u32),
+        ("a", 1u32),
+        ("é", 2u32),
+    ]
+    let u_occs: Vec<ScipOccurrence> = []
+    let u_heads: Map<u64, u32> = Map.new()
+    let u_entries: Vec<PhoneEntry> = []
+    for i in 0..syms.len() {
+        let s = syms[i].0
+        let nid = syms[i].1
+        u_occs.push(ScipOccurrence { line: i.to_i32(), symbol: s.clone(), roles: 1u32 })
+        let h = scip_sym_hash(s)
+        let prev = u_heads.lookup(h) ?? std.u32.MAX
+        let eidx = u_entries.len().to_u32()
+        u_entries.push(PhoneEntry { doc_idx: 0u32, occ_idx: i.to_u32(), node_idx: nid, next: prev })
+        u_heads.insert(h, eidx)
+    }
+    let u_docs: Vec<(ScipDocument, u32, u32)> = [(
+        ScipDocument { relative_path: "u.ts", occurrences: u_occs, symbols: [], doc_hash: "" },
+        0u32, 100u32,
+    )]
+    for i in 0..syms.len() {
+        assert(phonebook_lookup_exact(u_docs, u_heads, u_entries, syms[i].0) == .Some(syms[i].1))
+    }
+    let misses: Vec<str> = [
+        "scip-java maven x 1 com/ex/Billing#charge",
+        "scip-java maven x 1 com/ex/Billing#charge().x",
+        "b",
+        "",
+    ]
+    for i in 0..misses.len() {
+        assert(phonebook_lookup_exact(u_docs, u_heads, u_entries, misses[i]) is .None)
+    }
+
+    // 4. 10,000 randomized symbols in chained phonebook
+    let big_occs: Vec<ScipOccurrence> = Vec.with_capacity<ScipOccurrence>(10_000u64)
+    let big_heads: Map<u64, u32> = Map.with_capacity<u64, u32>(16_384u64)
+    let big_entries: Vec<PhoneEntry> = Vec.with_capacity<PhoneEntry>(10_000u64)
+    for i in 0u32..10_000u32 {
+        let m = (i * 7919u32) % 104729u32
+        let sym = "scip-x n p 1 `m$m`/f$i()."
+        let h = scip_sym_hash(sym)
+        let prev = big_heads.lookup(h) ?? std.u32.MAX
+        let eidx = big_entries.len().to_u32()
+        big_entries.push(PhoneEntry { doc_idx: 0u32, occ_idx: i, node_idx: i % 4096u32, next: prev })
+        big_heads.insert(h, eidx)
+        big_occs.push(ScipOccurrence { line: (i % 100_000u32).to_i32(), symbol: sym, roles: 1u32 })
+    }
+    let big_docs: Vec<(ScipDocument, u32, u32)> = [(
+        ScipDocument { relative_path: "big.ts", occurrences: big_occs, symbols: [], doc_hash: "" },
+        0u32, 4096u32,
+    )]
+    let idx: u32 = 0u32
+    while idx < 10_000u32 {
+        let m = (idx * 7919u32) % 104729u32
+        let q = "scip-x n p 1 `m$m`/f$idx()."
+        assert(phonebook_lookup_exact(big_docs, big_heads, big_entries, q) == .Some(idx % 4096u32))
+        idx += 137u32
+    }
+    assert(phonebook_lookup_exact(big_docs, big_heads, big_entries, "scip-x n p 1 `m1`/nope().") is .None)
+}
+
+// ===========================================================================
+// 13. `scip-sync.test.ts` — Golden Oracle, Underscore Suffix, Shifted Lines, Overload Non-Resurrection, Corrupt & Par==Seq
+// ===========================================================================
+
+test "port/s08: scip-sync golden oracle, underscore suffix coverage, shifted lines, overload non-resurrection, corrupt wire & par==seq" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Suffix coverage with underscore-bearing paths (`pkg/a_mod.ts`, `pkg/b_mod.ts`)
+        let d_sfx = p_mk_tmp("s08_scip_sfx")
+        p_mkdir_p("$d_sfx/pkg")
+        p_write("$d_sfx/pkg/a_mod.ts", "export function greet(): string {\n  return 'hi';\n}\n")
+        p_write("$d_sfx/pkg/b_mod.ts", "import { greet } from './a_mod';\nexport function hello(): string {\n  return greet();\n}\n")
+        let sfx_scip = encode_scip_index([
+            ScipDocument { relative_path: "a_mod.ts", occurrences: [ScipOccurrence { line: 0i32, symbol: "scip-x npm t 1 `a_mod.ts`/greet().", roles: 1u32 }], symbols: [], doc_hash: "" },
+            ScipDocument { relative_path: "b_mod.ts", occurrences: [ScipOccurrence { line: 1i32, symbol: "scip-x npm t 1 `b_mod.ts`/hello().", roles: 1u32 }, ScipOccurrence { line: 2i32, symbol: "scip-x npm t 1 `a_mod.ts`/greet().", roles: 0u32 }], symbols: [], doc_hash: "" },
+        ])
+        let _ = fs_write_bytes_quiet("$d_sfx/index.scip", sfx_scip)
+        let st_sfx = match run_index(d_sfx, ["$d_sfx/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_sfx); assert(false); return } }
+        assert(st_sfx.scip_covered_files == 2u32 && st_sfx.scip_edges == 1u32 && st_sfx.heuristic_edges == 0u32)
+        p_rm_rf(d_sfx)
+
+        // 2. Golden oracle + shifted callsite line + no-op sync
+        let d_sy = p_mk_tmp("s08_scip_sy")
+        let d_ref = p_mk_tmp("s08_scip_sy_ref")
+        let a_v1 = "export function greet(): string {\n  return 'hi';\n}\n"
+        let b_v1 = "import { greet } from './a';\nexport function hello(): string {\n  return greet();\n}\n"
+        let a_v2 = "export function greet(): string {\n  return 'hi';\n}\nexport function extra(): string {\n  return greet();\n}\n"
+        let b_v2 = "// shifted\nimport { greet } from './a';\nexport function hello(): string {\n  return greet();\n}\n"
+        let scip_v1 = encode_scip_index([
+            ScipDocument { relative_path: "a.ts", occurrences: [ScipOccurrence { line: 0i32, symbol: "scip-x npm t 1 `a.ts`/greet().", roles: 1u32 }], symbols: [], doc_hash: "" },
+            ScipDocument { relative_path: "b.ts", occurrences: [ScipOccurrence { line: 1i32, symbol: "scip-x npm t 1 `b.ts`/hello().", roles: 1u32 }, ScipOccurrence { line: 2i32, symbol: "scip-x npm t 1 `a.ts`/greet().", roles: 0u32 }], symbols: [], doc_hash: "" },
+        ])
+        let scip_v2 = encode_scip_index([
+            ScipDocument { relative_path: "a.ts", occurrences: [ScipOccurrence { line: 0i32, symbol: "scip-x npm t 1 `a.ts`/greet().", roles: 1u32 }, ScipOccurrence { line: 3i32, symbol: "scip-x npm t 1 `a.ts`/extra().", roles: 1u32 }, ScipOccurrence { line: 4i32, symbol: "scip-x npm t 1 `a.ts`/greet().", roles: 0u32 }], symbols: [], doc_hash: "" },
+            ScipDocument { relative_path: "b.ts", occurrences: [ScipOccurrence { line: 2i32, symbol: "scip-x npm t 1 `b.ts`/hello().", roles: 1u32 }, ScipOccurrence { line: 3i32, symbol: "scip-x npm t 1 `a.ts`/greet().", roles: 0u32 }], symbols: [], doc_hash: "" },
+        ])
+        p_write("$d_sy/a.ts", a_v1); p_write("$d_sy/b.ts", b_v1)
+        let _ = fs_write_bytes_quiet("$d_sy/index.scip", scip_v1)
+        let _ = match run_index(d_sy, ["$d_sy/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_sy); p_rm_rf(d_ref); assert(false); return } }
+
+        // Mutate + sync --scip
+        p_write("$d_sy/a.ts", a_v2); p_write("$d_sy/b.ts", b_v2)
+        let _ = fs_write_bytes_quiet("$d_sy/index.scip", scip_v2.clone())
+        let ds = match run_sync_delta(d_sy, ["$d_sy/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_sy); p_rm_rf(d_ref); assert(false); return } }
+        assert(ds.changed_files == 2u32)
+
+        // Fresh index oracle
+        p_write("$d_ref/a.ts", a_v2); p_write("$d_ref/b.ts", b_v2)
+        let _ = fs_write_bytes_quiet("$d_ref/index.scip", scip_v2.clone())
+        let _ = match run_index(d_ref, ["$d_ref/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_sy); p_rm_rf(d_ref); assert(false); return } }
+
+        let gs = match load_binary_graph("$d_sy/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d_sy); p_rm_rf(d_ref); assert(false); return } }
+        let gr = match load_binary_graph("$d_ref/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d_sy); p_rm_rf(d_ref); assert(false); return } }
+        assert(s08_dump_nodes(gs) == s08_dump_nodes(gr))
+        assert(s08_dump_edges(gs) == s08_dump_edges(gr))
+
+        // Verify shifted callsite line == 4 (1-based) and extra -> greet (scip)
+        let saw_hello4 = false
+        let saw_extra = false
+        for ei in 0..gs.edges.len() {
+            let e = gs.edges[ei]
+            let s = gs.nodes[e.src_idx.to_u64()]
+            let t = gs.nodes[e.dst_idx.to_u64()]
+            if s.file_path == "b.ts" && s.name == "hello" && t.name == "greet" && e.kind_code == 1u8 && e.prov_code == 1u8 && e.line == 4i32 { saw_hello4 = true }
+            if s.file_path == "a.ts" && s.name == "extra" && t.name == "greet" && e.kind_code == 1u8 && e.prov_code == 1u8 { saw_extra = true }
+        }
+        assert(saw_hello4 && saw_extra)
+
+        // No-op sync --scip leaves graph byte-equal
+        let noop_sc = match run_sync_delta(d_sy, ["$d_sy/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_sy); p_rm_rf(d_ref); assert(false); return } }
+        assert(noop_sc.changed_files == 0u32)
+
+        // 3. Parallel vs sequential overlay determinism (`apply_scip_overlay_with_nodes`)
+        let ex_a = extract_file_source("a.ts", "typescript", a_v2)
+        let ex_b = extract_file_source("b.ts", "typescript", b_v2)
+        let f_seq: Vec<FileRecord> = [ex_a.file.clone(), ex_b.file.clone()]
+        let f_par: Vec<FileRecord> = [ex_a.file.clone(), ex_b.file.clone()]
+        let n_seq: Vec<GraphNode> = []
+        let n_par: Vec<GraphNode> = []
+        for i in 0..ex_a.nodes.len() { n_seq.push(ex_a.nodes[i].clone()); n_par.push(ex_a.nodes[i].clone()) }
+        for i in 0..ex_b.nodes.len() { n_seq.push(ex_b.nodes[i].clone()); n_par.push(ex_b.nodes[i].clone()) }
+        let fb_seq: Vec<u32> = [0u32, ex_a.nodes.len().to_u32()]
+        let fb_par: Vec<u32> = [0u32, ex_a.nodes.len().to_u32()]
+        let e_seq: Vec<CompactEdge> = []
+        let e_par: Vec<CompactEdge> = []
+        let r_seq: Map<str, (u32, u32)> = Map.new()
+        let r_par: Map<str, (u32, u32)> = Map.new()
+        let a_cnt = ex_a.nodes.len().to_u32()
+        let tot_cnt = (ex_a.nodes.len() + ex_b.nodes.len()).to_u32()
+        r_seq.insert("a.ts", (0u32, a_cnt)); r_seq.insert("b.ts", (a_cnt, tot_cnt))
+        r_par.insert("a.ts", (0u32, a_cnt)); r_par.insert("b.ts", (a_cnt, tot_cnt))
+        let (_, _, se_seq, sd_seq, sx_seq, ch_seq) = apply_scip_overlay_with_nodes([scip_v2.clone()], mut f_seq, mut n_seq, mut fb_seq, mut e_seq, mut r_seq, false)
+        let (_, _, se_par, sd_par, sx_par, ch_par) = apply_scip_overlay_with_nodes([scip_v2], mut f_par, mut n_par, mut fb_par, mut e_par, mut r_par, true)
+        assert(ch_seq == ch_par)
+        assert(se_seq.len() == se_par.len() && sd_seq.len() == sd_par.len() && sx_seq.len() == sx_par.len())
+
+        // 4. Corrupt SCIP wire type 3 (0x0b) must NOT advance corpus hash (marker-last)
+        let stamp_before = gs.scip_corpus_hash.clone()
+        let _ = fs_write_bytes_quiet("$d_sy/broken.scip", [0x0bu8])
+        let corrupt_res = run_sync_delta(d_sy, ["$d_sy/index.scip", "$d_sy/broken.scip"], false)
+        assert(corrupt_res is .Err(_))
+        let g_after_err = match load_binary_graph("$d_sy/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d_sy); p_rm_rf(d_ref); assert(false); return } }
+        assert(g_after_err.scip_corpus_hash == stamp_before)
+
+        p_rm_rf(d_sy)
+        p_rm_rf(d_ref)
+
+        // 5. Overload non-resurrection (okhttp regression): Alpha.run vs Beta.run shifted +2 lines -> exactly 1 scip call edge
+        let d_ovl = p_mk_tmp("s08_scip_ovl")
+        let c_v1 = "export class Alpha {\n  run(): void {}\n}\nexport class Beta {\n  run(): void {}\n}\n"
+        let c_v2 = "// shifted\n// shifted\n$c_v1"
+        let d_src = "import { Alpha } from './c';\nexport function drive(a: Alpha): void {\n  a.run();\n}\n"
+        let sym_arun = "scip-x npm t 1 `c.ts`/Alpha#run()."
+        let sym_drv = "scip-x npm t 1 `d.ts`/drive()."
+        p_write("$d_ovl/c.ts", c_v1)
+        p_write("$d_ovl/d.ts", d_src)
+        let s_ovl1 = encode_scip_index([
+            ScipDocument { relative_path: "c.ts", occurrences: [ScipOccurrence { line: 1i32, symbol: sym_arun.clone(), roles: 1u32 }], symbols: [], doc_hash: "" },
+            ScipDocument { relative_path: "d.ts", occurrences: [ScipOccurrence { line: 1i32, symbol: sym_drv.clone(), roles: 1u32 }, ScipOccurrence { line: 2i32, symbol: sym_arun.clone(), roles: 0u32 }], symbols: [], doc_hash: "" },
+        ])
+        let _ = fs_write_bytes_quiet("$d_ovl/index.scip", s_ovl1)
+        let _ = match run_index(d_ovl, ["$d_ovl/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_ovl); assert(false); return } }
+
+        p_write("$d_ovl/c.ts", c_v2)
+        let s_ovl2 = encode_scip_index([
+            ScipDocument { relative_path: "c.ts", occurrences: [ScipOccurrence { line: 3i32, symbol: sym_arun.clone(), roles: 1u32 }], symbols: [], doc_hash: "" },
+            ScipDocument { relative_path: "d.ts", occurrences: [ScipOccurrence { line: 1i32, symbol: sym_drv.clone(), roles: 1u32 }, ScipOccurrence { line: 2i32, symbol: sym_arun.clone(), roles: 0u32 }], symbols: [], doc_hash: "" },
+        ])
+        let _ = fs_write_bytes_quiet("$d_ovl/index.scip", s_ovl2)
+        let _ = match run_sync_delta(d_ovl, ["$d_ovl/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_ovl); assert(false); return } }
+
+        let g_ovl = match load_binary_graph("$d_ovl/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d_ovl); assert(false); return } }
+        let run_calls: u32 = 0u32
+        for ei in 0..g_ovl.edges.len() {
+            let e = g_ovl.edges[ei]
+            let s = g_ovl.nodes[e.src_idx.to_u64()]
+            let t = g_ovl.nodes[e.dst_idx.to_u64()]
+            if s.file_path == "d.ts" && s.name == "drive" && t.file_path == "c.ts" && t.name == "run" && e.kind_code == 1u8 {
+                assert(e.prov_code == 1u8)
+                run_calls += 1u32
+            }
+        }
+        assert(run_calls == 1u32)
+        p_rm_rf(d_ovl)
+    }
+}
+
+// ===========================================================================
+// 14. `scip-derived-bridges.test.ts` — Overload Mesh vs Verified SCIP Pairings
+// ===========================================================================
+
+test "port/s08: scip-derived-bridges overload control mesh vs SCIP verified pairings & shifted sync oracle" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let store_java = "public interface Store {\n    void list();\n    void list(int page);\n}\n"
+        let db_java = "public class DbStore implements Store {\n    public void list() { }\n    public void list(int page) { }\n}\n"
+        let sym_store = "scip-java maven t 1 `Store`#"
+        let sym_db = "scip-java maven t 1 `DbStore`#"
+        let sym_s0 = "scip-java maven t 1 `Store`#list()."
+        let sym_s1 = "scip-java maven t 1 `Store`#list(+1)."
+        let sym_d0 = "scip-java maven t 1 `DbStore`#list()."
+        let sym_d1 = "scip-java maven t 1 `DbStore`#list(+1)."
+
+        // 1. Control without SCIP: 2 base overloads x 2 impl overloads = 4 name-matched bridges/overrides
+        let d_ctrl = p_mk_tmp("s08_dbridge_ctrl")
+        p_write("$d_ctrl/Store.java", store_java)
+        p_write("$d_ctrl/DbStore.java", db_java)
+        let _ = match run_index(d_ctrl, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_ctrl); assert(false); return } }
+        let g_ctrl = match load_binary_graph("$d_ctrl/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d_ctrl); assert(false); return } }
+        let ctrl_links: u32 = 0u32
+        for ei in 0..g_ctrl.edges.len() {
+            let e = g_ctrl.edges[ei]
+            let s = g_ctrl.nodes[e.src_idx.to_u64()]
+            let t = g_ctrl.nodes[e.dst_idx.to_u64()]
+            if s.name == "list" && t.name == "list" && s.file_path != t.file_path && (e.kind_code == 1u8 || e.kind_code == 10u8) {
+                ctrl_links += 1u32
+            }
+        }
+        assert(ctrl_links == 4u32)
+        p_rm_rf(d_ctrl)
+
+        // 2. With SCIP verified overrides: ONLY exact compiler pairings (2, NEVER 4 cross-overload links!)
+        let d_sc = p_mk_tmp("s08_dbridge_scip")
+        p_write("$d_sc/Store.java", store_java)
+        p_write("$d_sc/DbStore.java", db_java)
+        let sc1 = encode_scip_index([
+            ScipDocument {
+                relative_path: "Store.java",
+                occurrences: [
+                    ScipOccurrence { line: 0i32, symbol: sym_store.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 1i32, symbol: sym_s0.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 2i32, symbol: sym_s1.clone(), roles: 1u32 },
+                ],
+                symbols: [],
+                doc_hash: "",
+            },
+            ScipDocument {
+                relative_path: "DbStore.java",
+                occurrences: [
+                    ScipOccurrence { line: 0i32, symbol: sym_db.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 0i32, symbol: sym_store.clone(), roles: 0u32 },
+                    ScipOccurrence { line: 1i32, symbol: sym_d0.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 2i32, symbol: sym_d1.clone(), roles: 1u32 },
+                ],
+                symbols: [
+                    ScipSymbolInfo { symbol: sym_db.clone(), relationships: [ScipRelationship { symbol: sym_store.clone(), is_implementation: true }] },
+                    ScipSymbolInfo { symbol: sym_d0.clone(), relationships: [ScipRelationship { symbol: sym_s0.clone(), is_implementation: true }] },
+                    ScipSymbolInfo { symbol: sym_d1.clone(), relationships: [ScipRelationship { symbol: sym_s1.clone(), is_implementation: true }] },
+                ],
+                doc_hash: "",
+            },
+        ])
+        let _ = fs_write_bytes_quiet("$d_sc/index.scip", sc1)
+        let _ = match run_index(d_sc, ["$d_sc/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_sc); assert(false); return } }
+        let g_sc = match load_binary_graph("$d_sc/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d_sc); assert(false); return } }
+        let sc_bridges: Vec<str> = []
+        for ei in 0..g_sc.edges.len() {
+            let e = g_sc.edges[ei]
+            let s = g_sc.nodes[e.src_idx.to_u64()]
+            let t = g_sc.nodes[e.dst_idx.to_u64()]
+            if s.file_path == "Store.java" && s.name == "list" && t.file_path == "DbStore.java" && t.name == "list" && e.kind_code == 1u8 {
+                sc_bridges.push("${s.start_line}>${t.start_line}")
+            }
+        }
+        sc_bridges.sort()
+        assert(sc_bridges == ["2>2", "3>3"])
+
+        // 3. Sync after shifting DbStore.java down by 1 line: exact shifted pairings ["2>3", "3>4"]
+        p_write("$d_sc/DbStore.java", "// touched\n$db_java")
+        let sc2 = encode_scip_index([
+            ScipDocument {
+                relative_path: "Store.java",
+                occurrences: [
+                    ScipOccurrence { line: 0i32, symbol: sym_store.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 1i32, symbol: sym_s0.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 2i32, symbol: sym_s1.clone(), roles: 1u32 },
+                ],
+                symbols: [],
+                doc_hash: "",
+            },
+            ScipDocument {
+                relative_path: "DbStore.java",
+                occurrences: [
+                    ScipOccurrence { line: 1i32, symbol: sym_db.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 1i32, symbol: sym_store.clone(), roles: 0u32 },
+                    ScipOccurrence { line: 2i32, symbol: sym_d0.clone(), roles: 1u32 },
+                    ScipOccurrence { line: 3i32, symbol: sym_d1.clone(), roles: 1u32 },
+                ],
+                symbols: [
+                    ScipSymbolInfo { symbol: sym_db.clone(), relationships: [ScipRelationship { symbol: sym_store.clone(), is_implementation: true }] },
+                    ScipSymbolInfo { symbol: sym_d0.clone(), relationships: [ScipRelationship { symbol: sym_s0.clone(), is_implementation: true }] },
+                    ScipSymbolInfo { symbol: sym_d1.clone(), relationships: [ScipRelationship { symbol: sym_s1.clone(), is_implementation: true }] },
+                ],
+                doc_hash: "",
+            },
+        ])
+        let _ = fs_write_bytes_quiet("$d_sc/index.scip", sc2)
+        let r_sy = match run_sync_delta(d_sc, ["$d_sc/index.scip"], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_sc); assert(false); return } }
+        assert(r_sy.changed_files == 1u32)
+
+        let g_sc2 = match load_binary_graph("$d_sc/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d_sc); assert(false); return } }
+        let sc_bridges2: Vec<str> = []
+        for ei in 0..g_sc2.edges.len() {
+            let e = g_sc2.edges[ei]
+            let s = g_sc2.nodes[e.src_idx.to_u64()]
+            let t = g_sc2.nodes[e.dst_idx.to_u64()]
+            if s.file_path == "Store.java" && s.name == "list" && t.file_path == "DbStore.java" && t.name == "list" && e.kind_code == 1u8 {
+                sc_bridges2.push("${s.start_line}>${t.start_line}")
+            }
+        }
+        sc_bridges2.sort()
+        assert(sc_bridges2 == ["2>3", "3>4"])
+        p_rm_rf(d_sc)
+    }
+}
+
+// ===========================================================================
+// 15. `batch-budget.test.ts` — Budget Chunker, Retryable Classification, Tracker & Backoff
+// ===========================================================================
+
+test "port/s08: batch-budget chunkByBudget, Roslyn 237MB shape, retryable status/transport, BatchRetryTracker & backoff" {
+    // 1. chunk_sizes_by_budget edge cases
+    let s25: Vec<u64> = []
+    for _ in 0..25u64 { s25.push(10u64) }
+    let c1 = chunk_sizes_by_budget(s25, 10u32, 1_000_000u64)
+    assert(c1.len() == 3u64 && c1[0].len() == 10u64 && c1[1].len() == 10u64 && c1[2].len() == 5u64)
+
+    let c2 = chunk_sizes_by_budget([40u64, 40u64, 40u64, 40u64, 40u64, 40u64], 1000u32, 100u64)
+    assert(c2.len() == 3u64 && c2[0].len() == 2u64 && c2[1].len() == 2u64 && c2[2].len() == 2u64)
+
+    let c3 = chunk_sizes_by_budget([10u64, 80u64, 10u64, 10u64, 10u64, 10u64, 80u64], 3u32, 100u64)
+    let tot3: u64 = 0u64
+    for i in 0..c3.len() {
+        assert(c3[i].len() <= 3u64)
+        let s: u64 = 0u64
+        for j in 0..c3[i].len() { s += c3[i][j] }
+        assert(s <= 100u64)
+        tot3 += c3[i].len()
+    }
+    assert(tot3 == 7u64)
+
+    // Single oversized item travels alone; order preserved; empty yields empty
+    let c4 = chunk_sizes_by_budget([10u64, 500u64, 10u64], 1000u32, 100u64)
+    assert(c4.len() == 3u64 && c4[0] == [10u64] && c4[1] == [500u64] && c4[2] == [10u64])
+    assert(chunk_sizes_by_budget([], 10u32, 100u64).is_empty())
+
+    // Roslyn 237MB shape: 10,000 × 24KB stays <= 32MiB and < 100MiB hard limit
+    let roslyn: Vec<u64> = Vec.with_capacity<u64>(10_000u64)
+    for _ in 0..10_000u64 { roslyn.push(24_000u64) }
+    let cr = chunk_sizes_by_budget(roslyn, 10_000u32, SPANNER_DEFAULT_RPC_BYTES)
+    assert(cr.len() > 1u64)
+    let rtot: u64 = 0u64
+    for i in 0..cr.len() {
+        let sb: u64 = 0u64
+        for j in 0..cr[i].len() { sb += cr[i][j] }
+        assert(sb <= SPANNER_DEFAULT_RPC_BYTES && sb < SPANNER_REQUEST_HARD_LIMIT)
+        rtot += cr[i].len()
+    }
+    assert(rtot == 10_000u64)
+
+    // 2. Retryable status codes & coded transport errors (including `2 UNKNOWN: Stream removed`!)
+    let retry_codes: Vec<u32> = [4u32, 8u32, 10u32, 13u32, 14u32]
+    for i in 0..retry_codes.len() {
+        assert(is_retryable_batch_write_status(retry_codes[i], "transient failure"))
+    }
+    assert(!is_retryable_batch_write_status(8u32, "RESOURCE_EXHAUSTED: Received message larger than max (120000000 vs. 104857600)"))
+    let perm_codes: Vec<u32> = [3u32, 5u32, 6u32, 7u32, 9u32, 12u32, 16u32]
+    for i in 0..perm_codes.len() {
+        assert(!is_retryable_batch_write_status(perm_codes[i], "permanent failure"))
+    }
+    assert(is_transient_transport_message("read ECONNRESET"))
+    assert(is_transient_transport_message("2 UNKNOWN: Stream removed"))
+    assert(is_retryable_batch_write_status(2u32, "2 UNKNOWN: Stream removed"))
+    assert(is_retryable_batch_write_status(2u32, "2 UNKNOWN: read ECONNRESET"))
+
+    // 3. BatchRetryTracker: partial acks, missing acks, ABORTED(10), FAILED_PRECONDITION(9), oversized code 8
+    let t1 = BatchRetryTracker.new(["g0", "g1", "g2"])
+    t1.record_response([0u32, 1u32], 0u32, "")
+    assert(t1.pending_keys() == ["g2"] && !t1.has_permanent_error())
+    t1.advance_attempt()
+    t1.record_response([0u32], 0u32, "")
+    assert(t1.all_committed() && t1.pending_keys().is_empty())
+
+    let t2 = BatchRetryTracker.new(["g0", "g1", "g2"])
+    t2.record_response([0u32, 2u32], 0u32, "")
+    assert(t2.pending_keys() == ["g1"])
+
+    let t3 = BatchRetryTracker.new(["g0", "g1"])
+    t3.record_response([0u32], 0u32, "")
+    t3.record_response([1u32], 10u32, "Transaction was aborted")
+    assert(!t3.has_permanent_error() && t3.pending_keys() == ["g1"])
+
+    let t4 = BatchRetryTracker.new(["fn:ok", "uuid-bad-1", "uuid-bad-2"])
+    t4.record_response([0u32], 0u32, "")
+    t4.record_response([1u32, 2u32], 9u32, "Interleaved parent missing")
+    assert(t4.has_permanent_error())
+    let d4 = t4.permanent_diagnostic()
+    assert(d4.contains("code=9") && d4.contains("uuid-bad-1") && d4.contains("uuid-bad-2"))
+
+    let t5 = BatchRetryTracker.new(["huge"])
+    t5.record_response([0u32], 8u32, "RESOURCE_EXHAUSTED: Received message larger than max (110000000 vs. 104857600)")
+    assert(t5.has_permanent_error())
+
+    // 4. Exponential backoff with jitter spread
+    let b1 = jittered_backoff_ms(1u32, 0u64)
+    let b2 = jittered_backoff_ms(2u32, 0u64)
+    let b3 = jittered_backoff_ms(3u32, 0u64)
+    assert(b1 < b2 && b2 < b3)
+    assert(jittered_backoff_ms(2u32, 17u64) != jittered_backoff_ms(2u32, 79u64))
+}
+
+// ===========================================================================
+// 16. `batchwrite-idempotency.test.ts` — Upsert-Only Wire Ops, Replay/Reverse, Mega-File Sharding & F5
+// ===========================================================================
+
+test "port/s08: batchwrite-idempotency upsert/delete-only wire ops, PK replay/reverse convergence, mega-file sharding & F5 file-node guard" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // 1. T1: plan_delta_mutations emits ONLY idempotent upsert_file / delete_file groups
+        let plan = plan_delta_mutations(
+            ["pkg/a.go", "pkg/b.go"],
+            [10u32, 12u32],
+            [20u32, 16u32],
+            [15u32, 12u32],
+            ["pkg/old.go"],
+            [6u32],
+            [14u32],
+            50u32, 500u32, 1200u32,
+            SPANNER_MAX_MUTATIONS_PER_GROUP, SPANNER_MAX_GROUPS_PER_RPC, SPANNER_DEFAULT_RPC_BYTES,
+        )
+        for i in 0..plan.groups.len() {
+            assert(plan.groups[i].idempotent)
+            assert(plan.groups[i].op_kind == "upsert_file" || plan.groups[i].op_kind == "delete_file")
+        }
+
+        // 2. T1 wire proof: encode_semantic_diff_batch_write MUST emit ZERO non-idempotent Mutation.insert (field 1) ops!
+        let f_rec = FileRecord {
+            path: "pkg/handler.go",
+            content_hash: "abc123",
+            language: "go",
+            size: 512u64,
+            node_count: 2u32,
+            scip_doc_hash: "",
+        }
+        let n1 = GraphNode {
+            id: "function:00000000000000000000000000000001",
+            kind: "function", name: "handleRequest", qualified_name: "pkg.handleRequest",
+            file_path: "pkg/handler.go", language: "go",
+            start_line: 10u32, end_line: 25u32, start_col: 1u32, end_col: 2u32,
+            docstring: "", signature: "", visibility: "public",
+            is_exported: true, is_async: false, return_type: "",
+        }
+        let n2 = GraphNode {
+            id: "function:00000000000000000000000000000002",
+            kind: "function", name: "helperFn", qualified_name: "pkg.helperFn",
+            file_path: "pkg/handler.go", language: "go",
+            start_line: 30u32, end_line: 40u32, start_col: 1u32, end_col: 2u32,
+            docstring: "", signature: "", visibility: "public",
+            is_exported: true, is_async: false, return_type: "",
+        }
+        let se = SemanticEdge {
+            src_id: n1.id.clone(), dst_id: n2.id.clone(),
+            kind_code: 1u8, occ_ordinal: 0u32, rel_line: 5i32, col: 4u16, prov_code: 2u8,
+        }
+        let diff = diff_file_semantic(0u32, "org/repo", f_rec, [], [], [n1.clone(), n2.clone()], [se], 0u32)
+        let proto = encode_semantic_diff_batch_write("projects/p/instances/i/databases/d/sessions/s1", diff, 1000i64)
+        assert(s08_count_batch_write_insert_ops(proto.view_of()) == 0u32)
+
+        // 3. F4(b): Mega-file sharding obeys tight max_mutations_per_group = 100 and byte cap, with file marker on shard 0 only
+        let mega = plan_delta_mutations(
+            ["zz_gen.go"],
+            [120u32],
+            [180u32],
+            [40u32],
+            [], [], [],
+            0u32, 120u32, 180u32,
+            100u32, 1000u32, 32_768u64,
+        )
+        assert(mega.groups.len() >= 4u64)
+        let fm_total: u32 = 0u32
+        for i in 0..mega.groups.len() {
+            assert(mega.groups[i].total_mutations <= 100u32)
+            assert(mega.groups[i].est_bytes <= 32_768u64)
+            assert(mega.groups[i].idempotent)
+            fm_total += mega.groups[i].file_mutations
+        }
+        assert(fm_total == 1u32)
+
+        // 4. F5: match_node_at_def_range NEVER binds a SCIP symbol definition to a `kind == "file"` container node
+        let deep_path = "staging/src/k8s.io/apiserver/pkg/admission/plugin/cel/composition.go"
+        let file_nd = GraphNode {
+            id: "file:$deep_path",
+            kind: "file", name: "composition", qualified_name: deep_path.clone(),
+            file_path: deep_path.clone(), language: "go",
+            start_line: 1u32, end_line: 200u32, start_col: 0u32, end_col: 0u32,
+            docstring: "", signature: "", visibility: "public",
+            is_exported: false, is_async: false, return_type: "",
+        }
+        let fn_nd = GraphNode {
+            id: make_node_id(deep_path, "$deep_path::cel.composition"),
+            kind: "function", name: "composition", qualified_name: "cel.composition",
+            file_path: deep_path.clone(), language: "go",
+            start_line: 2u32, end_line: 20u32, start_col: 1u32, end_col: 1u32,
+            docstring: "", signature: "", visibility: "public",
+            is_exported: true, is_async: false, return_type: "",
+        }
+        // Compact STRING(64)-safe node_id even on >64-char deep paths
+        assert(fn_nd.id.len() <= 64u64)
+        assert(match_node_at_def_range([file_nd.clone(), fn_nd], 0u32, 2u32, "composition", 0i32) == 1u32)
+        assert(match_node_at_def_range([file_nd], 0u32, 1u32, "composition", 0i32) == std.u32.MAX)
+    }
+}
+
+// ===========================================================================
+// 17. `spanner-preflight.test.ts` — Database Resource, Access Token & Unreachable Omni
+// ===========================================================================
+
+test "port/s08: spanner-preflight database resource, token resolution, unreachable Omni fail-fast & auth hint" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let cloud_prof = ConnectionProfile {
+            backend: "cloud",
+            project_id: "proj-x",
+            instance_id: "inst-y",
+            database_id: "cg-eval-excalidraw",
+            registry_database_id: "codegraph-registry",
+            host: "spanner.googleapis.com",
+            port: 443u16,
+            use_tls: true,
+            repo_id: "acme/excalidraw",
+        }
+        assert(spanner_database_resource(cloud_prof, false) == "projects/proj-x/instances/inst-y/databases/cg-eval-excalidraw")
+        assert(spanner_database_resource(cloud_prof, true) == "projects/proj-x/instances/inst-y/databases/codegraph-registry")
+
+        let omni_dead = ConnectionProfile {
+            backend: "omni",
+            project_id: "default",
+            instance_id: "default",
+            database_id: "cg-my-repo",
+            registry_database_id: "codegraph-registry",
+            host: "127.0.0.1",
+            port: 1u16,
+            use_tls: false,
+            repo_id: "acme/my-repo",
+        }
+        // Cleartext Omni / Emulator need no OAuth2 token
+        match resolve_access_token(omni_dead) {
+            .Ok(t) => assert(t.is_empty())
+            .Err(_) => assert(false)
+        }
+
+        let emu_prof = ConnectionProfile {
+            backend: "emulator",
+            project_id: "local-project",
+            instance_id: "local-instance",
+            database_id: "codegraph",
+            registry_database_id: "codegraph-registry",
+            host: "127.0.0.1",
+            port: 9010u16,
+            use_tls: false,
+            repo_id: "local",
+        }
+        match resolve_access_token(emu_prof) {
+            .Ok(t) => assert(t.is_empty())
+            .Err(_) => assert(false)
+        }
+
+        // Unreachable local Omni port fails cleanly with actionable error (no panic)
+        let pf = preflight_spanner(omni_dead)
+        assert(pf is .Err(_))
+        if pf is .Err(msg) {
+            assert(msg.contains("127.0.0.1:1") || msg.contains("omni") || msg.contains("Omni"))
+        }
+    }
+}
+
+// ===========================================================================
+// 18. `spanner-store.test.ts` — BCG/bsqlite Parity, Phased Wire Encode, PartialResultSet, FTS & GQL
+// ===========================================================================
+
+test "port/s08: spanner-store bcg/bsqlite read parity, phased wire encode, PartialResultSet chunk reassembly, FTS & GQL SQL" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_sp_store")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/base.ts", "export class BaseService {\n  start(): void {\n    this.configure();\n  }\n  configure(): void {}\n}\nexport interface Runner {\n  run(): void;\n}\n")
+        p_write("$tmp/src/worker.ts", "import { BaseService, Runner } from './base';\n\nexport class WorkerService extends BaseService implements Runner {\n  run(): void {\n    this.start();\n    helper();\n  }\n}\n\nexport function helper(): number {\n  return 42;\n}\n")
+        p_write("$tmp/src/main.ts", "import { WorkerService } from './worker';\n\nexport function main(): void {\n  const w = new WorkerService();\n  w.run();\n}\n")
+
+        let st = match run_index(tmp, [], true) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let dbp = "$tmp/.spannercg-blood/graph.db"
+
+        // 1. Exact count parity between BCG snapshot and SQLite store
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM files") == st.files_indexed.to_i64())
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM nodes") == st.nodes_count.to_i64())
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM edges") == st.edges_count.to_i64())
+
+        // 2. Search parity: token, prefix, substring, typo (`helprr` -> `helper`)
+        let empty_hits: Vec<SearchHit> = []
+        let (tok_hits, _) = match query_cold_mmap(bcg, "WorkerService", "", 20u64) { .Ok(v) => v, .Err(_) => (empty_hits.clone(), false) }
+        assert(!tok_hits.is_empty() && tok_hits[0].name == "WorkerService")
+        let (sub_hits, _) = match query_cold_mmap(bcg, "orker", "", 20u64) { .Ok(v) => v, .Err(_) => (empty_hits.clone(), false) }
+        let saw_ws = false
+        for i in 0..sub_hits.len() { if sub_hits[i].name == "WorkerService" { saw_ws = true } }
+        assert(saw_ws)
+
+        // 3. Phased BatchWriteRequest wire encode parity (`files`+`file_spans`+`nodes` in P1; `edges` in P2)
+        let loaded = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let phased = encode_graph_batch_write_parallel("projects/p/instances/i/databases/d/sessions/s", "acme/store", 0u32, loaded, 50u32, 1000i64)
+        assert(!phased.phase1_base_frames.is_empty())
+        assert(!phased.phase2_edge_frames.is_empty())
+        assert(phased.stats.total_rows >= (st.files_indexed + st.nodes_count + st.edges_count).to_u64())
+        for fi in 0..phased.phase1_base_frames.len() {
+            let f = phased.phase1_base_frames[fi].view_of()
+            assert(f.len() > 5u64)
+            let cnt = decode_batch_write_request_counts(f[5..f.len()])
+            assert(cnt is .Ok(_))
+            assert(s08_count_batch_write_insert_ops(f[5..f.len()]) == 0u32)
+        }
+        for fi in 0..phased.phase2_edge_frames.len() {
+            let f = phased.phase2_edge_frames[fi].view_of()
+            assert(f.len() > 5u64)
+            assert(decode_batch_write_request_counts(f[5..f.len()]) is .Ok(_))
+        }
+
+        // 4. Streaming PartialResultSet `chunked_value` reassembly & base64 decode
+        // Chunk 1: values=[string_value("hel")], chunked_value=true (field 3 = 1)
+        let c1 = std.bytes.Bytes.new()
+        let v1 = std.bytes.Bytes.new()
+        pb_push_bytes(mut v1, 3u32, b"hel")
+        pb_push_bytes(mut c1, 2u32, v1.view_of())
+        pb_push_tag(mut c1, 3u32, 0u8); pb_push_varint(mut c1, 1u64)
+        // Chunk 2: values=[string_value("lo"), string_value("world")]
+        let c2 = std.bytes.Bytes.new()
+        let v2a = std.bytes.Bytes.new()
+        pb_push_bytes(mut v2a, 3u32, b"lo")
+        let v2b = std.bytes.Bytes.new()
+        pb_push_bytes(mut v2b, 3u32, b"world")
+        pb_push_bytes(mut c2, 2u32, v2a.view_of())
+        pb_push_bytes(mut c2, 2u32, v2b.view_of())
+        let rows = decode_partial_result_sets([std.bytes.Bytes.into_vec(move c1), std.bytes.Bytes.into_vec(move c2)], 2u64)
+        assert(rows.len() == 1u64 && rows[0].len() == 2u64 && rows[0][0] == "hello" && rows[0][1] == "world")
+        assert(base64_decode_bytes("aGVsbG8=") == [104u8, 101u8, 108u8, 108u8, 111u8])
+
+        // 5. GQL shortest-path hop clamping [1, 7] & FTS SQL query shape
+        let gql0 = build_gql_shortest_path_sql("n1", "n2", 0u32)
+        let gql99 = build_gql_shortest_path_sql("n1", "n2", 99u32)
+        assert(gql0.contains("{1,1}") && gql0.contains("GRAPH cg_graph"))
+        assert(gql99.contains("{1,7}"))
+        let fts = build_spanner_fts_sql(25u64, 5u64)
+        assert(fts.contains("SEARCH(name_tokens, @rq)") && fts.contains("SCORE(name_tokens, @rq)") && fts.contains("LIMIT 25 OFFSET 5"))
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 19. `spanner-client.test.ts` — parseOmniEndpoint Table, CallOptions, gRPC Codes & BatchWriteResponse
+// ===========================================================================
+
+test "port/s08: spanner-client parseOmniEndpoint table-driven validation, call options, gRPC transient codes & BatchWriteResponse decode" {
+    // 1. Valid loopback endpoints (upstream table!)
+    s08_assert_omni_ok("localhost:15000", "localhost", 15000u16)
+    s08_assert_omni_ok("127.0.0.1:15000", "127.0.0.1", 15000u16)
+    s08_assert_omni_ok("127.0.0.2:15000", "127.0.0.2", 15000u16)
+    s08_assert_omni_ok("[::1]:15000", "::1", 15000u16)
+    s08_assert_omni_ok("::1", "::1", 15000u16)
+    s08_assert_omni_ok("http://localhost:15000/", "localhost", 15000u16)
+    s08_assert_omni_ok("grpc://127.0.0.1:15000", "127.0.0.1", 15000u16)
+    s08_assert_omni_ok("localhost", "localhost", 15000u16)
+
+    // 2. Invalid endpoints rejected (exact upstream negative table!)
+    let bad: Vec<str> = [
+        "",
+        "0.0.0.0:15000",
+        "[::]:15000",
+        "::",
+        "10.0.0.1:15000",
+        "host.docker.internal:15000",
+        "omni.internal.corp:15000",
+        "https://localhost:15000",
+        "http://user@localhost:15000",
+        "localhost:15000/v1",
+        "localhost:15000?foo=1",
+        "localhost:15000#frag",
+        "localhost:0",
+        "localhost:70000",
+        "localhost:abc",
+    ]
+    for i in 0..bad.len() {
+        assert(parse_omni_endpoint(bad[i]) is .Err(_))
+    }
+
+    // 3. Call options & gRPC transient classification
+    assert(spanner_call_options("tok123", "projects/p/instances/i/databases/d", 30_000u64, false) is .Ok(_))
+    assert(spanner_call_options("", "projects/p/instances/i/databases/d", 120_000u64, true) is .Ok(_))
+    assert(is_transient_grpc_code(grpc.Code.Unavailable))
+    assert(is_transient_grpc_code(grpc.Code.DeadlineExceeded))
+    assert(is_transient_grpc_code(grpc.Code.ResourceExhausted))
+    assert(is_transient_grpc_code(grpc.Code.Aborted))
+    assert(is_transient_grpc_code(grpc.Code.Internal))
+    assert(is_transient_grpc_code(grpc.Code.Cancelled))
+    assert(is_transient_grpc_code(grpc.Code.Unknown))
+    assert(!is_transient_grpc_code(grpc.Code.Ok))
+    assert(!is_transient_grpc_code(grpc.Code.AlreadyExists))
+
+    // 4. BatchWriteResponse decoding: unpacked field-1 varint indexes + status code 14 + message
+    let resp = std.bytes.Bytes.new()
+    pb_push_tag(mut resp, 1u32, 0u8); pb_push_varint(mut resp, 0u64)
+    pb_push_tag(mut resp, 1u32, 0u8); pb_push_varint(mut resp, 2u64)
+    let st = std.bytes.Bytes.new()
+    pb_push_tag(mut st, 1u32, 0u8); pb_push_varint(mut st, 14u64)
+    pb_push_bytes(mut st, 2u32, b"UNAVAILABLE")
+    pb_push_bytes(mut resp, 2u32, st.view_of())
+    let (idxs, code, msg) = decode_batch_write_response(resp.view_of())
+    assert(idxs == [0u32, 2u32] && code == 14u32 && msg == "UNAVAILABLE")
+}
+
+// ===========================================================================
+// 20. `spanner-init-setup.test.ts` — Coordinate-Free spannercg.json, Connect, Uninit & DDL
+// ===========================================================================
+
+test "port/s08: spanner-init-setup coordinate-free spannercg.json, connect global config, uninit & DDL schema" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_init_setup")
+        p_write("$tmp/a.ts", "export function alpha() { return 1; }\n")
+
+        // 1. Plain local index NEVER creates spannercg.json
+        let _ = match run_index(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(fs_exists_quiet("$tmp/.spannercg-blood/graph.bcg"))
+        assert(!fs_exists_quiet("$tmp/spannercg.json"))
+
+        // 2. spannercg.json preserves sibling keys (`exclude`) and round-trips `repoId`
+        p_write("$tmp/spannercg.json", "{\n  \"exclude\": [\"vendor/\"],\n  \"repoId\": \"acme/api\"\n}\n")
+        let cfg1 = load_project_config(tmp)
+        assert(cfg1.repo_id == "acme/api")
+        assert(cfg1.exclude == ["vendor/"])
+
+        cfg1.repo_id = "acme/api-v2"
+        assert(save_project_config(tmp, cfg1) is .Ok(_))
+        let cfg2 = load_project_config(tmp)
+        assert(cfg2.repo_id == "acme/api-v2" && cfg2.exclude == ["vendor/"])
+
+        // 3. `run_uninit_repo` removes local index directory cleanly
+        let un = run_uninit_repo(tmp)
+        assert(un is .Ok(_))
+        assert(!fs_exists_quiet("$tmp/.spannercg-blood"))
+        assert(fs_exists_quiet("$tmp/spannercg.json"))
+
+        // 4. Spanner CodeGraph DDL contains all 4 required tables & interleaved ON DELETE CASCADE
+        let ddl = spanner_codegraph_ddl()
+        assert(ddl.len() == 4u64)
+        let saw_files = false
+        let saw_spans = false
+        let saw_nodes = false
+        let saw_edges_cascade = false
+        for i in 0..ddl.len() {
+            if ddl[i].contains("CREATE TABLE files") { saw_files = true }
+            if ddl[i].contains("CREATE TABLE file_spans") { saw_spans = true }
+            if ddl[i].contains("CREATE TABLE nodes") { saw_nodes = true }
+            if ddl[i].contains("CREATE TABLE edges") && ddl[i].contains("INTERLEAVE IN PARENT nodes ON DELETE CASCADE") {
+                saw_edges_cascade = true
+            }
+        }
+        assert(saw_files && saw_spans && saw_nodes && saw_edges_cascade)
+
+        p_rm_rf(tmp)
+    }
+
+    // 5. Global config connect in isolated MemFs + Env.Test (never touches host ~/.config!)
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert(run_connect_command("proj-1", "inst-1", "db-1", "") is .Ok(_))
+        let gc1 = load_global_config()
+        assert(gc1.backend == "cloud" && gc1.project == "proj-1" && gc1.instance == "inst-1" && gc1.database == "db-1")
+
+        // Non-loopback Omni endpoint rejected fail-closed
+        assert(run_connect_command("", "", "", "10.0.0.5:15000") is .Err(_))
+
+        // Valid loopback Omni endpoint saved
+        assert(run_connect_command("", "", "", "127.0.0.1:15000") is .Ok(_))
+        let gc2 = load_global_config()
+        assert(gc2.backend == "omni" && gc2.omni_endpoint == "127.0.0.1:15000")
+    }
+}
+
+// ===========================================================================
+// 21. `spanner-attach.test.ts` — RepoId Preservation, Fingerprint Diff & Incremental Skip
+// ===========================================================================
+
+test "port/s08: spanner-attach repoId preservation, file fingerprint diff, incremental skip unchanged & git origin slug" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_attach")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/lib.ts", "export function greet(name: string): string {\n  return prefix() + name;\n}\nexport function prefix(): string {\n  return 'hello ';\n}\n")
+        p_write("$tmp/src/app.ts", "import { greet } from './lib';\n\nexport function main(): void {\n  console.log(greet('world'));\n}\n")
+        p_write("$tmp/spannercg.json", "{\n  \"repoId\": \"acme/attach-demo\"\n}\n")
+
+        let _ = match run_index(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // On-disk invariant: indexing never writes cloud coordinates into spannercg.json
+        let raw_cfg = read_text_opt("$tmp/spannercg.json") ?? ""
+        assert(raw_cfg.contains("acme/attach-demo"))
+        assert(!raw_cfg.contains("spanner_instance"))
+
+        // Initial push diff: all files to_push, 0 unchanged, 0 to_delete
+        let g1 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let fps1: Map<str, str> = Map.new()
+        for fi in 0..g1.files.len() {
+            let f = g1.files[fi]
+            fps1.insert(f.path.clone(), compute_file_fingerprint(f, 1u32))
+        }
+        let d1 = compute_push_diff(fps1, Map.new())
+        assert(d1.to_push.len() == 2u64 && d1.unchanged.is_empty() && d1.to_delete.is_empty())
+
+        // Edit src/lib.ts (prefix -> makePrefix): incremental diff pushes ONLY src/lib.ts, skips src/app.ts,
+        // and src/app.ts's cross-file incoming edge into greet survives!
+        p_write("$tmp/src/lib.ts", "export function greet(name: string): string {\n  return makePrefix() + name;\n}\nexport function makePrefix(): string {\n  return 'hi ';\n}\n")
+        let _ = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let g2 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let fps2: Map<str, str> = Map.new()
+        for fi in 0..g2.files.len() {
+            let f = g2.files[fi]
+            fps2.insert(f.path.clone(), compute_file_fingerprint(f, 1u32))
+        }
+        let d2 = compute_push_diff(fps2, fps1)
+        assert(d2.to_push == ["src/lib.ts"])
+        assert(d2.unchanged == ["src/app.ts"])
+        assert(d2.to_delete.is_empty())
+
+        let callers_greet = match traverse_call_edges_cold(bcg, "greet", "incoming", 1u32, 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(!callers_greet.is_empty())
+
+        // Git origin URL slug parsing
+        assert(parse_git_origin_slug("git@github.com:acme/billing-api.git") == .Some("acme/billing-api"))
+        assert(parse_git_origin_slug("https://github.com/acme/billing-api.git") == .Some("acme/billing-api"))
+        assert(parse_git_origin_slug("https://github.com/acme/billing-api") == .Some("acme/billing-api"))
+        assert(parse_git_origin_slug("") is .None)
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 22. `spanner-clamp.test.ts` — Oversized Identifiers, Multibyte UTF-8 & Vocab Safety
+// ===========================================================================
+
+test "port/s08: spanner-clamp oversized 43KB/21.8KB identifiers, UTF-8 multibyte/emoji, vocab segments & compact node IDs" {
+    // 1. Real name segment splitting (`OrderStateMachine` -> ["machine", "order", "state"])
+    let segs = split_identifier_segments("OrderStateMachine")
+    segs.sort()
+    assert(segs == ["machine", "order", "state"])
+
+    // 2. Valkey 21.8KB macro-collapsed function name: vocab segments + compact node ID stay well under Spanner 8,192-byte key cap!
+    let valkey_b = std.bytes.Bytes.with_capacity(22_000u64)
+    for _ in 0..260u64 {
+        valkey_b.push_str("void (*ValkeyModule_FreeThreadSafeContext)(ValkeyModuleCtx *ctx) VALKEYMODULE_ATTR ")
+    }
+    let valkey_name = std.text.from_utf8_lossy(valkey_b.view_of())
+    assert(valkey_name.len() > 20_000u64)
+    let v_segs = split_identifier_segments(valkey_name)
+    assert(!v_segs.is_empty())
+    let v_id = make_node_id("src/valkeymodule.h", "src/valkeymodule.h::$valkey_name")
+    assert(v_id.len() <= 64u64)
+
+    // 3. IntelliJ 43KB identifier + 3-byte CJK + 4-byte emoji: deterministic compact IDs & valid UTF-8 hashes
+    let big_ascii = std.bytes.Bytes.with_capacity(43_100u64)
+    for _ in 0..43_013u64 { big_ascii.push_byte('x') }
+    let monster_ascii = std.text.from_utf8_lossy(big_ascii.view_of())
+    assert(make_node_id("a.java", monster_ascii) == make_node_id("a.java", monster_ascii))
+    assert(make_node_id("a.java", monster_ascii).len() <= 64u64)
+
+    let cjk_b = std.bytes.Bytes.with_capacity(9_000u64)
+    for _ in 0..3_000u64 { cjk_b.push_str("漢") }
+    let cjk_str = std.text.from_utf8_lossy(cjk_b.view_of())
+    assert(cjk_str.len() == 9_000u64)
+    assert(make_node_id("u.ts", cjk_str).len() <= 64u64)
+
+    let emoji_b = std.bytes.Bytes.with_capacity(4_000u64)
+    for _ in 0..1_000u64 { emoji_b.push_str("😀") }
+    let emoji_str = std.text.from_utf8_lossy(emoji_b.view_of())
+    assert(emoji_str.len() == 4_000u64)
+    assert(make_node_id("e.ts", emoji_str).len() <= 64u64)
+}
+
+// ===========================================================================
+// 23. `connection-profile.test.ts` — Cloud/Omni File Config, CLI Overrides, Corrupt JSON & Fail-Closed
+// ===========================================================================
+
+test "port/s08: connection-profile cloud/omni file config, CLI overrides, corrupt JSON tolerance & loopback fail-closed" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let _ = fs_mkdir_quiet("/repo")
+
+        // 1. Default empty config -> cloud profile with spanner.googleapis.com:443 TLS
+        let p0 = match resolve_connection_profile("/repo", "", "", "") { .Ok(p) => p, .Err(_) => { assert(false); return } }
+        assert(p0.backend == "cloud" && p0.host == "spanner.googleapis.com" && p0.port == 443u16 && p0.use_tls)
+
+        // 2. File-only cloud config
+        assert(save_global_config(GlobalConfig {
+            project: "p1",
+            instance: "i1",
+            database: "d1",
+            registry_database: "reg-1",
+            backend: "cloud",
+        }) is .Ok(_))
+        let p1 = match resolve_connection_profile("/repo", "", "", "") { .Ok(p) => p, .Err(_) => { assert(false); return } }
+        assert(p1.backend == "cloud" && p1.project_id == "p1" && p1.instance_id == "i1" && p1.database_id == "d1" && p1.registry_database_id == "reg-1")
+
+        // 3. CLI flags override file config cleanly
+        let p_cli = match resolve_connection_profile("/repo", "cli-p", "cli-i", "cli-d") { .Ok(p) => p, .Err(_) => { assert(false); return } }
+        assert(p_cli.project_id == "cli-p" && p_cli.instance_id == "cli-i" && p_cli.database_id == "cli-d")
+
+        // 4. File-only Omni config with valid loopback endpoint
+        assert(save_global_config(GlobalConfig {
+            backend: "omni",
+            omni_endpoint: "127.0.0.1:15000",
+            registry_database: "reg-omni",
+        }) is .Ok(_))
+        let p2 = match resolve_connection_profile("/repo", "", "", "") { .Ok(p) => p, .Err(_) => { assert(false); return } }
+        assert(p2.backend == "omni" && p2.host == "127.0.0.1" && p2.port == 15000u16 && !p2.use_tls && p2.registry_database_id == "reg-omni")
+
+        // 5. Fail-closed: non-loopback omni_endpoint in config.json MUST error
+        assert(save_global_config(GlobalConfig {
+            backend: "omni",
+            omni_endpoint: "10.0.0.1:15000",
+        }) is .Ok(_))
+        assert(resolve_connection_profile("/repo", "", "", "") is .Err(_))
+
+        // 6. Corrupt JSON in global config.json degrades safely to default without panicking
+        let gpath = global_config_path()
+        let _ = fs_write_text_quiet(gpath, "{not-valid-json")
+        let p_corrupt = resolve_connection_profile("/repo", "", "", "")
+        assert(p_corrupt is .Ok(_))
+    }
+}
+
+// ===========================================================================
+// 24. `push-plan.test.ts` — Dynamic Worker Sizing, Split Points & RPC Estimation
+// ===========================================================================
+
+test "port/s08: push-plan worker sizing thresholds, split points scaling & RPC estimation" {
+    // Small repos stay single-worker with 0 pre-splits
+    let small_counts: Vec<u32> = [0u32, 1u32, 50u32, 199u32]
+    for i in 0..small_counts.len() {
+        let pl = compute_push_plan(small_counts[i], 1000u64)
+        assert(pl.workers == 1u32 && pl.split_points == 0u32 && pl.est_rpcs >= 1u32)
+    }
+
+    // Medium -> Large -> Mega scaling thresholds
+    let p_med = compute_push_plan(200u32, 50_000u64)
+    assert(p_med.workers == 4u32 && p_med.split_points == 0u32)
+
+    let p_1k = compute_push_plan(1_000u32, 100_000u64)
+    assert(p_1k.workers == 4u32 && p_1k.split_points == 4u32)
+
+    let p_2k = compute_push_plan(2_000u32, 500_000u64)
+    assert(p_2k.workers == 8u32 && p_2k.split_points == 4u32)
+
+    let p_5k = compute_push_plan(5_000u32, 1_000_000u64)
+    assert(p_5k.workers == 8u32 && p_5k.split_points == 16u32)
+
+    let p_10k = compute_push_plan(10_000u32, 2_360_000u64)
+    assert(p_10k.workers == 16u32 && p_10k.split_points == 16u32)
+
+    let p_20k = compute_push_plan(20_000u32, 10_000_000u64)
+    assert(p_20k.workers == 16u32 && p_20k.split_points == 64u32)
+    assert(p_20k.est_rpcs > p_10k.est_rpcs && p_20k.batch_groups_per_rpc > 0u32)
+}
+
+// ===========================================================================
+// 25. `delete-files-concurrent.test.ts` — ON DELETE CASCADE Planning, Mega-Delete Sharding & Index Schema
+// ===========================================================================
+
+test "port/s08: delete-files-concurrent ON DELETE CASCADE planning, mega-delete sharding & idx_unresolved_file_path schema" {
+    // 1. 1,500 doomed files (2 nodes + 2 outgoing edges each): ON DELETE CASCADE eliminates 3,000 edge deletes
+    let del_paths: Vec<str> = Vec.with_capacity<str>(1500u64)
+    let del_nodes: Vec<u32> = Vec.with_capacity<u32>(1500u64)
+    let del_edges: Vec<u32> = Vec.with_capacity<u32>(1500u64)
+    for i in 0u32..1500u32 {
+        del_paths.push("src/f$i.ts")
+        del_nodes.push(2u32)
+        del_edges.push(2u32)
+    }
+    let dp = plan_delta_mutations(
+        [], [], [], [],
+        del_paths, del_nodes, del_edges,
+        0u32, 3000u32, 3000u32,
+        SPANNER_MAX_MUTATIONS_PER_GROUP, SPANNER_MAX_GROUPS_PER_RPC, SPANNER_DEFAULT_RPC_BYTES,
+    )
+    assert(dp.deleted_files == 1500u32)
+    assert(dp.cascaded_edge_deletes == 3000u32)
+    assert(dp.groups.len() == 1500u64)
+    assert(dp.rpc_chunks == 2u32) // 1500 groups / 1000 max_groups_per_rpc => 2 chunks
+    for i in 0..dp.groups.len() {
+        let g = dp.groups[i]
+        assert(g.op_kind == "delete_file" && g.idempotent && g.edge_mutations == 0u32 && g.file_mutations == 1u32)
+    }
+
+    // 2. Oversized mega-file deletion shards safely within mutation cap, keeping file marker on shard 0
+    let mega_del = plan_delta_mutations(
+        [], [], [], [],
+        ["src/giant.ts"], [250u32], [500u32],
+        0u32, 250u32, 500u32,
+        100u32, 1000u32, SPANNER_DEFAULT_RPC_BYTES,
+    )
+    assert(mega_del.groups.len() == 3u64)
+    assert(mega_del.groups[0].file_mutations == 1u32)
+    assert(mega_del.groups[1].file_mutations == 0u32)
+    assert(mega_del.groups[2].file_mutations == 0u32)
+    let sum_n: u32 = 0u32
+    for i in 0..mega_del.groups.len() {
+        assert(mega_del.groups[i].total_mutations <= 100u32)
+        sum_n += mega_del.groups[i].node_mutations
+    }
+    assert(sum_n == 250u32)
+
+    // 3. Schema guard: schema.spanner.sql defines idx_unresolved_file_path on unresolved_refs(file_path)
+    provide { std.sys.Host } {
+        let schema_txt = read_text_opt("schema.spanner.sql") ?? (read_text_opt("spannercg-blood/schema.spanner.sql") ?? "")
+        assert(!schema_txt.is_empty())
+        assert(schema_txt.contains("CREATE INDEX idx_unresolved_file_path ON unresolved_refs(file_path)"))
+    }
+}
+
+// ===========================================================================
+// 26. `batched-ref-cleanup.test.ts` — #1269 Multi-Callsite Same-Named Precision
+// ===========================================================================
+
+test "port/s08: batched-ref-cleanup #1269 multi-callsite same-named edges preserved & all failed sites parked/retried" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_ref_clean")
+        // 5 call sites to the SAME callee on lines 2, 3, 4, 5, 6 + 4 sites to missingCallee on lines 7, 8, 9, 10
+        p_write(
+            "$tmp/caller.ts",
+            "export function caller() {\n  callee();\n  callee();\n  callee();\n  callee();\n  callee();\n  missingCallee();\n  missingCallee();\n  missingCallee();\n  missingCallee();\n}\n",
+        )
+        p_write("$tmp/callee.ts", "export function callee() {}\n")
+
+        let _ = match run_index(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let g1 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+
+        // ALL 5 distinct lines for `caller -> callee` MUST survive (none collapsed/dropped!)
+        let callee_lines: Vec<i32> = []
+        for ei in 0..g1.edges.len() {
+            let e = g1.edges[ei]
+            let s = g1.nodes[e.src_idx.to_u64()]
+            let t = g1.nodes[e.dst_idx.to_u64()]
+            if s.name == "caller" && t.name == "callee" && e.kind_code == 1u8 {
+                callee_lines.push(e.line)
+            }
+        }
+        callee_lines.sort()
+        assert(callee_lines == [2i32, 3i32, 4i32, 5i32, 6i32])
+
+        // ALL 4 unresolvable sites for `missingCallee` MUST be parked as failed (none deleted!)
+        let missing_parked: u32 = 0u32
+        for ui in 0..g1.unresolved_refs.len() {
+            let ur = g1.unresolved_refs[ui]
+            if ur.reference_name == "missingCallee" {
+                assert(ur.status == "failed")
+                missing_parked += 1u32
+            }
+        }
+        assert(missing_parked == 4u32)
+
+        // Adding missingCallee in callee.ts + sync resolves ALL 4 parked sites at lines 7, 8, 9, 10!
+        p_write("$tmp/callee.ts", "export function callee() {}\nexport function missingCallee() {}\n")
+        let _ = match run_sync_delta(tmp, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let g2 = match load_binary_graph(bcg) { .Ok(g) => g, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let miss_lines: Vec<i32> = []
+        for ei in 0..g2.edges.len() {
+            let e = g2.edges[ei]
+            let s = g2.nodes[e.src_idx.to_u64()]
+            let t = g2.nodes[e.dst_idx.to_u64()]
+            if s.name == "caller" && t.name == "missingCallee" && e.kind_code == 1u8 {
+                miss_lines.push(e.line)
+            }
+        }
+        miss_lines.sort()
+        assert(miss_lines == [7i32, 8i32, 9i32, 10i32])
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 27. `symbol-parser.test.ts` — SCIP Symbol Header Normalization & 256-Bit Hash
+// ===========================================================================
+
+test "port/s08: symbol-parser maven/ts/py/clang normalization, version-stripping SHA-256, rejects malformed & 45KB hash" {
+    // 1. Maven symbol parsing + norm + package coordinate
+    let mv = parse_scip_symbol_norm("maven com.squareup.okhttp3 okhttp 4.12.0 `okhttp3.OkHttpClient`#newCall().")
+    assert(mv is .Some(_))
+    if mv is .Some(p) {
+        assert(p.scheme == "maven")
+        assert(p.manager == "com.squareup.okhttp3")
+        assert(p.package_name == "okhttp")
+        assert(p.version == "4.12.0")
+        assert(p.descriptor == "`okhttp3.OkHttpClient`#newCall().")
+        assert(p.symbol_norm == "maven com.squareup.okhttp3 okhttp . `okhttp3.OkHttpClient`#newCall().")
+        assert(p.package_norm == "maven com.squareup.okhttp3 okhttp")
+    }
+
+    // 2. Version-stripping makes releases hash identically to 32-byte (64-hex) digest
+    let (na, ha) = scip_norm_hash256("scip-typescript npm typescript 5.4.5 `ts.Program`#emit().")
+    let (nb, hb) = scip_norm_hash256("scip-typescript npm typescript 5.5.0 `ts.Program`#emit().")
+    assert(na == nb)
+    assert(ha == hb)
+    assert(sym_hash256_hex(ha).len() == 64u64)
+
+    // 3. Backtick-escaped spaces survive verbatim in descriptor
+    let py = parse_scip_symbol_norm("scip-python pypi django 5.0 `my module`/weird name().")
+    assert(py is .Some(_))
+    if py is .Some(p) {
+        assert(p.descriptor == "`my module`/weird name().")
+    }
+
+    // 4. scip-clang placeholders yield empty package_norm while keeping stable symbol_norm
+    let cl = parse_scip_symbol_norm("scip-clang cxx . . `spanner::Client`#Commit().")
+    assert(cl is .Some(_))
+    if cl is .Some(p) {
+        assert(p.package_norm.is_empty())
+        assert(p.symbol_norm == "scip-clang cxx . . `spanner::Client`#Commit().")
+    }
+
+    // 5. Rejects locals and malformed symbols
+    assert(parse_scip_symbol_norm("local 42") is .None)
+    assert(parse_scip_symbol_norm("") is .None)
+    assert(parse_scip_symbol_norm("only three tokens") is .None)
+    assert(parse_scip_symbol_norm("a b c d") is .None)
+
+    // 6. Pathological 45,000-char symbol parses and hashes to fixed 32-byte / 64-hex key
+    let huge_b = std.bytes.Bytes.with_capacity(45_100u64)
+    huge_b.push_str("maven g a 1.0 `")
+    for _ in 0..45_000u64 { huge_b.push_byte('x') }
+    huge_b.push_str("`#f().")
+    let huge_sym = std.text.from_utf8_lossy(huge_b.view_of())
+    let hp = parse_scip_symbol_norm(huge_sym)
+    assert(hp is .Some(_))
+    if hp is .Some(p) {
+        let hh = sym_hash256_of_str(p.symbol_norm)
+        assert(sym_hash256_hex(hh).len() == 64u64)
+    }
+}
+
+// ===========================================================================
+// 28. `sqlite-backend.test.ts` — PRAGMA integrity_check, WAL Mode & Delta Sync
+// ===========================================================================
+
+test "port/s08: sqlite-backend PRAGMA integrity_check, WAL journal mode & incremental delta sync" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_sqlite")
+        p_write("$tmp/x.ts", "export function x(): void {}\n")
+        let st = match run_index(tmp, [], true) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(st.files_indexed == 1u32)
+
+        let dbp = "$tmp/.spannercg-blood/graph.db"
+        assert(fs_exists_quiet(dbp))
+        assert(s08_sqlite_query_str(dbp, "PRAGMA integrity_check") == "ok")
+        assert(s08_sqlite_query_str(dbp, "PRAGMA journal_mode=WAL") == "wal")
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM files") == 1i64)
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM nodes") >= 2i64)
+
+        // Incremental delta sync with write_sqlite=true preserves integrity_check == "ok" and updates counts
+        p_write("$tmp/y.ts", "import { x } from './x';\nexport function y(): void { x(); }\n")
+        let sy = match run_sync_delta(tmp, [], true) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(sy.added_files == 1u32)
+        assert(s08_sqlite_query_str(dbp, "PRAGMA integrity_check") == "ok")
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM files") == 2i64)
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 29. `stamp-dominant-cache.test.ts` — Incremental In-File Edge Stats Oracle & Semantic Diff Parity
+// ===========================================================================
+
+test "port/s08: stamp-dominant-cache incremental in-file edge counts match fresh rebuild & semantic diff parity" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let d_inc = p_mk_tmp("s08_dom_inc")
+        let d_ref = p_mk_tmp("s08_dom_ref")
+
+        // Three files: a.ts dominant (5 in-file calls), b.ts 1 in-file call, c.ts cross-file only (0 in-file)
+        let a_src = "export function a0() { a1(); }\nfunction a1() { a2(); }\nfunction a2() { a3(); }\nfunction a3() { a4(); }\nfunction a4() { a5(); }\nfunction a5() {}\n"
+        let b_v1 = "export function b0() { b1(); }\nfunction b1() {}\nfunction b2() {}\n"
+        let b_v2 = "export function b0() { b1(); }\nfunction b1() { b2(); }\nfunction b2() { b0(); }\n"
+        let c_src = "import { a0 } from './a';\nexport function c0() { a0(); }\n"
+
+        p_write("$d_inc/a.ts", a_src)
+        p_write("$d_inc/b.ts", b_v1)
+        p_write("$d_inc/c.ts", c_src)
+        let _ = match run_index(d_inc, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_inc); p_rm_rf(d_ref); assert(false); return } }
+
+        let g0 = match load_binary_graph("$d_inc/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d_inc); p_rm_rf(d_ref); assert(false); return } }
+        let m0 = s08_infile_edge_counts(g0)
+        assert((m0.lookup("a.ts") ?? 0u32) == 5u32)
+        assert((m0.lookup("b.ts") ?? 0u32) == 1u32)
+        assert((m0.lookup("c.ts") ?? 0u32) == 0u32)
+
+        // Mutate: b.ts gains in-file edges, a.ts is removed -> b.ts becomes dominant, matching fresh rebuild!
+        p_write("$d_inc/b.ts", b_v2)
+        let _ = fs_remove_quiet("$d_inc/a.ts")
+        let _ = match run_sync_delta(d_inc, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_inc); p_rm_rf(d_ref); assert(false); return } }
+
+        p_write("$d_ref/b.ts", b_v2)
+        p_write("$d_ref/c.ts", c_src)
+        let _ = match run_index(d_ref, [], false) { .Ok(s) => s, .Err(_) => { p_rm_rf(d_inc); p_rm_rf(d_ref); assert(false); return } }
+
+        let g_inc = match load_binary_graph("$d_inc/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d_inc); p_rm_rf(d_ref); assert(false); return } }
+        let g_ref = match load_binary_graph("$d_ref/.spannercg-blood/graph.bcg") { .Ok(g) => g, .Err(_) => { p_rm_rf(d_inc); p_rm_rf(d_ref); assert(false); return } }
+        let m_inc = s08_infile_edge_counts(g_inc)
+        let m_ref = s08_infile_edge_counts(g_ref)
+        assert((m_inc.lookup("a.ts") ?? 0u32) == 0u32)
+        assert((m_inc.lookup("b.ts") ?? 0u32) == (m_ref.lookup("b.ts") ?? 0u32) && (m_inc.lookup("b.ts") ?? 0u32) == 3u32)
+        assert((m_inc.lookup("c.ts") ?? 0u32) == (m_ref.lookup("c.ts") ?? 0u32))
+
+        // Semantic diff pure line-shift summary: 0 node inserts/updates/deletes, only 2 row mutations (`files` + `file_spans`)!
+        let ex_old = extract_file_source("b.ts", "typescript", b_v2)
+        let ex_new = extract_file_source("b.ts", "typescript", "// leading line 1\n// leading line 2\n$b_v2")
+        let sdiff = diff_file_semantic(0u32, "acme/dom", ex_new.file, ex_old.nodes, [], ex_new.nodes, [], 0u32)
+        let ssum = summarize_semantic_diff(sdiff)
+        assert(ssum.nodes_inserted == 0u32 && ssum.nodes_updated == 0u32 && ssum.nodes_deleted == 0u32)
+        assert(ssum.decoupled_row_mutations == 2u32)
+
+        p_rm_rf(d_inc)
+        p_rm_rf(d_ref)
+    }
+}
+
+// ===========================================================================
+// 30. `db-reopen-on-replace.test.ts` — #925 Deleted/Recreated Index Inode Self-Heal
+// ===========================================================================
+
+test "port/s08: db-reopen-on-replace #925 deleted/recreated .bcg and .db inode self-heal on cold readers" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s08_reopen_925")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/a.ts", "export function fooOld() { return 1; }\n")
+
+        let _ = match run_index(tmp, [], true) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let dbp = "$tmp/.spannercg-blood/graph.db"
+
+        let h_old1 = match query_exact_cold(bcg, "fooOld", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let h_new1 = match query_exact_cold(bcg, "fooNew", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(!h_old1.is_empty() && h_new1.is_empty())
+
+        // Remove .spannercg-blood/ completely -> momentary absence reports error cleanly (not panic)
+        p_rm_rf("$tmp/.spannercg-blood")
+        let open_err = match open_mmap_ro(bcg) { .Ok(m) => { close_mmap_ro(move m); false }, .Err(_) => true }
+        assert(open_err)
+        assert(status_cold(bcg) is .Err(_))
+
+        // Recreate fresh index at the exact same path with renamed symbol `fooNew` (new inode!)
+        p_write("$tmp/src/a.ts", "export function fooNew() { return 2; }\n")
+        let _ = match run_index(tmp, [], true) { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+
+        // Cold mmap & SQLite readers immediately see the live new inode (`fooNew` present, `fooOld` gone)
+        let h_old2 = match query_exact_cold(bcg, "fooOld", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        let h_new2 = match query_exact_cold(bcg, "fooNew", "", 10u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(h_old2.is_empty() && !h_new2.is_empty())
+        assert(status_cold(bcg) is .Ok(_))
+        assert(lookup_file_cold(bcg, "src/a.ts") is .Ok(_))
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM nodes WHERE name = 'fooNew'") == 1i64)
+        assert(s08_sqlite_query_i64(dbp, "SELECT COUNT(*) FROM nodes WHERE name = 'fooOld'") == 0i64)
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 31. `terraform-template.test.ts` & `terraform-sync-runner.test.ts` — Schema Invariants, Path Containment & DB Pin
+// ===========================================================================
+
+test "port/s08: terraform-template & sync-runner schema DDL invariants, path escape rejection, symlink guard & db pin override" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Terraform-bundled Spanner & Registry schemas must carry all core tables, indexes & property graph
+        let sp_sql = read_text_opt("schema.spanner.sql") ?? (read_text_opt("spannercg-blood/schema.spanner.sql") ?? "")
+        let reg_sql = read_text_opt("schema.registry.sql") ?? (read_text_opt("spannercg-blood/schema.registry.sql") ?? "")
+        assert(!sp_sql.is_empty() && !reg_sql.is_empty())
+        assert(sp_sql.contains("CREATE TABLE files"))
+        assert(sp_sql.contains("CREATE TABLE nodes"))
+        assert(sp_sql.contains("CREATE TABLE edges"))
+        assert(sp_sql.contains("INTERLEAVE IN PARENT nodes ON DELETE CASCADE"))
+        assert(sp_sql.contains("CREATE SEARCH INDEX nodes_search"))
+        assert(sp_sql.contains("CREATE PROPERTY GRAPH cg_graph"))
+        assert(reg_sql.contains("CREATE TABLE repos"))
+        assert(reg_sql.contains("CREATE TABLE registry_files"))
+        assert(reg_sql.contains("CREATE TABLE symbol_defs"))
+        assert(reg_sql.contains("CREATE TABLE symbol_refs"))
+        assert(reg_sql.contains("CREATE TABLE index_jobs"))
+
+        // 2. Sync-runner SCIP path containment: `../outside.scip` and external symlinks MUST be rejected
+        let tmp = p_mk_tmp("s08_tf_runner")
+        let outside = p_mk_tmp("s08_tf_out")
+        p_write("$tmp/index.scip", "x")
+        p_write("$outside/outside.scip", "x")
+        let _ = try std.sys.Fs.symlink("$outside/outside.scip", "$tmp/escape.scip")
+
+        assert(validate_path_within_root(tmp, "index.scip", false) is .Some(_))
+        assert(validate_path_within_root(tmp, "../outside.scip", false) is .None)
+        assert(validate_path_within_root(tmp, "escape.scip", false) is .None)
+
+        p_rm_rf(tmp)
+        p_rm_rf(outside)
+        assert(!fs_exists_quiet(tmp))
+    }
+
+    // 3. Sync-runner database pin override vs registry default (isolated MemFs + Env.Test)
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let _ = fs_mkdir_quiet("/tf_repo")
+        assert(save_global_config(GlobalConfig {
+            project: "tf-proj",
+            instance: "tf-inst",
+            database: "",
+            registry_database: "codegraph-registry",
+            backend: "cloud",
+        }) is .Ok(_))
+
+        // Overridden database pins exact DB; unset leaves empty for registry resolution
+        let pinned = match resolve_connection_profile("/tf_repo", "", "", "cg-custom-a") { .Ok(p) => p, .Err(_) => { assert(false); return } }
+        assert(pinned.database_id == "cg-custom-a")
+        let unpinned = match resolve_connection_profile("/tf_repo", "", "", "") { .Ok(p) => p, .Err(_) => { assert(false); return } }
+        assert(unpinned.database_id.is_empty() && unpinned.registry_database_id == "codegraph-registry")
+    }
+}

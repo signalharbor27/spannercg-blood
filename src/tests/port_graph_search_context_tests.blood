@@ -1,0 +1,1548 @@
+/// 1:1 TDD Port — Shard S07: Graph, Search Query Parser, Context, Context Ranking,
+/// Adaptive Explore Sizing, Explore (Blast Radius, Corroboration Ranking, NL Stopword
+/// Collision, Output Budget, Result Count, Synthesized Constant Endpoints), Node File
+/// View, Glyphs, Status (Text & JSON), Path Budget, PR19 Improvements & Iterate Nodes.
+///
+/// Upstream files covered (18):
+///   1. graph.test.ts
+///   2. search-query-parser.test.ts
+///   3. context.test.ts
+///   4. context-ranking.test.ts
+///   5. adaptive-explore-sizing.test.ts
+///   6. explore-blast-radius.test.ts
+///   7. explore-corroboration-ranking.test.ts
+///   8. explore-nl-stopword-collision.test.ts
+///   9. explore-output-budget.test.ts
+///  10. explore-result-count.test.ts
+///  11. explore-synth-constant-endpoints.test.ts
+///  12. node-file-view.test.ts
+///  13. glyphs.test.ts
+///  14. status-text.test.ts
+///  15. status-json.test.ts
+///  16. path-budget.test.ts
+///  17. pr19-improvements.test.ts
+///  18. iterate-nodes-by-kind.test.ts
+namespace spannercg_blood
+
+// ===========================================================================
+// Shard S07 Private Helpers (`s07_*`)
+// ===========================================================================
+
+priv fn s07_mk_node(id: str, kind: str, name: str, file_path: str) -> GraphNode {
+    GraphNode {
+        id: id.clone(),
+        kind: kind.clone(),
+        name: name.clone(),
+        qualified_name: "$file_path::$name",
+        file_path: file_path.clone(),
+        language: "typescript",
+        start_line: 1u32,
+        end_line: 10u32,
+        start_col: 0u32,
+        end_col: 0u32,
+        docstring: "",
+        signature: "",
+        visibility: "public",
+        is_exported: true,
+        is_async: false,
+        return_type: "",
+    }
+}
+
+priv fn s07_mk_file(path: str, node_count: u32) -> FileRecord {
+    FileRecord {
+        path: path.clone(),
+        content_hash: "h0",
+        language: "typescript",
+        size: 100u64,
+        node_count,
+        scip_doc_hash: "",
+    }
+}
+
+priv fn s07_mk_graph(files: Vec<FileRecord>, nodes: Vec<GraphNode>, edges: Vec<CompactEdge>) -> CodeGraphData {
+    CodeGraphData {
+        root: "/mem",
+        files: files.clone(),
+        nodes: nodes.clone(),
+        edges: edges.clone(),
+        unresolved_count: 0u32,
+        segments: [],
+        scip_defs: [],
+        scip_ext_refs: [],
+        scip_covered_files: 0u32,
+        scip_edges: 0u32,
+        heuristic_edges: 0u32,
+        scip_corpus_hash: "",
+    }
+}
+
+priv fn s07_find_str(hay: str, needle: str) -> i64 {
+    try {
+        hay.find(needle)?.to_i64()
+    } catch {
+        std.NotFound => -1i64
+    }
+}
+
+priv fn s07_has_hop_name(hops: Vec<HopHit>, name: str) -> bool {
+    for i in 0..hops.len() {
+        if hops[i].name == name { return true }
+    }
+    false
+}
+
+priv fn s07_has_hop_edge(hops: Vec<HopHit>, name: str, edge_kind: str) -> bool {
+    for i in 0..hops.len() {
+        if hops[i].name == name && hops[i].edge_kind == edge_kind { return true }
+    }
+    false
+}
+
+priv fn s07_has_hit_name(hits: Vec<SearchHit>, name: str) -> bool {
+    for i in 0..hits.len() {
+        if hits[i].name == name { return true }
+    }
+    false
+}
+
+priv fn s07_has_file_edge_other(edges: Vec<FileEdgeSummary>, other_file: str) -> bool {
+    for i in 0..edges.len() {
+        if edges[i].other_file == other_file { return true }
+    }
+    false
+}
+
+priv fn s07_has_file_sym(syms: Vec<FileSymbolSummary>, name: str) -> bool {
+    for i in 0..syms.len() {
+        if syms[i].name == name { return true }
+    }
+    false
+}
+
+/// Returns the ``**`<path>`** ...`` section for a file basename through the next bold header.
+priv fn s07_section_for(text: str, basename: str) -> str {
+    let ls = text.lines()
+    let start: u64 = ls.len()
+    for i in 0..ls.len() {
+        if ls[i].starts_with("**`") && ls[i].contains(basename) {
+            start = i
+            break
+        }
+    }
+    if start >= ls.len() { return "" }
+    let end: u64 = ls.len()
+    for i in (start + 1u64)..ls.len() {
+        if ls[i].starts_with("**") {
+            end = i
+            break
+        }
+    }
+    let out: Vec<str> = []
+    for i in start..end { out.push(ls[i].clone()) }
+    std.text.join(out, "\n")
+}
+
+/// Extracts file paths rendered as ``**`<path>`**`` source sections, in order.
+priv fn s07_sourced_files(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let ls = text.lines()
+    for i in 0..ls.len() {
+        let l = ls[i]
+        if l.starts_with("**`") {
+            let rest = l[3..l.len()]
+            let end_pos = s07_find_str(rest, "`**")
+            if end_pos > 0i64 {
+                out.push(rest[0..end_pos.to_u64()].trim().clone())
+            }
+        }
+    }
+    out
+}
+
+/// Checks whether at least one line begins with `<digits>\t` (cat -n / Read format).
+priv fn s07_has_cat_n_line(text: str) -> bool {
+    let ls = text.lines()
+    for i in 0..ls.len() {
+        let b: [u8] = ls[i]
+        let n = b.len()
+        if n < 2u64 { continue }
+        let j: u64 = 0u64
+        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1u64 }
+        if j > 0u64 && j < n && b[j] == '\t' { return true }
+    }
+    false
+}
+
+/// Parses `"Found <N> symbol(s) across <M> file(s)."` and returns `M`, or `-1i64` if absent.
+priv fn s07_parse_found_files_header(text: str) -> i64 {
+    let ls = text.lines()
+    for i in 0..ls.len() {
+        let l = ls[i]
+        let f_pos = s07_find_str(l, "Found ")
+        if f_pos < 0i64 { continue }
+        let a_pos = s07_find_str(l, " across ")
+        if a_pos <= f_pos { continue }
+        let after = l[(a_pos.to_u64() + 8u64)..l.len()]
+        let b: [u8] = after
+        let j: u64 = 0u64
+        while j < b.len() && b[j] >= '0' && b[j] <= '9' { j += 1u64 }
+        if j == 0u64 { continue }
+        let tail = after[j..after.len()]
+        if tail.starts_with(" file") {
+            let num_s = after[0..j]
+            let v: i64 = try { std.num.parse_u64(num_s)?.to_i64() } catch {
+                std.Malformed { .. } => -1i64
+                std.Overflow { .. } => -1i64
+            }
+            if v >= 0i64 { return v }
+        }
+    }
+    -1i64
+}
+
+priv fn s07_is_all_ascii(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] >= 128u8 { return false }
+    }
+    true
+}
+
+priv fn s07_str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn s07_write_adaptive_explore_fixture(tmp: str) needs { std.sys.Fs } {
+    p_mkdir_p("$tmp/src")
+    p_write("$tmp/src/interceptor.ts", "export interface Interceptor {\n  intercept(request: string): string;\n}\n")
+    p_write("$tmp/src/dispatcher.ts", "import { LoggingInterceptor } from './logging-interceptor';\n\nexport class RequestDispatcher {\n  dispatch(): string {\n    const chain = new InterceptorChain();\n    return chain.proceed();\n  }\n}\n\nexport class InterceptorChain {\n  proceed(): string {\n    const exemplar = new LoggingInterceptor();\n    return exemplar.handleLogging();\n  }\n}\n")
+    p_write("$tmp/src/logging-interceptor.ts", "import { Interceptor } from './interceptor';\n\nexport class LoggingInterceptor implements Interceptor {\n  handleLogging(): string {\n    const tag = 'LOGGING_BODY_MARKER';\n    return this.intercept(tag);\n  }\n  intercept(request: string): string {\n    return 'logged:' + request;\n  }\n}\n")
+    p_write("$tmp/src/bridge-interceptor.ts", "import { Interceptor } from './interceptor';\n\nexport class BridgeInterceptor implements Interceptor {\n  intercept(request: string): string {\n    const detail = 'BRIDGE_BODY_MARKER';\n    return 'bridged:' + request + detail;\n  }\n}\n")
+    p_write("$tmp/src/cache-interceptor.ts", "import { Interceptor } from './interceptor';\n\nexport class CacheInterceptor implements Interceptor {\n  intercept(request: string): string {\n    const detail = 'CACHE_BODY_MARKER';\n    return 'cached:' + request + detail;\n  }\n}\n")
+    p_write("$tmp/src/retry-interceptor.ts", "import { Interceptor } from './interceptor';\n\nexport class RetryInterceptor implements Interceptor {\n  intercept(request: string): string {\n    const detail = 'RETRY_BODY_MARKER';\n    return 'retried:' + request + detail;\n  }\n}\n")
+    p_write("$tmp/src/formatter.ts", "export interface Formatter {\n  format(input: string): string;\n}\n")
+    p_write("$tmp/src/response-formatter.ts", "import { Formatter } from './formatter';\nimport { JsonCodec } from './codec';\n\nexport class ResponseFormatter implements Formatter {\n  format(input: string): string {\n    const detail = 'FORMATTER_BODY_MARKER';\n    return new JsonCodec().encode(input) + detail;\n  }\n}\n")
+    p_write("$tmp/src/auth-interceptor.ts", "import { Interceptor } from './interceptor';\n\nexport class AuthInterceptor implements Interceptor {\n  authenticate(token: string): string {\n    const detail = 'AUTH_BODY_MARKER';\n    return 'auth:' + token + detail;\n  }\n  intercept(request: string): string {\n    return this.authenticate(request);\n  }\n}\n")
+    p_write("$tmp/src/codec.ts", "export class Codec {\n  encode(input: string): string {\n    const detail = 'CODEC_BASE_MARKER';\n    return input + detail;\n  }\n}\nexport class JsonCodec extends Codec {\n  encode(input: string): string { return '{' + input + '}'; }\n}\nexport class XmlCodec extends Codec {\n  encode(input: string): string {\n    const detail = 'XML_BODY_MARKER';\n    return '<' + input + detail + '>';\n  }\n}\nexport class YamlCodec extends Codec {\n  encode(input: string): string { return '- ' + input; }\n}\n")
+}
+
+// ===========================================================================
+// 1. graph.test.ts (2 test blocks)
+// ===========================================================================
+
+test "port/s07: graph.test.ts — traverse, type hierarchy, callers/callees #774, impact #536, path, ancestors/children, file deps, dead code, cycles & metrics" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_graph")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/base.ts", "export class BaseClass {\n  protected value: number;\n  constructor(value: number) {\n    this.value = value;\n  }\n  getValue(): number {\n    return this.value;\n  }\n}\n\nexport interface Printable {\n  print(): void;\n}\n")
+        p_write("$tmp/src/derived.ts", "import { BaseClass, Printable } from './base';\n\nexport class DerivedClass extends BaseClass implements Printable {\n  private name: string;\n  constructor(value: number, name: string) {\n    super(value);\n    this.name = name;\n  }\n  print(): void {\n    console.log(this.getName(), this.getValue());\n  }\n  getName(): string {\n    return this.name;\n  }\n}\n")
+        p_write("$tmp/src/utils.ts", "export async function formatValue(value: number): string {\n  return value.toFixed(2);\n}\n\nexport async function processValue(value: number): number {\n  const formatted = formatValue(value);\n  return parseFloat(formatted);\n}\n\nexport async function doubleValue(value: number): number {\n  return value * 2;\n}\n\nasync function unusedHelper(): void {\n  console.log('never called');\n}\n")
+        p_write("$tmp/src/main.ts", "import { DerivedClass } from './derived';\nimport { processValue, doubleValue } from './utils';\n\nasync function main(): void {\n  const obj = new DerivedClass(10, 'test');\n  obj.print();\n  const result = processValue(doubleValue(obj.getValue()));\n  console.log(result);\n}\n\nexport { main };\n")
+
+        let idx_res = run_index(tmp, [], false)
+        assert(idx_res is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let loaded = load_binary_graph(bcg)
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+
+            // traverse(): outgoing, maxDepth, incoming
+            let main_opt = resolve_symbol_index(g, "main")
+            assert(main_opt is .Some(_))
+            if main_opt is .Some(main_idx) {
+                let shallow = traverse_bfs(g, main_idx, "outgoing", 1u32, true, 50u64)
+                let deep = traverse_bfs(g, main_idx, "outgoing", 3u32, true, 50u64)
+                assert(!shallow.is_empty())
+                assert(deep.len() >= shallow.len())
+            }
+            let fmt_opt = resolve_symbol_index(g, "formatValue")
+            assert(fmt_opt is .Some(_))
+            if fmt_opt is .Some(fmt_idx) {
+                let inc = traverse_bfs(g, fmt_idx, "incoming", 2u32, true, 50u64)
+                assert(!inc.is_empty())
+                assert(s07_has_hop_name(inc, "processValue"))
+            }
+
+            // getTypeHierarchy(): existing class + non-existent node
+            let hier = get_type_hierarchy(g, "DerivedClass", 3u32)
+            assert(hier is .Ok(_))
+            if hier is .Ok(hr) {
+                assert(hr.symbol_name == "DerivedClass")
+                assert(s07_has_hop_name(hr.supertypes, "BaseClass"))
+                assert(s07_has_hop_name(hr.supertypes, "Printable"))
+            }
+            assert(get_type_hierarchy(g, "non-existent-id", 3u32) is .Err(_))
+
+            // findUsages(): BaseClass has DerivedClass referencing/extending it
+            let base_opt = resolve_symbol_index(g, "BaseClass")
+            assert(base_opt is .Some(_))
+            if base_opt is .Some(base_idx) {
+                let usages = traverse_bfs(g, base_idx, "incoming", 1u32, true, 50u64)
+                assert(s07_has_hop_name(usages, "DerivedClass"))
+            }
+
+            // getCallers() & getCallees() + #774 class instantiation as caller/callee
+            let fmt_callers = match traverse_call_edges_cold(bcg, "formatValue", "incoming", 1u32, 20u64) { .Ok(v) => v, .Err(_) => [] }
+            assert(s07_has_hop_name(fmt_callers, "processValue"))
+            let proc_callees = match traverse_call_edges_cold(bcg, "processValue", "outgoing", 1u32, 20u64) { .Ok(v) => v, .Err(_) => [] }
+            assert(s07_has_hop_name(proc_callees, "formatValue"))
+
+            let derived_callers = match traverse_call_edges_cold(bcg, "DerivedClass", "incoming", 1u32, 20u64) { .Ok(v) => v, .Err(_) => [] }
+            assert(s07_has_hop_name(derived_callers, "main"))
+            let main_callees = match traverse_call_edges_cold(bcg, "main", "outgoing", 1u32, 20u64) { .Ok(v) => v, .Err(_) => [] }
+            assert(s07_has_hop_name(main_callees, "DerivedClass"))
+
+            // getImpactRadius(): formatValue + #536 getName does NOT pull in DerivedClass via contains
+            let imp_fmt = compute_impact_cold(bcg, "formatValue", 3u32)
+            assert(imp_fmt is .Ok(_))
+            if imp_fmt is .Ok(rep) {
+                assert(rep.total_impacted_nodes > 0u32)
+            }
+            let imp_gn = compute_impact_cold(bcg, "getName", 3u32)
+            assert(imp_gn is .Ok(_))
+            if imp_gn is .Ok(rep) {
+                assert(!s07_has_hop_name(rep.hops, "DerivedClass"))
+            }
+
+            // findPath(): connected & disconnected
+            let path_ok = find_shortest_path(g, "processValue", "formatValue", [], 5u32)
+            assert(path_ok is .Ok(_))
+            if path_ok is .Ok(steps) {
+                assert(steps.len() >= 2u64)
+                assert(steps[0].name == "processValue")
+                assert(steps[steps.len() - 1u64].name == "formatValue")
+            }
+            assert(find_shortest_path(g, "non-existent-1", "non-existent-2", [], 5u32) is .Err(_))
+
+            // getAncestors() & getChildren() via contains edges
+            let print_opt = resolve_symbol_index(g, "DerivedClass.print")
+            if print_opt is .Some(p_idx) {
+                let ancs = traverse_bfs_filtered(g, p_idx, "incoming", 3u32, ["contains"], [], 20u64)
+                assert(s07_has_hop_name(ancs, "DerivedClass"))
+            }
+            let drv_opt = resolve_symbol_index(g, "DerivedClass")
+            if drv_opt is .Some(d_idx) {
+                let kids = traverse_bfs_filtered(g, d_idx, "outgoing", 1u32, ["contains"], [], 20u64)
+                assert(s07_has_hop_name(kids, "print"))
+                assert(s07_has_hop_name(kids, "getName"))
+            }
+
+            // File dependency analysis: cross-file symbol graph, extends/implements, no self-deps
+            let f_main = lookup_file_cold(bcg, "src/main.ts")
+            let f_utils = lookup_file_cold(bcg, "src/utils.ts")
+            let f_derived = lookup_file_cold(bcg, "src/derived.ts")
+            let f_base = lookup_file_cold(bcg, "src/base.ts")
+            assert(f_main is .Ok(_) && f_utils is .Ok(_) && f_derived is .Ok(_) && f_base is .Ok(_))
+            if f_main is .Ok(rm) {
+                assert(s07_has_file_edge_other(rm.outgoing, "src/utils.ts"))
+                assert(s07_has_file_edge_other(rm.outgoing, "src/derived.ts"))
+                assert(!s07_has_file_edge_other(rm.outgoing, "src/main.ts"))
+                assert(!s07_has_file_edge_other(rm.incoming, "src/main.ts"))
+            }
+            if f_utils is .Ok(ru) {
+                assert(s07_has_file_edge_other(ru.incoming, "src/main.ts"))
+                assert(!s07_has_file_edge_other(ru.outgoing, "src/utils.ts"))
+                assert(!s07_has_file_edge_other(ru.incoming, "src/utils.ts"))
+            }
+            if f_derived is .Ok(rd) {
+                assert(s07_has_file_edge_other(rd.outgoing, "src/base.ts"))
+                assert(!s07_has_file_edge_other(rd.outgoing, "src/derived.ts"))
+                assert(!s07_has_file_edge_other(rd.incoming, "src/derived.ts"))
+            }
+            if f_base is .Ok(rb) {
+                assert(s07_has_file_edge_other(rb.incoming, "src/derived.ts"))
+                assert(!s07_has_file_edge_other(rb.outgoing, "src/base.ts"))
+                assert(!s07_has_file_edge_other(rb.incoming, "src/base.ts"))
+            }
+
+            // findCircularDependencies(): acyclic fixture has 0 cycles
+            let cycs = find_circular_dependencies(g, 10u64)
+            assert(cycs.is_empty())
+
+            // findDeadCode(): unusedHelper detected
+            let dead = find_dead_code(g, 50u64)
+            assert(s07_has_hit_name(dead, "unusedHelper"))
+
+            // getNodeMetrics()
+            let met = get_node_metrics(g, "formatValue")
+            assert(met is .Ok(_))
+            if met is .Ok(m) {
+                assert(m.loc >= 1u32)
+                assert(m.fan_in >= 1u32)
+                assert(m.dependent_files >= 1u32)
+            }
+            assert(get_node_metrics(g, "non-existent-id") is .Err(_))
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s07: graph.test.ts — #1086-#1090 parallel edges, BFS/filtered limits, caller/callee dedup & direct impact edge" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. #1090: traverse_bfs keeps parallel edges of different kinds (calls + references)
+        let g1 = build_indexed_graph(s07_mk_graph(
+            [s07_mk_file("src/A.ts", 1u32), s07_mk_file("src/B.ts", 1u32)],
+            [s07_mk_node("A", "function", "A", "src/A.ts"), s07_mk_node("B", "function", "B", "src/B.ts")],
+            [
+                CompactEdge { src_idx: 0u32, dst_idx: 1u32, line: 1i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+                CompactEdge { src_idx: 0u32, dst_idx: 1u32, line: 2i32, col: 0u16, kind_code: 6u8, prov_code: 2u8 },
+            ],
+        ))
+        let h1 = traverse_bfs(g1, 0u64, "outgoing", 2u32, true, 50u64)
+        assert(h1.len() == 2u64)
+        assert(s07_has_hop_edge(h1, "B", "calls"))
+        assert(s07_has_hop_edge(h1, "B", "references"))
+
+        // 2. #1090: traverse_bfs keeps two same-kind edges on different lines
+        let g2 = build_indexed_graph(s07_mk_graph(
+            [s07_mk_file("src/A.ts", 1u32), s07_mk_file("src/B.ts", 1u32)],
+            [s07_mk_node("A", "function", "A", "src/A.ts"), s07_mk_node("B", "function", "B", "src/B.ts")],
+            [
+                CompactEdge { src_idx: 0u32, dst_idx: 1u32, line: 3i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+                CompactEdge { src_idx: 0u32, dst_idx: 1u32, line: 7i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+            ],
+        ))
+        let h2 = traverse_bfs(g2, 0u64, "outgoing", 2u32, true, 50u64)
+        assert(h2.len() == 2u64)
+
+        // 3. #1087 / #1088: high-degree node respects limit without overshooting
+        let g3 = build_indexed_graph(s07_mk_graph(
+            [s07_mk_file("src/hub.ts", 6u32)],
+            [
+                s07_mk_node("A", "function", "A", "src/hub.ts"),
+                s07_mk_node("B", "function", "B", "src/hub.ts"),
+                s07_mk_node("C", "function", "C", "src/hub.ts"),
+                s07_mk_node("D", "function", "D", "src/hub.ts"),
+                s07_mk_node("E", "function", "E", "src/hub.ts"),
+                s07_mk_node("F", "function", "F", "src/hub.ts"),
+            ],
+            [
+                CompactEdge { src_idx: 0u32, dst_idx: 1u32, line: 1i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+                CompactEdge { src_idx: 0u32, dst_idx: 2u32, line: 2i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+                CompactEdge { src_idx: 0u32, dst_idx: 3u32, line: 3i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+                CompactEdge { src_idx: 0u32, dst_idx: 4u32, line: 4i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+                CompactEdge { src_idx: 0u32, dst_idx: 5u32, line: 5i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+            ],
+        ))
+        let h3_bfs = traverse_bfs(g3, 0u64, "outgoing", 2u32, true, 2u64)
+        assert(h3_bfs.len() <= 2u64)
+        let h3_filt = traverse_bfs_filtered(g3, 0u64, "outgoing", 2u32, ["calls"], [], 2u64)
+        assert(h3_filt.len() <= 2u64)
+
+        // 4. #1086: callers & callees return each caller/callee ONCE when reached via multiple edges
+        let tmp = p_mk_tmp("s07_1086")
+        let bcg_dedup = "$tmp/dedup.bcg"
+        let g4_data = s07_mk_graph(
+            [s07_mk_file("src/X.ts", 1u32), s07_mk_file("src/Y.ts", 1u32)],
+            [s07_mk_node("X", "function", "X", "src/X.ts"), s07_mk_node("Y", "function", "Y", "src/Y.ts")],
+            [
+                CompactEdge { src_idx: 1u32, dst_idx: 0u32, line: 1i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+                CompactEdge { src_idx: 1u32, dst_idx: 0u32, line: 2i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+                CompactEdge { src_idx: 1u32, dst_idx: 0u32, line: 3i32, col: 0u16, kind_code: 6u8, prov_code: 2u8 },
+            ],
+        )
+        assert(save_binary_graph(bcg_dedup, g4_data) is .Ok(_))
+        let callers_x = match traverse_call_edges_cold(bcg_dedup, "X", "incoming", 1u32, 20u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(callers_x.len() == 1u64 && callers_x[0].name == "Y")
+        let callees_y = match traverse_call_edges_cold(bcg_dedup, "Y", "outgoing", 1u32, 20u64) { .Ok(v) => v, .Err(_) => [] }
+        assert(callees_y.len() == 1u64 && callees_y[0].name == "X")
+
+        // 5. #1089: impact radius keeps direct Q->P edge even when Q was already collected via P's method M
+        let bcg_imp = "$tmp/imp1089.bcg"
+        let g5_data = s07_mk_graph(
+            [s07_mk_file("src/P.ts", 2u32), s07_mk_file("src/Q.ts", 1u32)],
+            [
+                s07_mk_node("P", "class", "P", "src/P.ts"),
+                s07_mk_node("M", "method", "M", "src/P.ts"),
+                s07_mk_node("Q", "function", "Q", "src/Q.ts"),
+            ],
+            [
+                CompactEdge { src_idx: 0u32, dst_idx: 1u32, line: 2i32, col: 0u16, kind_code: 0u8, prov_code: 0u8 },
+                CompactEdge { src_idx: 2u32, dst_idx: 1u32, line: 1i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+                CompactEdge { src_idx: 2u32, dst_idx: 0u32, line: 2i32, col: 0u16, kind_code: 1u8, prov_code: 2u8 },
+            ],
+        )
+        assert(save_binary_graph(bcg_imp, g5_data) is .Ok(_))
+        let imp5 = compute_impact_cold(bcg_imp, "P", 2u32)
+        assert(imp5 is .Ok(_))
+        if imp5 is .Ok(rep) {
+            assert(s07_has_hop_name(rep.hops, "Q"))
+            let saw_l1 = false
+            let saw_l2 = false
+            for hi in 0..rep.hops.len() {
+                if rep.hops[hi].name == "Q" && rep.hops[hi].edge_kind == "calls" && rep.hops[hi].edge_line == 1i32 { saw_l1 = true }
+                if rep.hops[hi].name == "Q" && rep.hops[hi].edge_kind == "calls" && rep.hops[hi].edge_line == 2i32 { saw_l2 = true }
+            }
+            assert(saw_l1 && saw_l2)
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 2. search-query-parser.test.ts (2 test blocks)
+// ===========================================================================
+
+test "port/s07: search-query-parser.test.ts — parse_field_qualified_query operators, quotes, URLs, empty/unknown/invalid & huge input" {
+    // Plain text with no field prefixes
+    let r_plain = parse_field_qualified_query("authenticate user")
+    assert(r_plain.free_text == "authenticate user")
+    assert(r_plain.kinds.is_empty())
+    assert(r_plain.lang.is_empty())
+    assert(r_plain.path_pat.is_empty())
+    assert(r_plain.name_pat.is_empty())
+
+    // kind: extracted and removed from text
+    let r_kind = parse_field_qualified_query("kind:function auth")
+    assert(r_kind.kinds.len() == 1u64 && r_kind.kinds[0] == "function")
+    assert(r_kind.free_text == "auth")
+
+    // lang: and language: map to same filter family
+    let r_lang_a = parse_field_qualified_query("lang:typescript foo")
+    let r_lang_b = parse_field_qualified_query("language:typescript foo")
+    assert(r_lang_a.lang == "typescript" && r_lang_a.free_text == "foo")
+    assert(r_lang_b.lang == "typescript" && r_lang_b.free_text == "foo")
+
+    // Multiple kind: filters as an OR set
+    let r_multi = parse_field_qualified_query("kind:function kind:method auth")
+    assert(r_multi.kinds.len() == 2u64)
+    assert(r_multi.kinds.contains("function") && r_multi.kinds.contains("method"))
+    assert(r_multi.free_text == "auth")
+
+    // path: and name: kept verbatim
+    let r_pn = parse_field_qualified_query("path:src/api name:Handler")
+    assert(r_pn.path_pat == "src/api")
+    assert(r_pn.name_pat == "Handler")
+
+    // Quoted spans preserve whitespace inside path:
+    let r_quote = parse_field_qualified_query("path:\"my dir/file\" foo")
+    assert(r_quote.path_pat == "my dir/file")
+    assert(r_quote.free_text == "foo")
+
+    // URL-like tokens pass through untouched
+    let r_url = parse_field_qualified_query("http://example.com")
+    assert(r_url.free_text == "http://example.com")
+    assert(r_url.kinds.is_empty())
+
+    // Empty-value tokens pass through as text
+    let r_empty_val = parse_field_qualified_query("kind: foo")
+    assert(r_empty_val.kinds.is_empty())
+    assert(r_empty_val.free_text.contains("kind:"))
+
+    // Unknown field prefixes pass through as text
+    let r_todo = parse_field_qualified_query("TODO: needs review")
+    assert(r_todo.free_text == "TODO: needs review")
+    assert(r_todo.kinds.is_empty())
+
+    // Unknown kind: value falls back to free text
+    let r_bad_k = parse_field_qualified_query("kind:invalid foo")
+    assert(r_bad_k.kinds.is_empty())
+    assert(r_bad_k.free_text.contains("kind:invalid"))
+
+    // All-filters-no-text query
+    let r_only_f = parse_field_qualified_query("kind:function lang:typescript")
+    assert(r_only_f.kinds.len() == 1u64 && r_only_f.kinds[0] == "function")
+    assert(r_only_f.lang == "typescript")
+    assert(r_only_f.free_text == "")
+
+    // Empty input
+    let r_empty = parse_field_qualified_query("")
+    assert(r_empty.free_text == "")
+    assert(r_empty.kinds.is_empty())
+
+    // Very long input (20k chars, no allocation explosion)
+    let hb = std.bytes.Bytes.with_capacity(20000u64)
+    for _ in 0..5000u64 { hb.push_str("foo ") }
+    let huge_s = bytes_to_str_opt(hb) ?? ""
+    let r_huge = parse_field_qualified_query(huge_s)
+    assert(r_huge.free_text.len() > 0u64)
+}
+
+test "port/s07: search-query-parser.test.ts — bounded_edit_distance exact, sub/ins/del, transposition, budget, empty & case sensitivity" {
+    assert(bounded_edit_distance("user", "user", 2u32) == 0u32)
+    assert(bounded_edit_distance("user", "usar", 2u32) == 1u32)
+    assert(bounded_edit_distance("user", "users", 2u32) == 1u32)
+    assert(bounded_edit_distance("users", "user", 2u32) == 1u32)
+    assert(bounded_edit_distance("confg", "configX", 2u32) == 2u32)
+    assert(bounded_edit_distance("foo", "completely-different", 2u32) == 3u32)
+    assert(bounded_edit_distance("a", "aaaaaaa", 2u32) == 3u32)
+    assert(bounded_edit_distance("", "", 2u32) == 0u32)
+    assert(bounded_edit_distance("a", "", 2u32) == 1u32)
+    assert(bounded_edit_distance("", "abc", 2u32) == 3u32)
+    // Upstream contract: boundedEditDistance is case-sensitive (caller lowercases if desired)
+    assert(bounded_edit_distance("Foo", "foo", 2u32) == 1u32)
+    // Row-min early exit
+    assert(bounded_edit_distance("aaaaa", "bbbbb", 2u32) == 3u32)
+}
+
+// ===========================================================================
+// 3. context.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: context.test.ts — source excerpt, build_task_context markdown/code/no-code/compact/truncation, JSON, empty & no-match" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_ctx")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/payment.ts", "/**\n * Payment Service\n * Handles payment processing logic.\n */\nexport interface PaymentResult {\n  success: boolean;\n  transactionId: string;\n  amount: number;\n}\n\nexport class PaymentService {\n  private apiKey: string;\n  constructor(apiKey: string) {\n    this.apiKey = apiKey;\n  }\n  async processPayment(amount: number): Promise<PaymentResult> {\n    if (amount <= 0) {\n      throw new Error('Invalid amount');\n    }\n    const transactionId = this.generateTransactionId();\n    return { success: true, transactionId, amount };\n  }\n  private generateTransactionId(): string {\n    return 'txn_' + Math.random().toString(36).substring(2);\n  }\n}\n\nexport function createPaymentService(apiKey: string): PaymentService {\n  return new PaymentService(apiKey);\n}\n")
+        p_write("$tmp/src/checkout.ts", "/**\n * Checkout Controller\n * Handles the checkout flow.\n */\nimport { PaymentService, PaymentResult } from './payment';\n\nexport interface CartItem {\n  id: string;\n  name: string;\n  price: number;\n  quantity: number;\n}\n\nexport class CheckoutController {\n  private paymentService: PaymentService;\n  constructor(paymentService: PaymentService) {\n    this.paymentService = paymentService;\n  }\n  async processCheckout(cart: CartItem[]): Promise<PaymentResult> {\n    const total = this.calculateTotal(cart);\n    if (total === 0) {\n      throw new Error('Cart is empty');\n    }\n    return this.paymentService.processPayment(total);\n  }\n  calculateTotal(cart: CartItem[]): number {\n    return cart.reduce((sum, item) => sum + item.price * item.quantity, 0);\n  }\n}\n")
+        p_write("$tmp/src/utils.ts", "export function formatCurrency(amount: number): string {\n  return '$$' + amount.toFixed(2);\n}\n\nexport function validateEmail(email: string): boolean {\n  return email.includes('@');\n}\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let loaded = load_binary_graph("$tmp/.spannercg-blood/graph.bcg")
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+
+            // getCode() / read_source_excerpt()
+            let ps_hits = search_symbols(g, "PaymentService", "class", 5u64)
+            assert(!ps_hits.is_empty())
+            let code = read_source_excerpt(tmp, ps_hits[0].file_path, ps_hits[0].start_line, 25u32)
+            assert(code.contains("class PaymentService"))
+            assert(code.contains("processPayment"))
+            assert(read_source_excerpt(tmp, "src/non-existent.ts", 1u32, 10u32) == "")
+
+            // build_task_context(): markdown structure
+            let md_fix = build_task_context(g, "Fix checkout error", 20u64, 3u64, 1500u64)
+            assert(md_fix.contains("## Code Context"))
+            assert(md_fix.contains("**Query:** Fix checkout error"))
+
+            // Include code blocks when requested
+            let md_code = build_task_context(g, "PaymentService", 20u64, 2u64, 1500u64)
+            assert(md_code.contains("### Code"))
+            assert(md_code.contains("```typescript"))
+
+            // Exclude code blocks when max_code_blocks == 0
+            let md_no_code = build_task_context(g, "payment", 20u64, 0u64, 1500u64)
+            assert(!md_no_code.contains("### Code"))
+            assert(!md_no_code.contains("```typescript"))
+
+            // Compact format: Entry Points present, no verbose "*Context: ... symbols ... files" footer
+            let md_compact = build_task_context(g, "checkout", 10u64, 2u64, 1500u64)
+            assert(md_compact.contains("### Entry Points"))
+            assert(md_compact.contains("**Query:**"))
+            assert(!md_compact.contains("*Context:"))
+
+            // Long code block truncation
+            let md_trunc = build_task_context(g, "PaymentService", 10u64, 2u64, 100u64)
+            assert(md_trunc.contains("```typescript"))
+            assert(md_trunc.contains("truncated"))
+
+            // JSON format: query, entry_points, traversal from CheckoutController
+            let json_pay = build_task_context_json(g, "payment processing", 20u64, 2u64, 1500u64)
+            let dec_pay: Option<TaskContextJson> = try { .Some(std.json.decode<TaskContextJson>(json_pay)?) } catch { std.json.Bad { .. } => .None }
+            assert(dec_pay is .Some(_))
+            if dec_pay is .Some(parsed) {
+                assert(parsed.query == "payment processing")
+            }
+
+            let json_ps = build_task_context_json(g, "PaymentService", 20u64, 2u64, 1500u64)
+            let dec_ps: Option<TaskContextJson> = try { .Some(std.json.decode<TaskContextJson>(json_ps)?) } catch { std.json.Bad { .. } => .None }
+            assert(dec_ps is .Some(_))
+            if dec_ps is .Some(parsed) {
+                assert(!parsed.entry_points.is_empty())
+                assert(s07_has_hit_name(parsed.entry_points, "PaymentService"))
+            }
+
+            let json_co = build_task_context_json(g, "CheckoutController", 20u64, 2u64, 1500u64)
+            assert(json_co.contains("CheckoutController"))
+            assert(json_co.contains("PaymentService"))
+
+            // Edge cases: empty query & no matches
+            let md_empty = build_task_context(g, "", 10u64, 2u64, 1500u64)
+            assert(md_empty.len() > 0u64)
+            let json_miss = build_task_context_json(g, "xyznonexistent123", 10u64, 2u64, 1500u64)
+            let dec_miss: Option<TaskContextJson> = try { .Some(std.json.decode<TaskContextJson>(json_miss)?) } catch { std.json.Bad { .. } => .None }
+            assert(dec_miss is .Some(_))
+            if dec_miss is .Some(parsed) {
+                assert(parsed.entry_points.is_empty())
+            }
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 4. context-ranking.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: context-ranking.test.ts — common-word precision (CaptureIntroScreen vs FLAT), low-confidence handoff & #720 project-name down-weighting" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_ctxrank")
+        p_mkdir_p("$tmp/src/app/capture")
+        p_mkdir_p("$tmp/scripts/dataset")
+        p_write("$tmp/src/app/capture/intro.tsx", "export function CaptureIntroScreen() {\n  // Onboarding screen shown before the user selects flat or standing object capture.\n  return null;\n}\n")
+        p_write("$tmp/scripts/dataset/download.ts", "export const FLAT = 'freiburg_flat_dataset';\nexport function downloadDataset(name: string): string { return name; }\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let loaded = load_binary_graph("$tmp/.spannercg-blood/graph.bcg")
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+
+            // 1. Common-word exact match `FLAT` must NOT outrank corroborated `CaptureIntroScreen`
+            let q_prose = "capture intro onboarding screen flat object"
+            let md_prose = build_task_context(g, q_prose, 20u64, 3u64, 1500u64)
+            assert(md_prose.contains("CaptureIntroScreen"))
+            assert(!md_prose.contains(LOW_CONFIDENCE_MARKER))
+            let pos_cap = s07_find_str(md_prose, "CaptureIntroScreen")
+            let pos_flat = s07_find_str(md_prose, "`FLAT`")
+            assert(pos_cap >= 0i64)
+            if pos_flat >= 0i64 { assert(pos_cap < pos_flat) }
+
+            // 2. Query matching only common words flags LOW_CONFIDENCE_MARKER and hands off to spannercg_explore
+            let md_low = build_task_context(g, "flat object thing", 20u64, 3u64, 1500u64)
+            assert(md_low.contains(LOW_CONFIDENCE_MARKER))
+            assert(md_low.contains("spannercg_explore"))
+
+            // 3. Precise distinctive-symbol query does NOT emit low-confidence handoff
+            let md_hi = build_task_context(g, "CaptureIntroScreen", 20u64, 3u64, 1500u64)
+            assert(md_hi.contains("CaptureIntroScreen"))
+            assert(!md_hi.contains(LOW_CONFIDENCE_MARKER))
+        }
+        p_rm_rf(tmp)
+
+        // 4. #720: project-name down-weighting stops `<ProjectName>Frontend/` from burying backend matches
+        let tmp2 = p_mk_tmp("s07_projname")
+        p_mkdir_p("$tmp2/SuperBizAgentFrontend")
+        p_mkdir_p("$tmp2/internal/backend")
+        p_write("$tmp2/go.mod", "module example.com/SuperBizAgent\n\ngo 1.21\n")
+        p_write("$tmp2/SuperBizAgentFrontend/app.ts", "export function renderFrontendApp() { return 1; }\n")
+        p_write("$tmp2/internal/backend/chat.ts", "export function handleBackendRequest() { return 2; }\n")
+        assert(run_index(tmp2, [], false) is .Ok(_))
+        let loaded2 = load_binary_graph("$tmp2/.spannercg-blood/graph.bcg")
+        assert(loaded2 is .Ok(_))
+        if loaded2 is .Ok(gd2) {
+            let g2 = build_indexed_graph(gd2)
+            let md_be = build_task_context(g2, "SuperBizAgent backend", 10u64, 2u64, 1500u64)
+            assert(md_be.contains("handleBackendRequest"))
+            let p_be = s07_find_str(md_be, "handleBackendRequest")
+            let p_fe = s07_find_str(md_be, "renderFrontendApp")
+            if p_fe >= 0i64 { assert(p_be < p_fe) }
+        }
+        p_rm_rf(tmp2)
+    }
+}
+
+// ===========================================================================
+// 5. adaptive-explore-sizing.test.ts (2 test blocks)
+// ===========================================================================
+
+test "port/s07: adaptive-explore-sizing.test.ts — fixture >=3/<3 split, off-spine sibling skeletonization, on-spine exemplar & distinct step full" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_adapt1")
+        s07_write_adaptive_explore_fixture(tmp)
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let loaded = load_binary_graph("$tmp/.spannercg-blood/graph.bcg")
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+
+            // Fixture sanity: Interceptor has >=3 implementers, Formatter has <3
+            let hi_int = get_type_hierarchy(g, "Interceptor", 1u32)
+            let hi_fmt = get_type_hierarchy(g, "Formatter", 1u32)
+            assert(hi_int is .Ok(_) && hi_fmt is .Ok(_))
+            if hi_int is .Ok(h1) { assert(h1.subtypes.len() >= 3u64) }
+            if hi_fmt is .Ok(h2) { assert(h2.subtypes.len() < 3u64) }
+
+            let query = "dispatch proceed handleLogging LoggingInterceptor BridgeInterceptor CacheInterceptor RetryInterceptor ResponseFormatter"
+            let skel_mark = "· skeleton (signatures only"
+            let text = format_explore(g, query)
+
+            // Precondition: call spine formed
+            assert(text.contains("**Flow (call path among the symbols you queried)"))
+
+            // Off-spine polymorphic siblings: skeletonized (signatures kept, body markers elided)
+            let s_bridge = s07_section_for(text, "bridge-interceptor.ts")
+            assert(!s_bridge.is_empty() && s_bridge.contains(skel_mark) && s_bridge.contains("intercept(request") && !s_bridge.contains("BRIDGE_BODY_MARKER"))
+            let s_cache = s07_section_for(text, "cache-interceptor.ts")
+            assert(!s_cache.is_empty() && s_cache.contains(skel_mark) && s_cache.contains("intercept(request") && !s_cache.contains("CACHE_BODY_MARKER"))
+            let s_retry = s07_section_for(text, "retry-interceptor.ts")
+            assert(!s_retry.is_empty() && s_retry.contains(skel_mark) && s_retry.contains("intercept(request") && !s_retry.contains("RETRY_BODY_MARKER"))
+
+            // On-spine exemplar stays FULL despite being a sibling
+            let s_log = s07_section_for(text, "logging-interceptor.ts")
+            assert(!s_log.is_empty() && !s_log.contains(skel_mark) && s_log.contains("LOGGING_BODY_MARKER"))
+
+            // Distinct 1:1 step (< 3 impls) stays FULL
+            let s_fmt = s07_section_for(text, "response-formatter.ts")
+            assert(!s_fmt.is_empty() && !s_fmt.contains(skel_mark) && s_fmt.contains("FORMATTER_BODY_MARKER"))
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s07: adaptive-explore-sizing.test.ts — named callable spare (RealCall), base+subclasses focused view (compiler.py) & shared method uniqueness" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_adapt2")
+        s07_write_adaptive_explore_fixture(tmp)
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let loaded = load_binary_graph("$tmp/.spannercg-blood/graph.bcg")
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+            let base_q = "dispatch proceed handleLogging LoggingInterceptor BridgeInterceptor CacheInterceptor RetryInterceptor ResponseFormatter"
+            let spare_q = "$base_q authenticate encode AuthInterceptor Codec JsonCodec"
+            let skel_mark = "· skeleton (signatures only"
+
+            // 1. Naming a unique callable (`authenticate`) spares its off-spine sibling file
+            let text_spare = format_explore(g, spare_q)
+            assert(text_spare.contains("**Flow (call path among the symbols you queried)"))
+            let s_auth = s07_section_for(text_spare, "auth-interceptor.ts")
+            assert(!s_auth.is_empty() && !s_auth.contains(skel_mark) && s_auth.contains("AUTH_BODY_MARKER"))
+            let s_bridge = s07_section_for(text_spare, "bridge-interceptor.ts")
+            assert(s_bridge.contains(skel_mark) && !s_bridge.contains("BRIDGE_BODY_MARKER"))
+
+            // 2. Base+subclasses family file (`codec.ts`) collapses to focused view: base body kept, non-named subclass elided
+            let s_codec = s07_section_for(text_spare, "codec.ts")
+            assert(!s_codec.is_empty() && s_codec.contains("· focused"))
+            assert(s_codec.contains("CODEC_BASE_MARKER"))
+            assert(!s_codec.contains("XML_BODY_MARKER"))
+
+            // 3. Naming a shared/polymorphic method (`intercept`) does NOT spare off-spine siblings
+            let text_shared = format_explore(g, "$base_q intercept")
+            let s_br2 = s07_section_for(text_shared, "bridge-interceptor.ts")
+            assert(s_br2.contains(skel_mark) && !s_br2.contains("BRIDGE_BODY_MARKER"))
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 6. explore-blast-radius.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: explore-blast-radius.test.ts — direct tests, transitive caller tests #1475, bounded 3-hop untested claim & leaf omission" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_blast")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/feature.ts", "export function target() { return 1; }\nexport function caller() { return target(); }\n")
+        p_write("$tmp/src/feature.test.ts", "import { target } from './feature';\nexport function checkTarget() { return target(); }\n")
+        p_write("$tmp/src/leaf.ts", "export function lonelyLeaf() { return 42; }\n")
+        p_write("$tmp/src/util.ts", "export function deepHelper() { return 1; }\n")
+        p_write("$tmp/src/mid.ts", "import { deepHelper } from './util';\nexport function midCaller() { return deepHelper(); }\n")
+        p_write("$tmp/src/mid.test.ts", "import { midCaller } from './mid';\nexport function checkMid() { return midCaller(); }\n")
+        p_write("$tmp/src/untested.ts", "export function untestedHelper() { return 3; }\nexport function untestedCaller() { return untestedHelper(); }\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // Underlying graph verifies transitive test coverage for deepHelper (#1475)
+        let imp_deep = compute_impact_cold(bcg, "deepHelper", 3u32)
+        assert(imp_deep is .Ok(_))
+        if imp_deep is .Ok(rep) {
+            assert(rep.impacted_tests.contains("src/mid.test.ts"))
+        }
+
+        let loaded = load_binary_graph(bcg)
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+
+            // 1. Direct caller location + covering test file
+            let t_target = format_explore(g, "target")
+            assert(t_target.contains("**Blast radius"))
+            assert(t_target.contains("`target`"))
+            assert(t_target.contains("caller"))
+            assert(t_target.contains("feature.ts"))
+            assert(t_target.contains("tests:") && t_target.contains("feature.test.ts"))
+
+            // 2. #1475: transitive test via callers must NOT read as "no tests found"
+            let t_deep = format_explore(g, "deepHelper")
+            assert(t_deep.contains("`deepHelper`"))
+            assert(t_deep.contains("tested via callers:") && t_deep.contains("mid.test.ts"))
+            let deep_lines = t_deep.lines()
+            for i in 0..deep_lines.len() {
+                if deep_lines[i].starts_with("- `deepHelper`") {
+                    assert(!deep_lines[i].contains("no tests found"))
+                    assert(!deep_lines[i].contains("no covering tests"))
+                }
+            }
+
+            // 3. Untested symbol states bounded claim without warning glyph
+            let t_untested = format_explore(g, "untestedHelper")
+            assert(t_untested.contains("`untestedHelper`"))
+            assert(t_untested.contains("no tests found within 3 caller hops"))
+            assert(!t_untested.contains("no covering tests found"))
+
+            // 4. Leaf with 0 dependents omitted from Blast radius
+            let t_leaf = format_explore(g, "lonelyLeaf")
+            let br_pos = s07_find_str(t_leaf, "Blast radius")
+            if br_pos >= 0i64 {
+                let after_br = t_leaf[br_pos.to_u64()..t_leaf.len()]
+                assert(!after_br.contains("`lonelyLeaf`"))
+            }
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 7. explore-corroboration-ranking.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: explore-corroboration-ranking.test.ts — multi-term corroboration surfaces isolated backend service alongside dense 30-file frontend mesh" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_corrob")
+        p_mkdir_p("$tmp/app/item")
+        p_mkdir_p("$tmp/api/item")
+
+        let n_mesh: u64 = 30u64
+        for i in 0..n_mesh {
+            let next = (i + 1u64) % n_mesh
+            let prev = (i + n_mesh - 1u64) % n_mesh
+            let body = "import { item_view_$next } from './view$next';\nimport { item_view_$prev } from './view$prev';\nexport function item_view_$i() {\n  return item_view_$next() + item_view_$prev();\n}\n"
+            p_write("$tmp/app/item/view$i.ts", body)
+        }
+        p_write("$tmp/api/item/service.ts", "export class DataService {\n  read() { return this.load(); }\n  load(): string[] { return []; }\n}\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let loaded = load_binary_graph("$tmp/.spannercg-blood/graph.bcg")
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+
+            // 1. Multi-term corroborated backend file (`api/item/service.ts`) surfaces despite dense frontend mesh
+            let t1 = format_explore(g, "item service")
+            let s1 = s07_sourced_files(t1)
+            assert(s1.contains("api/item/service.ts"))
+
+            // 2. Direct symbol query leads with the backend file
+            let t2 = format_explore(g, "DataService read load")
+            let s2 = s07_sourced_files(t2)
+            assert(!s2.is_empty() && s2[0] == "api/item/service.ts")
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 8. explore-nl-stopword-collision.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: explore-nl-stopword-collision.test.ts — bare English word does not outrank corroborated answer; sibling bag & camelCase still seed" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_stopword")
+        p_mkdir_p("$tmp/src/db")
+        p_mkdir_p("$tmp/src/upgrade")
+        p_write("$tmp/src/db/valve.ts", "export class Valve {\n  private open = false;\n  check(): void {\n    if (this.open) {\n      this.fire();\n    }\n  }\n  fire(): void {\n    this.drain();\n    this.open = false;\n  }\n  drain(): void {\n    this.open = true;\n  }\n}\n")
+        p_write("$tmp/src/upgrade/updater.ts", "export function normalizeVersion(v: string): string {\n  return v.startsWith('v') ? v : 'v' + v;\n}\nexport function resolveLatestVersion(): string {\n  return normalizeVersion('9.9.9');\n}\nexport function runUpgrade(): string {\n  const latest = resolveLatestVersion();\n  return latest;\n}\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let loaded = load_binary_graph("$tmp/.spannercg-blood/graph.bcg")
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+
+            // 1. Bare English word "check" must NOT outrank corroborated upgrade module
+            let t1 = format_explore(g, "how does the upgrade flow check the latest version")
+            let f1 = s07_sourced_files(t1)
+            let upd_idx: i64 = -1i64
+            let vlv_idx: i64 = -1i64
+            for i in 0..f1.len() {
+                if f1[i].ends_with("updater.ts") && upd_idx < 0i64 { upd_idx = i.to_i64() }
+                if f1[i].ends_with("valve.ts") && vlv_idx < 0i64 { vlv_idx = i.to_i64() }
+            }
+            assert(upd_idx >= 0i64)
+            if vlv_idx >= 0i64 { assert(upd_idx < vlv_idx) }
+
+            // 2. Sibling bag of bare words ("check drain fire") still tiers valve.ts first
+            let t2 = format_explore(g, "check drain fire")
+            let f2 = s07_sourced_files(t2)
+            assert(!f2.is_empty() && f2[0].ends_with("valve.ts"))
+
+            // 3. Shape-precise camelCase token seeds unconditionally
+            let t3 = format_explore(g, "runUpgrade")
+            let f3 = s07_sourced_files(t3)
+            assert(!f3.is_empty() && f3[0].ends_with("updater.ts"))
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 9. explore-output-budget.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: explore-output-budget.test.ts — small-repo cap, gated meta-text, cat -n line numbers, language-neutral omissions, envelope filter & Erlang/Lua spelling" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_budget")
+        p_mkdir_p("$tmp/src")
+
+        // Fat Session class with 30 method/helper pairs (mimics Alamofire Session.swift)
+        let sb = std.bytes.Bytes.with_capacity(8192u64)
+        sb.push_str("export class Session {\n")
+        for i in 0..30u64 {
+            let rep = i + 1u64
+            sb.push_str("  method$i(arg: string): string {\n")
+            sb.push_str("    return this.helper$i(arg) + \"$i\";\n")
+            sb.push_str("  }\n")
+            sb.push_str("  private helper$i(arg: string): string {\n")
+            sb.push_str("    return arg.repeat($rep);\n")
+            sb.push_str("  }\n")
+        }
+        sb.push_str("}\n")
+        let session_src = bytes_to_str_opt(sb) ?? ""
+        p_write("$tmp/src/session.ts", session_src)
+        for i in 0..5u64 {
+            p_write("$tmp/src/support$i.ts", "import { Session } from './session';\nexport function callSession$i(s: Session) { return s.method$i('hi'); }\n")
+        }
+        // Erlang & Lua query-spelling fixtures
+        p_write("$tmp/src/ejabberd_router.erl", "-module(ejabberd_router).\nroute(Packet) -> Packet.\n")
+        p_write("$tmp/src/logger.lua", "local logger = {}\nfunction logger:log(msg)\n  return msg\nend\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let loaded = load_binary_graph("$tmp/.spannercg-blood/graph.bcg")
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+            let text = format_explore(g, "Session method helper")
+
+            // Small-project cap (<= 13.5k chars)
+            assert(text.len() < 13500u64)
+            // Gated meta-text omitted on small projects
+            assert(!text.contains("### Additional relevant files"))
+            assert(!text.contains("Complete source code is included above"))
+            assert(!text.contains("Explore budget:"))
+            // cat -n tab-separated line numbers by default
+            assert(s07_has_cat_n_line(text))
+            // Language-neutral omission markers (no C-style `// ...`)
+            assert(!text.contains("// ... (gap)"))
+            assert(!text.contains("// ... trimmed"))
+            // Envelope filter: real method bodies appear, not just `export class Session {`
+            assert(text.contains("(arg: string)"))
+
+            // Erlang `mod:fn/arity` & Lua `logger:log` query spelling normalization
+            let erl_hits = search_symbols(g, "ejabberd_router:route/1", "", 5u64)
+            assert(s07_has_hit_name(erl_hits, "route"))
+            let lua_hits = search_symbols(g, "logger:log", "", 5u64)
+            assert(s07_has_hit_name(lua_hits, "log"))
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 10. explore-result-count.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: explore-result-count.test.ts — #1046 curated header file count equals rendered source sections & no sentinel leak" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_count")
+        p_write("$tmp/flow.ts", "export function publish_status() { return build_status(); }\nexport function build_status() { return send_status(); }\nexport function send_status() { return 'ok'; }\n")
+        for i in 0..8u64 {
+            p_write("$tmp/status_widget_$i.ts", "export function status_widget_$i() { return $i; }\n")
+        }
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let loaded = load_binary_graph("$tmp/.spannercg-blood/graph.bcg")
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+            let text = format_explore(g, "publish status")
+
+            let header_files = s07_parse_found_files_header(text)
+            let rendered = s07_sourced_files(text)
+
+            // Core #1046 honesty invariant: header file count equals rendered source sections
+            assert(header_files >= 0i64)
+            assert(header_files.to_u64() == rendered.len())
+            assert(rendered.contains("flow.ts"))
+            // Curated well below the 9 gathered files
+            assert(header_files < 5i64)
+            // Sentinel placeholder never leaks
+            assert(!text.contains("spannercg-explore-summary"))
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 11. explore-synth-constant-endpoints.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: explore-synth-constant-endpoints.test.ts — RTK thunk constant->constant synthesized hop surfaces in Dynamic-dispatch links" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_rtk")
+        p_write("$tmp/package.json", "{\"name\":\"app\",\"dependencies\":{\"@reduxjs/toolkit\":\"^2\"}}\n")
+        p_write("$tmp/thunks.ts", "import { createAsyncThunk } from '@reduxjs/toolkit';\n\nexport const deepThunk = createAsyncThunk('app/deep', async (n: number) => n * 2);\n\nexport const innerThunk = createAsyncThunk('app/inner', async (n: number, { dispatch }) => {\n  return dispatch(deepThunk(n));\n});\n\nexport const outerThunk = createAsyncThunk('app/outer', async (n: number, { dispatch }) => {\n  await dispatch(innerThunk(n));\n});\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let loaded = load_binary_graph("$tmp/.spannercg-blood/graph.bcg")
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+
+            // Precondition: outerThunk really is extracted as a `constant` node
+            let outer_hits = search_symbols(g, "outerThunk", "", 5u64)
+            assert(!outer_hits.is_empty() && outer_hits[0].kind == "constant")
+
+            let text = format_explore(g, "outerThunk innerThunk")
+            assert(text.contains("**Dynamic-dispatch links among your symbols"))
+            assert(text.contains("outerThunk") && text.contains("innerThunk"))
+            assert(text.contains("dynamic: redux thunk @"))
+            assert(!text.contains("outerThunk → innerThunk [calls]"))
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 12. node-file-view.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: node-file-view.test.ts — Read-style <n>\\t<line> view, blast-radius dependent, offset/limit windowing, past EOF, #383 config secret guard, symbolsOnly & miss" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_fileview")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/a.ts", "export function helper(x: number) {\n  return x + 1;\n}\nexport class Widget {\n  build() { return helper(1); }\n}\n")
+        p_write("$tmp/src/b.ts", "import { helper } from './a';\n\n// a comment between symbols\nconst SETTING = 7;\nexport function useHelper() { return helper(2) + SETTING; }\n")
+        p_write("$tmp/src/application.properties", "spring.datasource.password=SUPERSECRET123\nserver.port=8080\n")
+
+        let big_b = std.bytes.Bytes.with_capacity(40000u64)
+        big_b.push_str("export function big() {\n")
+        for i in 0..2000u64 { big_b.push_str("  const v$i = $i;\n") }
+        big_b.push_str("  return 0;\n}\n")
+        let big_src = bytes_to_str_opt(big_b) ?? ""
+        p_write("$tmp/src/big.ts", big_src)
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // 1. Blast-radius dependent header & symbolsOnly structural map for src/a.ts
+        let rep_a = lookup_file_cold(bcg, "src/a.ts")
+        assert(rep_a is .Ok(_))
+        if rep_a is .Ok(ra) {
+            assert(s07_has_file_sym(ra.symbols, "helper"))
+            assert(s07_has_file_sym(ra.symbols, "Widget"))
+            assert(s07_has_file_edge_other(ra.incoming, "src/b.ts"))
+        }
+
+        // 2. Read-style file view on src/b.ts: `<n>\t<line>`, comments + top-level statements, no code fence
+        let view_b = read_source_excerpt(tmp, "src/b.ts", 1u32, 20u32)
+        assert(view_b.contains("// a comment between symbols"))
+        assert(view_b.contains("const SETTING = 7"))
+        assert(view_b.contains("useHelper"))
+        assert(!view_b.contains("```"))
+        assert(view_b.starts_with("1\timport { helper } from './a';"))
+
+        // 3. offset/limit windowing on src/big.ts (line 1000..1002)
+        let win_big = read_source_excerpt(tmp, "src/big.ts", 1000u32, 3u32)
+        assert(win_big.contains("1000\t  const v998 = 998;"))
+        assert(!win_big.starts_with("1\t"))
+        assert(win_big.lines().len() == 3u64)
+
+        // 4. Offset past EOF does not crash
+        let past_eof = read_source_excerpt(tmp, "src/a.ts", 9999u32, 10u32)
+        assert(past_eof.is_empty() || past_eof.contains("past the end"))
+
+        // 5. #383 config/data secret safety: properties values never leaked
+        assert(is_config_leaf_node("constant", "properties"))
+        assert(is_config_leaf_node("property", "properties"))
+        let loaded = load_binary_graph(bcg)
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+            let ctx_sec = build_task_context(g, "spring.datasource.password", 10u64, 5u64, 1500u64)
+            assert(!ctx_sec.contains("SUPERSECRET123"))
+            let exp_sec = format_explore(g, "spring.datasource.password")
+            assert(!exp_sec.contains("SUPERSECRET123"))
+
+            // 6. Normal symbol lookup still works
+            let h_hits = search_symbols(g, "helper", "", 5u64)
+            assert(!h_hits.is_empty() && h_hits[0].name == "helper")
+        }
+
+        // 7. Missing file returns .Err (no crash)
+        assert(lookup_file_cold(bcg, "does-not-exist.ts") is .Err(_))
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 13. glyphs.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: glyphs.test.ts — 7-bit ASCII terminal text safety, should_emit_timing gate & Unicode glyph rendering" {
+    // 1. Portal terminal text output must remain pure 7-bit ASCII (zero mojibake on legacy Windows conhost / TERM=linux)
+    let now: i64 = 1_787_313_600_000i64
+    let repos: Vec<FleetRepoRecord> = [
+        FleetRepoRecord {
+            shard_id: 0u32, repo_id: "acme/app", head_sha: "abcdef12", languages: "typescript,python",
+            files_count: 200u32, nodes_count: 1000u32, edges_count: 3000u32, scip_covered: 150u32,
+            writer_epoch: 1u32, status: "healthy", indexed_at_ms: now - 3_600_000i64,
+        },
+    ]
+    let sum = compute_portal_summary(repos, now)
+    let txt = format_portal_text_status(sum, repos, now)
+    assert(!txt.is_empty())
+    assert(s07_is_all_ascii(txt))
+
+    // 2. Terminal timing gate respects explicit verbose=true and defaults off in clean env
+    provide { std.sys.Env.Test } {
+        assert(should_emit_timing(true))
+        assert(!should_emit_timing(false))
+    }
+
+    // 3. HTML/Markdown rich surfaces preserve clean UTF-8 output
+    let html = render_portal_html(sum, repos, now)
+    assert(html.contains("charset=\"utf-8\""))
+    assert(html.contains("acme/app"))
+}
+
+// ===========================================================================
+// 14. status-text.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: status-text.test.ts — instance vitals & totals, no Registry vocab, column headers & Explore guidance, empty onboarding, never-indexed & omni endpoint" {
+    let now: i64 = 1_787_313_600_000i64
+    let repos: Vec<FleetRepoRecord> = [
+        FleetRepoRecord {
+            shard_id: 0u32, repo_id: "acme/app", head_sha: "abcdef12", languages: "typescript,python",
+            files_count: 200u32, nodes_count: 1000u32, edges_count: 3000u32, scip_covered: 180u32,
+            writer_epoch: 1u32, status: "healthy", indexed_at_ms: now - 3_600_000i64,
+        },
+        FleetRepoRecord {
+            shard_id: 1u32, repo_id: "acme/valkey", head_sha: "deadbeef", languages: "c",
+            files_count: 200u32, nodes_count: 1000u32, edges_count: 3000u32, scip_covered: 120u32,
+            writer_epoch: 1u32, status: "healthy", indexed_at_ms: now - 3_600_000i64,
+        },
+    ]
+
+    // 1. Instance rollup totals
+    let sum = compute_portal_summary(repos, now)
+    assert(sum.total_repos == 2u32)
+    assert(sum.healthy == 2u32)
+    assert(sum.total_files == 400u64)
+    assert(sum.total_nodes == 2000u64)
+    assert(sum.total_edges == 6000u64)
+
+    // 2. Rendered instance status lists both repos, avoids internal "Registry:", includes table headers & Explore block
+    let out = format_portal_text_status(sum, repos, now)
+    assert(out.contains("acme/app"))
+    assert(out.contains("acme/valkey"))
+    assert(!out.contains("Registry:"))
+    assert(out.contains("2000") || out.contains("2,000"))
+    assert(out.contains("6000") || out.contains("6,000"))
+    assert(out.contains("400"))
+    assert(out.contains("REPO") && out.contains("STATUS") && out.contains("FILES") && out.contains("NODES") && out.contains("EDGES"))
+    assert(out.contains("Explore:"))
+    assert(out.contains("spannercg status --repo"))
+    assert(out.contains("spannercg status --dashboard"))
+
+    // 3. Empty instance renders onboarding guidance, not a bare table
+    let empty_repos: Vec<FleetRepoRecord> = []
+    let empty_sum = compute_portal_summary(empty_repos, now)
+    assert(empty_sum.total_repos == 0u32)
+    let empty_out = format_portal_text_status(empty_sum, empty_repos, now)
+    assert(empty_out.contains("No repos") && empty_out.contains("spannercg index"))
+
+    // 4. Unreachable / never-indexed repo survives without throwing
+    let unreach: Vec<FleetRepoRecord> = [
+        FleetRepoRecord {
+            shard_id: 0u32, repo_id: "acme/unindexed", head_sha: "", languages: "",
+            files_count: 0u32, nodes_count: 0u32, edges_count: 0u32, scip_covered: 0u32,
+            writer_epoch: 0u32, status: "healthy", indexed_at_ms: 0i64,
+        },
+    ]
+    assert(derive_repo_status(unreach[0], now) == "never")
+    let unreach_out = format_portal_text_status(compute_portal_summary(unreach, now), unreach, now)
+    assert(unreach_out.contains("acme/unindexed"))
+
+    // 5. Local Spanner Omni endpoint parsing (no synthetic project/instance required)
+    let omni = parse_omni_endpoint("localhost:15000")
+    assert(omni is .Ok(_))
+    if omni is .Ok((host, port)) {
+        assert(host == "localhost" && port == 15000u16)
+    }
+}
+
+// ===========================================================================
+// 15. status-json.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: status-json.test.ts — uninitialized vs indexed status_cold, IndexStats reconciliation, version metadata & #329 lastIndexed timestamp" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_status_json")
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // 1. Uninitialized project: status_cold reports .Err (not initialized)
+        assert(status_cold(bcg) is .Err(_))
+
+        // 2. Clean full index reconciles file counts and stamps versions + lastIndexed (#329)
+        p_write("$tmp/a.ts", "export function f(): number { return 1; }\n")
+        p_write("$tmp/b.ts", "import { f } from './a';\nexport const y = f();\n")
+        let idx_res = run_index(tmp, [], false)
+        assert(idx_res is .Ok(_))
+        if idx_res is .Ok(st) {
+            assert(st.files_indexed == 2u32)
+            assert(st.nodes_count > 0u32)
+            assert(st.edges_count > 0u32)
+            assert(st.db_path.contains(".spannercg"))
+
+            let hdr_res = status_cold(bcg)
+            assert(hdr_res is .Ok(_))
+            if hdr_res is .Ok(h) {
+                assert(h.n_files == 2u32)
+                assert(h.n_nodes == st.nodes_count)
+                assert(h.n_edges == st.edges_count)
+            }
+        }
+
+        let loaded = load_binary_graph(bcg)
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            assert(!APP_VERSION.is_empty())
+            assert(gd.extraction_version == EXTRACTION_VERSION)
+            assert(gd.schema_version == SCHEMA_VERSION)
+            assert(gd.files.len() == 2u64)
+            // #329: lastIndexed timestamp must be stamped (> 0 ms epoch) after indexing
+            assert(gd.files[0].indexed_at > 0i64)
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 16. path-budget.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: path-budget.test.ts — >1024B path skipped at admission with path_too_long, normal path verbatim & Spanner DDL has no STRING(1024)" {
+    provide { std.sys.Host } {
+        // 1. Over-budget (>1024B) repo-relative path skipped whole before disk access — never truncated
+        let lb = std.bytes.Bytes.with_capacity(1400u64)
+        lb.push_str("gen/")
+        for _ in 0..60u64 { lb.push_str("deeply-nested-segment/") }
+        lb.push_str("File.ts")
+        let long_path = bytes_to_str_opt(lb) ?? ""
+        assert(long_path.len() > 1024u64)
+
+        let res_long = extract_file_source(long_path, "typescript", "export const x = 1;")
+        assert(res_long.nodes.is_empty())
+        assert(res_long.file.errors.contains("path_too_long"))
+
+        // 2. Control: normal path admitted verbatim (no truncation)
+        let tmp = p_mk_tmp("s07_pathb")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/ok.ts", "export function ok(): number { return 1; }\n")
+        let cfg = ProjectConfig { extensions: Map.new(), include: [], exclude: [], include_ignored: [] }
+        let (walked, errs) = walk_repo_files_checked(tmp, cfg)
+        assert(errs.is_empty())
+        assert(walked.contains("src/ok.ts"))
+
+        let res_ok = extract_file_source("src/ok.ts", "typescript", "export function ok(): number { return 1; }\n")
+        assert(!res_ok.file.errors.contains("path_too_long"))
+        assert(!res_ok.nodes.is_empty())
+        for i in 0..res_ok.nodes.len() {
+            assert(res_ok.nodes[i].file_path == "src/ok.ts")
+        }
+        p_rm_rf(tmp)
+
+        // 3. Spanner DDL no longer carries STRING(1024) path columns
+        let ddls = spanner_codegraph_ddl()
+        assert(!ddls.is_empty())
+        for i in 0..ddls.len() {
+            assert(!ddls[i].contains("STRING(1024)"))
+        }
+    }
+}
+
+// ===========================================================================
+// 17. pr19-improvements.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: pr19-improvements.test.ts — lazy grammars, arrow/fn-expr bodies, both-direction BFS, schema v10, MCP truncation/disambiguation & uninit" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Lazy grammar loading & language support
+        let only_ts: Set<str> = Set.new()
+        only_ts.insert("typescript")
+        let bank_ts = ts_load_grammar_bank_for_langs(only_ts)
+        assert(bank_ts.has_ts && !bank_ts.has_py)
+
+        let ts_and_py: Set<str> = Set.new()
+        ts_and_py.insert("typescript")
+        ts_and_py.insert("python")
+        let bank_both = ts_load_grammar_bank_for_langs(ts_and_py)
+        assert(bank_both.has_ts && bank_both.has_py)
+
+        let only_unk: Set<str> = Set.new()
+        only_unk.insert("unknown")
+        let bank_unk = ts_load_grammar_bank_for_langs(only_unk)
+        assert(!bank_unk.has_ts && !bank_unk.has_py)
+        assert(!is_indexable_language("unknown"))
+        assert(is_indexable_language("liquid"))
+
+        // 2. Arrow function & function expression body traversal + no duplicate variable node
+        let ex_arrow = extract_file_source("hooks.ts", "typescript", "export const useAuth = () => {\n  const user = getUser();\n  const token = generateToken(user);\n  return { user, token };\n};\n")
+        let saw_use_auth = false
+        for i in 0..ex_arrow.nodes.len() {
+            if ex_arrow.nodes[i].kind == "function" && ex_arrow.nodes[i].name == "useAuth" { saw_use_auth = true }
+        }
+        assert(saw_use_auth)
+        let saw_get_u = false
+        let saw_gen_t = false
+        for i in 0..ex_arrow.unresolved.len() {
+            if ex_arrow.unresolved[i].reference_kind == 1u8 && ex_arrow.unresolved[i].reference_name == "getUser" { saw_get_u = true }
+            if ex_arrow.unresolved[i].reference_kind == 1u8 && ex_arrow.unresolved[i].reference_name == "generateToken" { saw_gen_t = true }
+        }
+        assert(saw_get_u && saw_gen_t)
+
+        let ex_fnexpr = extract_file_source("utils.ts", "typescript", "export const processData = function(input: string): string {\n  const cleaned = sanitize(input);\n  return transform(cleaned);\n};\n")
+        let saw_proc = false
+        for i in 0..ex_fnexpr.nodes.len() {
+            if ex_fnexpr.nodes[i].kind == "function" && ex_fnexpr.nodes[i].name == "processData" { saw_proc = true }
+        }
+        assert(saw_proc)
+        let saw_san = false
+        let saw_tr = false
+        for i in 0..ex_fnexpr.unresolved.len() {
+            if ex_fnexpr.unresolved[i].reference_kind == 1u8 && ex_fnexpr.unresolved[i].reference_name == "sanitize" { saw_san = true }
+            if ex_fnexpr.unresolved[i].reference_kind == 1u8 && ex_fnexpr.unresolved[i].reference_name == "transform" { saw_tr = true }
+        }
+        assert(saw_san && saw_tr)
+
+        let ex_nodup = extract_file_source("handler.ts", "typescript", "export const handler = () => {\n  doSomething();\n};\n")
+        let fn_cnt: u32 = 0u32
+        let var_cnt: u32 = 0u32
+        for i in 0..ex_nodup.nodes.len() {
+            if ex_nodup.nodes[i].name == "handler" && ex_nodup.nodes[i].kind == "function" { fn_cnt += 1u32 }
+            if ex_nodup.nodes[i].name == "handler" && ex_nodup.nodes[i].kind == "variable" { var_cnt += 1u32 }
+        }
+        assert(fn_cnt == 1u32 && var_cnt == 0u32)
+
+        let ex_js = extract_file_source("api.js", "javascript", "export const fetchData = async () => {\n  const response = await fetchAPI('/data');\n  return parseResponse(response);\n};\n")
+        let saw_fd = false
+        for i in 0..ex_js.nodes.len() {
+            if ex_js.nodes[i].name == "fetchData" && ex_js.nodes[i].kind == "function" { saw_fd = true }
+        }
+        assert(saw_fd)
+        let saw_fapi = false
+        let saw_pres = false
+        for i in 0..ex_js.unresolved.len() {
+            if ex_js.unresolved[i].reference_kind == 1u8 && ex_js.unresolved[i].reference_name == "fetchAPI" { saw_fapi = true }
+            if ex_js.unresolved[i].reference_kind == 1u8 && ex_js.unresolved[i].reference_name == "parseResponse" { saw_pres = true }
+        }
+        assert(saw_fapi && saw_pres)
+
+        // 3. Schema version
+        assert(SCHEMA_VERSION == 10u32)
+
+        // 4. Graph traversal 'both' direction (A -> B -> C)
+        let tmp = p_mk_tmp("s07_pr19")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/a.ts", "import { funcB } from './b';\nexport function funcA(): void { funcB(); }\nexport function getValue(): number { return 1; }\nexport function getValueFromCache(): number { return 2; }\nexport function handle(): void {}\n")
+        p_write("$tmp/src/b.ts", "import { funcC } from './c';\nexport function funcB(): void { funcC(); }\nexport function handle(): void {}\n")
+        p_write("$tmp/src/c.ts", "export function funcC(): void { console.log('c'); }\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let loaded = load_binary_graph(bcg)
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+            let b_opt = resolve_symbol_index(g, "funcB")
+            assert(b_opt is .Some(_))
+            if b_opt is .Some(b_idx) {
+                let both_hops = traverse_bfs_filtered(g, b_idx, "both", 1u32, [], [], 20u64)
+                assert(s07_has_hop_name(both_hops, "funcA"))
+                assert(s07_has_hop_name(both_hops, "funcC"))
+            }
+
+            // 5. MCP symbol disambiguation: exact prefers single exact, multi returns all overloads, miss returns 0
+            let exact_hits = search_symbols(g, "getValue", "", 10u64)
+            assert(exact_hits.len() == 1u64 && exact_hits[0].name == "getValue")
+
+            let multi_hits = search_symbols(g, "handle", "", 10u64)
+            assert(multi_hits.len() == 2u64)
+            assert(multi_hits[0].name == "handle" && multi_hits[1].name == "handle")
+
+            let miss_hits = search_symbols(g, "nonExistentSymbol", "", 10u64)
+            assert(miss_hits.is_empty())
+        }
+
+        // 6. MCP output truncation (short untouched, long truncated with marker)
+        assert(truncate_mcp_output("Hello world", 1024u64) == "Hello world")
+        let lb = std.bytes.Bytes.with_capacity(20000u64)
+        for _ in 0..400u64 { lb.push_str("Line item: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n") }
+        let long_txt = bytes_to_str_opt(lb) ?? ""
+        let trunc = truncate_mcp_output(long_txt, 1000u64)
+        assert(trunc.len() < long_txt.len())
+        assert(trunc.contains("... (output truncated)"))
+
+        // 7. CLI uninit removes local index directory
+        assert(fs_exists_quiet(bcg))
+        assert(run_uninit_repo(tmp) is .Ok(_))
+        assert(!fs_exists_quiet("$tmp/.spannercg-blood"))
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 18. iterate-nodes-by-kind.test.ts (1 test block)
+// ===========================================================================
+
+test "port/s07: iterate-nodes-by-kind.test.ts — #610 kind-filtered scan matches eager node set & coexists with interleaved mmap lookups" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s07_iter")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/a.ts", "export function foo() { return 1; }\nexport function bar() { return 2; }\nexport class C { m() { return 3; } n() { return 4; } }\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        let loaded = load_binary_graph(bcg)
+        assert(loaded is .Ok(_))
+        if loaded is .Ok(gd) {
+            let g = build_indexed_graph(gd)
+
+            // 1. Streamed/filtered scan by kind equals eager scan across function, method, class
+            let kinds: Vec<str> = ["function", "method", "class"]
+            for ki in 0..kinds.len() {
+                let k = kinds[ki]
+                let eager: Vec<str> = []
+                for ni in 0..g.data.nodes.len() {
+                    if g.data.nodes[ni].kind == k { eager.push(g.data.nodes[ni].id.clone()) }
+                }
+                eager.sort()
+
+                let q_hits = search_symbols_qualified(g, "kind:$k", "", 100u64)
+                let streamed: Vec<str> = []
+                for hi in 0..q_hits.len() { streamed.push(q_hits[hi].id.clone()) }
+                streamed.sort()
+
+                assert(!eager.is_empty())
+                assert(s07_str_vec_eq(streamed, eager))
+            }
+
+            // 2. Interleaved mmap lookups coexist cleanly during iteration over all functions
+            match open_mmap_ro(bcg) {
+                .Ok(m) => {
+                    let d = m.view_of()
+                    let h_res = parse_bcg_header(d)
+                    assert(h_res is .Ok(_))
+                    if h_res is .Ok(hdr) {
+                        let fns = search_symbols_qualified(g, "kind:function", "", 100u64)
+                        let seen: u64 = 0u64
+                        for fi in 0..fns.len() {
+                            let fh = fns[fi]
+                            let file_chk = lookup_file_mmap(d, hdr, fh.file_path)
+                            assert(file_chk is .Ok(_))
+                            let (q_again, _) = query_mmap(d, hdr, fh.name, "function", 10u64, false)
+                            assert(!q_again.is_empty() && q_again[0].id == fh.id)
+                            seen += 1u64
+                        }
+                        assert(seen == fns.len() && seen >= 2u64)
+                    }
+                    close_mmap_ro(move m)
+                }
+                .Err(_) => assert(false)
+            }
+        }
+        p_rm_rf(tmp)
+    }
+}

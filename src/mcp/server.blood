@@ -5,7 +5,13 @@
 /// running MCP server NEVER serves stale or mixed-generation graph snapshots after `sync`!
 namespace spannercg_blood
 
-pub const MCP_SERVER_INSTRUCTIONS: str = "SpannerCG provides a compiler-backed (SCIP) + polyglot code knowledge graph. Reach for spannercg_explore, spannercg_search, spannercg_node, spannercg_callers, spannercg_callees, spannercg_impact, and spannercg_context BEFORE raw grep/find to trace callers, blast radius, and symbol definitions accurately."
+pub const MCP_SERVER_INSTRUCTIONS: str = "SpannerCG provides a compiler-backed (SCIP) + polyglot code knowledge graph. Reach for spannercg_explore, spannercg_search, spannercg_node, spannercg_callers, spannercg_callees, spannercg_impact, and spannercg_context BEFORE raw grep/find.\n\n## How to query\n- Start with `spannercg_explore` (1-2 calls max) to locate symbols, excerpts, callers, and callees.\n- Use `spannercg_node` to inspect a symbol or read a file outline, and `spannercg_impact` / `spannercg_callers` to trace blast radius."
+
+priv const MCP_UNINDEXED_INSTRUCTIONS: str = "SpannerCG is available for per-project code graph queries. This workspace is not indexed yet — run `spannercg index` to index it, or pass `projectPath` to `spannercg_explore` (or any other tool) to query another indexed project."
+
+priv const MCP_DRIFT_SMALL_FILE_MAX_LINES: u64 = 80u64
+priv const MCP_DRIFT_SMALL_FILE_MAX_BYTES: u64 = 8192u64
+priv const MCP_STALE_SCAN_MAX_FILES: u32 = 2000u32
 
 @derive(std.Json)
 pub struct McpQueryArgs {
@@ -96,15 +102,42 @@ priv fn ensure_lazy_graph(bcg_path: str, mut lazy_g: Option<IndexedGraph>) -> bo
     }
 }
 
-/// Safe `#527`/`#383`-guarded file source reader with `offset` (1-based) and `limit` lines.
-priv fn read_safe_file_window(root: str, rel_path: str, offset: u32, limit: u32) -> Result<str, str> needs { std.sys.Fs } {
-    let .Some(real_p) = validate_path_within_root(root, rel_path, false) else {
-        return .Err("access denied: path escapes project root ($rel_path)")
+/// Normalizes MCP `spannercg_files` `path` directory filters (`/`, `.`, `./`, `\`, `/src`, `./src/`, `src\components`).
+pub fn normalize_mcp_dir_filter(raw: str) -> str {
+    let s = raw.trim().replace("\\", "/")
+    while s.starts_with("./") { s = s[2..s.len()].clone() }
+    while s.starts_with("/") { s = s[1..s.len()].clone() }
+    while s.ends_with("/") && !s.is_empty() { s = s[0..(s.len() - 1u64)].clone() }
+    if s == "." || s == ".." { return "" }
+    s
+}
+
+/// Boundary-safe directory prefix match so `src` matches `src/a.ts` and NEVER bleeds into `src-utils/a.ts`.
+pub fn mcp_path_matches_dir(file_path: str, norm_dir: str) -> bool {
+    if norm_dir.is_empty() { return true }
+    file_path == norm_dir || file_path.starts_with("$norm_dir/")
+}
+
+/// Validates MCP string parameter length & non-empty requirement (`integration/mcp-input-limits.test.ts`).
+pub fn validate_mcp_input_limit(field: str, value: str, max_bytes: u64, require_non_empty: bool) -> Result<(), str> {
+    if require_non_empty && value.trim().is_empty() {
+        return .Err("invalid input: `$field` must be non-empty")
     }
-    let raw = try { std.sys.Fs.read_text(real_p)? } catch {
-        std.sys.IoError { .. } => return .Err("failed to read file: $rel_path")
-        std.Malformed { .. } => return .Err("file is not valid UTF-8: $rel_path")
+    if value.len() > max_bytes {
+        return .Err("invalid input: `$field` exceeds maximum length of $max_bytes bytes")
     }
+    .Ok(())
+}
+
+/// Caps oversized MCP text responses with upstream truncation marker (`... (output truncated)`).
+pub fn truncate_mcp_output(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let cut = text.floor_char_boundary(max_bytes)
+    "${text[0..cut]}\n... (output truncated)"
+}
+
+/// Safe `#527`/`#383`-guarded file source formatter with `offset` (1-based) and `limit` lines.
+priv fn format_numbered_lines(raw: str, offset: u32, limit: u32) -> str {
     let ls = raw.lines()
     let s0 = if offset > 1u32 { (offset - 1u32).to_u64() } else { 0u64 }
     let lim = if limit > 0u32 { limit.to_u64() } else { 200u64 }
@@ -116,7 +149,167 @@ priv fn read_safe_file_window(root: str, rel_path: str, offset: u32, limit: u32)
         b.push_str(ls[i])
         b.push_byte('\n')
     }
-    .Ok(bytes_into_str_opt(move b) ?? "")
+    bytes_into_str_opt(move b) ?? ""
+}
+
+/// Safe `#527`/`#383`-guarded file source reader with `offset` (1-based) and `limit` lines.
+priv fn read_safe_file_window(root: str, rel_path: str, offset: u32, limit: u32) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(real_p) = validate_path_within_root(root, rel_path, false) else {
+        return .Err("access denied: path escapes project root ($rel_path)")
+    }
+    let raw = try { std.sys.Fs.read_text(real_p)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to read file: $rel_path")
+        std.Malformed { .. } => return .Err("file is not valid UTF-8: $rel_path")
+    }
+    .Ok(format_numbered_lines(raw, offset, limit))
+}
+
+/// Checks whether a shared Cloud Spanner or Omni instance is configured for `--repo` routing.
+priv fn has_shared_instance_configured(root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let gcfg = load_global_config()
+    if !gcfg.omni_endpoint.trim().is_empty() { return true }
+    if !gcfg.project.trim().is_empty() && !gcfg.instance.trim().is_empty() { return true }
+    let env_omni = std.sys.Env.var("SPANNERCG_OMNI_ENDPOINT") ?? ""
+    if !env_omni.trim().is_empty() { return true }
+    let env_ep = std.sys.Env.var("SPANNERCG_SPANNER_ENDPOINT") ?? ""
+    if !env_ep.trim().is_empty() { return true }
+    let env_proj = std.sys.Env.var("SPANNERCG_SPANNER_PROJECT") ?? ""
+    let env_inst = std.sys.Env.var("SPANNERCG_SPANNER_INSTANCE") ?? ""
+    if !env_proj.trim().is_empty() && !env_inst.trim().is_empty() { return true }
+    let pcfg = load_project_config(root)
+    if !pcfg.spanner_project.trim().is_empty() && !pcfg.spanner_instance.trim().is_empty() { return true }
+    false
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(10u8 + (b - 'a')) }
+    if b >= 'A' && b <= 'F' { return .Some(10u8 + (b - 'A')) }
+    .None
+}
+
+/// Decodes a `file://` URI (with optional `localhost` authority and `%XX` escapes) into a local path.
+priv fn decode_file_uri(raw_uri: str) -> Option<str> {
+    let s = raw_uri.trim()
+    if !s.starts_with("file://") { return .None }
+    let rest = s[7..s.len()]
+    let path_part = if rest.starts_with("localhost/") { rest[9..rest.len()] } else { rest }
+    if path_part.is_empty() { return .None }
+    let b: [u8] = path_part
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '%' && i + 2u64 < b.len() {
+            if hex_nibble(b[i + 1u64]) is .Some(hi) && hex_nibble(b[i + 2u64]) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    let decoded = bytes_into_str_opt(move out) ?? ""
+    if decoded.is_empty() { .None } else { .Some(decoded) }
+}
+
+/// Returns `false` when `repo_root` exists on disk and `rel_path` was deleted since the last index sync (#905).
+priv fn mcp_file_exists_on_disk(repo_root: str, root_exists: bool, rel_path: str) -> bool needs { std.sys.Fs } {
+    if !root_exists || repo_root.is_empty() || rel_path.is_empty() { return true }
+    let .Some(real_p) = validate_path_within_root(repo_root, rel_path, false) else { return true }
+    fs_exists_quiet(real_p)
+}
+
+/// Compares current disk bytes (BLAKE3) against the indexed `FileRecord` (#1474).
+/// Identical rewrites with mtime churn return `drifted = false`.
+priv fn check_file_disk_drift(d: [u8], h: BcgHeader, repo_root: str, rel_path: str) -> (bool, str) needs { std.sys.Fs } {
+    let .Some(real_p) = validate_path_within_root(repo_root, rel_path, false) else {
+        return (false, "")
+    }
+    let raw_bytes = try { std.sys.Fs.read(real_p)? } catch {
+        std.sys.IoError { .. } => return (false, "")
+    }
+    let raw_str = utf8_slice_opt(raw_bytes.view_of()) ?? ""
+    let .Some((fi, _, _)) = mmap_find_file_entry(d, h, rel_path) else {
+        return (false, raw_str)
+    }
+    let frec = mmap_decode_file(d, h, fi)
+    if frec.content_hash.is_empty() {
+        return (false, raw_str)
+    }
+    let cur_hash = blake3_hex(raw_bytes.view_of())
+    (cur_hash != frec.content_hash, raw_str)
+}
+
+/// Scans indexed files (bounded) for un-synced disk modifications (#403/#876).
+/// Deleted files are excluded here (they are reconciled at query time per #905).
+priv fn detect_pending_modified_files(d: [u8], h: BcgHeader, repo_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if repo_root.is_empty() || h.n_files == 0u32 || h.n_files > MCP_STALE_SCAN_MAX_FILES {
+        return out
+    }
+    if !fs_exists_quiet(repo_root) { return out }
+    for fi in 0u32..h.n_files {
+        let FileRecord { path: f_path, content_hash: f_hash, size: f_size, mtime_ns: f_mtime, .. } = mmap_decode_file(d, h, fi)
+        if f_path.is_empty() || f_hash.is_empty() { continue }
+        let .Some(real_p) = validate_path_within_root(repo_root, f_path, false) else { continue }
+        let st_ok: Option<(u64, i64)> = try {
+            let st = std.sys.Fs.stat(real_p)?
+            Option.Some((st.len, st.modified.ns))
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some((cur_len, cur_mtime)) = st_ok else { continue }
+        if cur_len == f_size && f_mtime > 0u64 && cur_mtime >= 0i64 && cur_mtime.to_u64() == f_mtime {
+            continue
+        }
+        let raw_bytes = try { std.sys.Fs.read(real_p)? } catch {
+            std.sys.IoError { .. } => continue
+        }
+        if blake3_hex(raw_bytes.view_of()) != f_hash {
+            out.push(move f_path)
+        }
+    }
+    out
+}
+
+/// Prepends `⚠️` banner when edited files are referenced in the response, or appends an
+/// "elsewhere in this project are pending index sync" footer when edits are in other files (#403/#876).
+priv fn apply_staleness_decoration(
+    d: [u8],
+    h: BcgHeader,
+    repo_root: str,
+    tool_name: str,
+    move res: mcp.Tool.Result,
+) -> mcp.Tool.Result needs { std.sys.Fs } {
+    if res.is_error() || tool_name == "spannercg_status" || tool_name == "spannercg_list_repos" {
+        return res
+    }
+    let modified = detect_pending_modified_files(d, h, repo_root)
+    if modified.is_empty() { return res }
+    if res.content.len() != 1u64 { return res }
+    let body = match res.content[0] {
+        .Text(t) => t.clone()
+        _ => return res
+    }
+    let referenced: Vec<str> = []
+    let elsewhere: Vec<str> = []
+    for p in move modified {
+        if body.contains(p) {
+            referenced.push(move p)
+        } else {
+            elsewhere.push(move p)
+        }
+    }
+    if !referenced.is_empty() {
+        let joined = std.text.join(referenced, ", ")
+        return mcp.Tool.Result.text("⚠️ Index may be stale — modified files referenced here are pending index sync: $joined\n\n$body")
+    }
+    if !elsewhere.is_empty() {
+        let joined = std.text.join(elsewhere, ", ")
+        return mcp.Tool.Result.text("$body\n\nNote: ${elsewhere.len()} modified file(s) elsewhere in this project are pending index sync: $joined")
+    }
+    res
 }
 
 priv fn handle_mcp_node(
@@ -127,6 +320,11 @@ priv fn handle_mcp_node(
     mut lazy_g: Option<IndexedGraph>,
     a: McpNodeArgs,
 ) -> mcp.Tool.Result needs { std.sys.Fs } {
+    if validate_mcp_input_limit("symbol", a.symbol, 1024u64, false) is .Err(e) { return mcp.Tool.Result.error(e) }
+    if validate_mcp_input_limit("name", a.name, 1024u64, false) is .Err(e) { return mcp.Tool.Result.error(e) }
+    if validate_mcp_input_limit("path", a.path, 2048u64, false) is .Err(e) { return mcp.Tool.Result.error(e) }
+    if validate_mcp_input_limit("file", a.file, 2048u64, false) is .Err(e) { return mcp.Tool.Result.error(e) }
+
     let sym = if !a.symbol.is_empty() { a.symbol } else { a.name }
     let fpath = if !a.path.is_empty() { a.path } else { a.file }
 
@@ -169,45 +367,191 @@ priv fn handle_mcp_node(
     }
 
     // 100% ZERO-COPY `mmap` symbol inspection (0 heap graph allocation -> <10 MB RSS!)
-    let (hits, _) = query_mmap(d, h, sym, "", 20u64, true)
+    let root_exists = !repo_root.is_empty() && fs_exists_quiet(repo_root)
+    let (raw_hits, _) = query_mmap(d, h, sym, "", 100u64, true)
+    let hits: Vec<SearchHit> = []
+    for hi in move raw_hits {
+        if mcp_file_exists_on_disk(repo_root, root_exists, hi.file_path) {
+            hits.push(move hi)
+        }
+    }
     if hits.is_empty() { return mcp.Tool.Result.text("No symbol found matching '$sym'.") }
 
-    // Narrow by `file` / `line` if supplied
-    let chosen_idx: u64 = 0u64
+    // Filter by `file` / `line` hint across full match set; render ALL matching overloads when ambiguous!
+    let matched_idxs: Vec<u64> = []
     for i in 0..hits.len() {
         let hi = hits[i]
-        let file_ok = fpath.is_empty() || hi.file_path == fpath || hi.file_path.ends_with(fpath)
+        let file_ok = fpath.is_empty() || hi.file_path == fpath || hi.file_path.ends_with(fpath) || hi.file_path.contains(fpath)
         let line_ok = a.line == 0u32 || hi.start_line == a.line
-        if file_ok && line_ok { chosen_idx = i; break }
+        if file_ok && line_ok { matched_idxs.push(i) }
     }
-    let h0 = hits[chosen_idx]
+    if matched_idxs.is_empty() { matched_idxs.push(0u64) }
+    let show_n = if matched_idxs.len() > 8u64 { 8u64 } else { matched_idxs.len() }
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("# ${h0.kind} `${h0.name}`\n")
-    out.push_str("Location: ${h0.file_path}:${h0.start_line}-${h0.end_line}\n")
-    if mmap_find_node_idx_by_id(d, h, h0.name, h0.id) is .Some(nidx) {
-        let nd = mmap_decode_node(d, h, nidx)
-        if !nd.signature.is_empty() { out.push_str("Signature: `${nd.signature}`\n") }
-        if !nd.docstring.is_empty() { out.push_str("Doc: ${nd.docstring}\n") }
-        let callers = mmap_traverse_bfs(d, h, nidx, "incoming", 1u32, true, 15u64)
-        let callees = mmap_traverse_bfs(d, h, nidx, "outgoing", 1u32, true, 15u64)
-        out.push_str("Callers (${callers.len()}):\n")
-        for i in 0..callers.len() { out.push_str("  <- ${callers[i].name} (${callers[i].file_path}:${callers[i].edge_line}) [${callers[i].provenance}]\n") }
-        out.push_str("Callees (${callees.len()}):\n")
-        for i in 0..callees.len() { out.push_str("  -> ${callees[i].name} (${callees[i].file_path}:${callees[i].edge_line}) [${callees[i].provenance}]\n") }
-        if a.includeCode && !is_config_leaf_node(nd.kind, nd.language) {
-            let span_len = if nd.end_line >= nd.start_line { nd.end_line - nd.start_line + 1u32 } else { 20u32 }
-            let cap_len = if span_len > 80u32 { 80u32 } else { span_len }
-            if read_safe_file_window(repo_root, nd.file_path, nd.start_line, cap_len) is .Ok(src) {
-                out.push_str("\n```${nd.language}\n$src```\n")
+    for mi in 0..show_n {
+        if mi > 0u64 { out.push_str("\n---\n") }
+        let h0 = hits[matched_idxs[mi]]
+        out.push_str("# ${h0.kind} `${h0.name}`\n")
+        out.push_str("Location: ${h0.file_path}:${h0.start_line}-${h0.end_line}\n")
+        if mmap_find_node_idx_by_id(d, h, h0.name, h0.id) is .Some(nidx) {
+            let nd = mmap_decode_node(d, h, nidx)
+            if !nd.signature.is_empty() { out.push_str("Signature: `${nd.signature}`\n") }
+            if !nd.docstring.is_empty() { out.push_str("Doc: ${nd.docstring}\n") }
+            let callers = mmap_traverse_bfs(d, h, nidx, "incoming", 1u32, true, 15u64)
+            let callees = mmap_traverse_bfs(d, h, nidx, "outgoing", 1u32, true, 15u64)
+            out.push_str("Callers (${callers.len()}):\n")
+            for i in 0..callers.len() { out.push_str("  <- ${callers[i].name} (${callers[i].file_path}:${callers[i].edge_line}) [${callers[i].provenance}]\n") }
+            out.push_str("Callees (${callees.len()}):\n")
+            for i in 0..callees.len() { out.push_str("  -> ${callees[i].name} (${callees[i].file_path}:${callees[i].edge_line}) [${callees[i].provenance}]\n") }
+            if a.includeCode && !is_config_leaf_node(nd.kind, nd.language) {
+                let (drifted, raw_src) = check_file_disk_drift(d, h, repo_root, nd.file_path)
+                if drifted {
+                    let ls = raw_src.lines()
+                    if ls.len() <= MCP_DRIFT_SMALL_FILE_MAX_LINES && raw_src.len() <= MCP_DRIFT_SMALL_FILE_MAX_BYTES {
+                        out.push_str("\n⚠️ `${nd.file_path}` changed on disk after it was last indexed; showing full CURRENT source (indexed lines L${nd.start_line}-${nd.end_line} may be shifted):\n\n```${nd.language}\n")
+                        out.push_str(format_numbered_lines(raw_src, 1u32, ls.len().to_u32() + 1u32))
+                        out.push_str("```\n")
+                    } else {
+                        out.push_str("\n⚠️ `${nd.file_path}` changed on disk after it was last indexed; omitting source slice because indexed lines L${nd.start_line}-${nd.end_line} may be shifted. Run `spannercg sync` or read the file directly.\n")
+                    }
+                } else if !raw_src.is_empty() {
+                    let span_len = if nd.end_line >= nd.start_line { nd.end_line - nd.start_line + 1u32 } else { 20u32 }
+                    let cap_len = if span_len > 80u32 { 80u32 } else { span_len }
+                    let src = format_numbered_lines(raw_src, nd.start_line, cap_len)
+                    out.push_str("\n```${nd.language}\n$src```\n")
+                }
             }
+        } else if !h0.signature.is_empty() {
+            out.push_str("Signature: `${h0.signature}`\n")
         }
-    } else if !h0.signature.is_empty() {
-        out.push_str("Signature: `${h0.signature}`\n")
     }
     let _ = bcg_path
     let _ = lazy_g
-    let txt = (bytes_into_str_opt(move out) ?? "")
+    let txt = truncate_mcp_output(bytes_into_str_opt(move out) ?? "", 48_000u64)
     mcp.Tool.Result.text(txt)
+}
+
+/// Disk-drift-safe & deleted-file-safe `spannercg_explore` handler (#1474/#905).
+priv fn handle_mcp_explore(
+    d: [u8],
+    h: BcgHeader,
+    repo_root: str,
+    bcg_path: str,
+    mut lazy_g: Option<IndexedGraph>,
+    query: str,
+) -> mcp.Tool.Result needs { std.sys.Fs } {
+    if validate_mcp_input_limit("query", query, 4096u64, true) is .Err(e) {
+        return mcp.Tool.Result.error(e)
+    }
+    let root_exists = !repo_root.is_empty() && fs_exists_quiet(repo_root)
+    let (raw_hits, qual_miss) = query_mmap(d, h, query, "", 5u64, true)
+    let hits: Vec<SearchHit> = []
+    for hi in move raw_hits {
+        if mcp_file_exists_on_disk(repo_root, root_exists, hi.file_path) {
+            hits.push(move hi)
+        }
+    }
+    if hits.is_empty() && !qual_miss {
+        if ensure_lazy_graph(bcg_path, mut lazy_g) {
+            if lazy_g is .Some(ig) {
+                let fb_hits = search_symbols_qualified(ig, query, "", 5u64)
+                for fh in move fb_hits {
+                    if mcp_file_exists_on_disk(repo_root, root_exists, fh.file_path) {
+                        hits.push(move fh)
+                    }
+                }
+            }
+        }
+    }
+    if hits.is_empty() {
+        return mcp.Tool.Result.text("No symbols matched \"$query\".")
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("# Explore: ")
+    out.push_str(query)
+    out.push_str("\n\n")
+    for hi in 0..hits.len() {
+        let h0 = hits[hi]
+        let is_cfg = is_config_leaf_node(h0.kind, detect_language(h0.file_path))
+        let (drifted, raw_src) = if !repo_root.is_empty() && !is_cfg {
+            check_file_disk_drift(d, h, repo_root, h0.file_path)
+        } else {
+            (false, "")
+        }
+        out.push_str("## ")
+        out.push_str(h0.kind)
+        out.push_str(" `")
+        out.push_str(h0.name)
+        out.push_str("` — ")
+        out.push_str(h0.file_path)
+        out.push_byte(':')
+        out.push_u64(h0.start_line.to_u64())
+        out.push_byte('-')
+        out.push_u64(h0.end_line.to_u64())
+        if drifted {
+            out.push_str(" (line numbers may be shifted)")
+        }
+        out.push_byte('\n')
+
+        if hi < 3u64 && !repo_root.is_empty() && !is_cfg {
+            if drifted {
+                let ls = raw_src.lines()
+                if ls.len() <= MCP_DRIFT_SMALL_FILE_MAX_LINES && raw_src.len() <= MCP_DRIFT_SMALL_FILE_MAX_BYTES {
+                    out.push_str("⚠️ `${h0.file_path}` changed on disk after the last index sync (indexed lines may be shifted); showing full CURRENT source:\n```\n")
+                    out.push_str(format_numbered_lines(raw_src, 1u32, ls.len().to_u32() + 1u32))
+                    out.push_str("```\n")
+                } else {
+                    out.push_str("⚠️ `${h0.file_path}` changed on disk after the last index sync; source excerpt omitted because indexed lines may be shifted.\n")
+                }
+            } else if !raw_src.is_empty() {
+                let ls = raw_src.lines()
+                let s0 = if h0.start_line > 0u32 { (h0.start_line - 1u32).to_u64() } else { 0u64 }
+                let e0 = if h0.end_line.to_u64() < ls.len() { h0.end_line.to_u64() } else { ls.len() }
+                let cap_e = if e0 > s0 + 18u64 { s0 + 18u64 } else { e0 }
+                out.push_str("```\n")
+                for li in s0..cap_e {
+                    out.push_u64(li + 1u64)
+                    out.push_str(": ")
+                    out.push_str(ls[li])
+                    out.push_byte('\n')
+                }
+                out.push_str("```\n")
+            }
+        }
+
+        if mmap_find_node_idx_by_id(d, h, h0.name, h0.id) is .Some(nidx) {
+            let callers = mmap_traverse_bfs(d, h, nidx, "incoming", 1u32, true, 8u64)
+            let callees = mmap_traverse_bfs(d, h, nidx, "outgoing", 1u32, true, 8u64)
+            if !callers.is_empty() {
+                out.push_str("Callers: ")
+                for ci in 0..callers.len() {
+                    if ci > 0u64 { out.push_str(", ") }
+                    out.push_str(callers[ci].name)
+                    out.push_str(" (")
+                    out.push_str(callers[ci].file_path)
+                    out.push_byte(':')
+                    out.push_u64(callers[ci].edge_line.to_u64())
+                    out.push_str(" [")
+                    out.push_str(callers[ci].provenance)
+                    out.push_str("])")
+                }
+                out.push_byte('\n')
+            }
+            if !callees.is_empty() {
+                out.push_str("Callees: ")
+                for ci in 0..callees.len() {
+                    if ci > 0u64 { out.push_str(", ") }
+                    out.push_str(callees[ci].name)
+                    out.push_str(" [")
+                    out.push_str(callees[ci].provenance)
+                    out.push_byte(']')
+                }
+                out.push_byte('\n')
+            }
+        }
+        out.push_byte('\n')
+    }
+    mcp.Tool.Result.text(truncate_mcp_output(bytes_into_str_opt(move out) ?? "", 48_000u64))
 }
 
 /// Formats an `ImpactReport` into concise Markdown (~1.5–3 KB, matching upstream `formatImpact`)
@@ -254,7 +598,7 @@ priv fn format_impact_mcp(rep: ImpactReport) -> str {
     (bytes_into_str_opt(move out) ?? "")
 }
 
-priv fn dispatch_mcp_tool(
+priv fn dispatch_mcp_tool_inner(
     d: [u8],
     h: BcgHeader,
     repo_root: str,
@@ -263,6 +607,7 @@ priv fn dispatch_mcp_tool(
     name: str,
     call: mcp.Tool.Call,
 ) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env } {
+    let root_exists = !repo_root.is_empty() && fs_exists_quiet(repo_root)
     if name == "spannercg_status" {
         let gcfg = load_global_config()
         let extra = if !gcfg.project.is_empty() { " backend=${gcfg.backend} project=${gcfg.project}" } else { " backend=local" }
@@ -286,10 +631,12 @@ priv fn dispatch_mcp_tool(
     if name == "spannercg_file" || name == "spannercg_files" {
         return match try call.decode<McpFilesArgs>() {
             .Ok(a) => {
-                if !a.path.is_empty() {
-                    return match lookup_file_mmap(d, h, a.path) {
-                        .Ok(rep) => mcp.Tool.Result.text(std.json.encode(rep))
-                        .Err(e) => mcp.Tool.Result.text(e)
+                if validate_mcp_input_limit("path", a.path, 2048u64, false) is .Err(e) { return mcp.Tool.Result.error(e) }
+                if validate_mcp_input_limit("pattern", a.pattern, 2048u64, false) is .Err(e) { return mcp.Tool.Result.error(e) }
+                let norm_p = normalize_mcp_dir_filter(a.path)
+                if !norm_p.is_empty() && mcp_file_exists_on_disk(repo_root, root_exists, norm_p) {
+                    if lookup_file_mmap(d, h, norm_p) is .Ok(rep) {
+                        return mcp.Tool.Result.text(truncate_mcp_output(std.json.encode(rep), 48_000u64))
                     }
                 }
                 if ensure_lazy_graph(bcg_path, mut lazy_g) {
@@ -298,12 +645,15 @@ priv fn dispatch_mcp_tool(
                         let out: Vec<str> = []
                         for fi in 0..ig.data.files.len() {
                             let f = ig.data.files[fi]
+                            if !mcp_file_exists_on_disk(repo_root, root_exists, f.path) { continue }
+                            if !mcp_path_matches_dir(f.path, norm_p) { continue }
                             if !a.language.is_empty() && ascii_lower(f.language) != ascii_lower(a.language) { continue }
                             if !a.pattern.is_empty() && !glob_match(a.pattern, f.path) && !f.path.contains(a.pattern) { continue }
                             out.push("${f.path} (${f.language}, ${f.node_count} nodes)")
                             if out.len() >= lim { break }
                         }
-                        return mcp.Tool.Result.text(std.text.join(out, "\n"))
+                        if out.is_empty() { return mcp.Tool.Result.text("No matching files.") }
+                        return mcp.Tool.Result.text(truncate_mcp_output(std.text.join(out, "\n"), 48_000u64))
                     }
                 }
                 mcp.Tool.Result.text("No matching files.")
@@ -314,20 +664,20 @@ priv fn dispatch_mcp_tool(
     if name == "spannercg_callers" || name == "spannercg_callees" {
         return match try call.decode<McpSymbolArgs>() {
             .Ok(a) => {
+                if validate_mcp_input_limit("symbol", a.symbol, 1024u64, true) is .Err(e) { return mcp.Tool.Result.error(e) }
+                if validate_mcp_input_limit("file", a.file, 2048u64, false) is .Err(e) { return mcp.Tool.Result.error(e) }
                 let dir = if name == "spannercg_callers" { "incoming" } else { "outgoing" }
                 let dep = if a.depth > 0u32 { if a.depth > 10u32 { 10u32 } else { a.depth } } else { 1u32 }
                 let lim = if a.limit > 0u32 { if a.limit > 100u32 { 100u64 } else { a.limit.to_u64() } } else { 20u64 }
-                match traverse_mmap(d, h, a.symbol, dir, dep, lim) {
+                match traverse_call_edges_mmap(d, h, a.symbol, dir, dep, lim) {
                     .Ok(hops) => {
-                        if a.file.is_empty() {
-                            mcp.Tool.Result.text(std.json.encode(hops))
-                        } else {
-                            let f_hops: Vec<HopHit> = []
-                            for i in 0..hops.len() {
-                                if hops[i].file_path.contains(a.file) { f_hops.push(hops[i].clone()) }
-                            }
-                            mcp.Tool.Result.text(std.json.encode(f_hops))
+                        let f_hops: Vec<HopHit> = []
+                        for hp in move hops {
+                            if !mcp_file_exists_on_disk(repo_root, root_exists, hp.file_path) { continue }
+                            if !a.file.is_empty() && !hp.file_path.contains(a.file) { continue }
+                            f_hops.push(move hp)
                         }
+                        mcp.Tool.Result.text(truncate_mcp_output(std.json.encode(f_hops), 48_000u64))
                     }
                     .Err(e) => mcp.Tool.Result.text(e)
                 }
@@ -338,6 +688,8 @@ priv fn dispatch_mcp_tool(
     if name == "spannercg_impact" {
         return match try call.decode<McpSymbolArgs>() {
             .Ok(a) => {
+                if validate_mcp_input_limit("symbol", a.symbol, 1024u64, true) is .Err(e) { return mcp.Tool.Result.error(e) }
+                if validate_mcp_input_limit("file", a.file, 2048u64, false) is .Err(e) { return mcp.Tool.Result.error(e) }
                 let dep = if a.depth > 0u32 { if a.depth > 10u32 { 10u32 } else { a.depth } } else { 2u32 }
                 // 100% zero-copy `mmap` container-expanded impact (0 heap graph load -> <10 MB RSS!)
                 match compute_impact_mmap(d, h, a.symbol, dep) {
@@ -352,7 +704,11 @@ priv fn dispatch_mcp_tool(
         return match try call.decode<McpAffectedArgs>() {
             .Ok(a) => {
                 let dep = if a.depth > 0u32 { a.depth } else { 5u32 }
-                mcp.Tool.Result.text(std.json.encode(compute_affected_mmap(d, h, a.files, dep)))
+                let norm_files: Vec<str> = []
+                for fi in 0..a.files.len() {
+                    norm_files.push(normalize_repo_rel_path(repo_root, a.files[fi]))
+                }
+                mcp.Tool.Result.text(std.json.encode(compute_affected_mmap(d, h, norm_files, dep)))
             }
             .Err(bad) => mcp.Tool.Result.error(bad.format())
         }
@@ -360,18 +716,32 @@ priv fn dispatch_mcp_tool(
     if name == "spannercg_search" || name == "spannercg_query" {
         return match try call.decode<McpQueryArgs>() {
             .Ok(a) => {
+                if validate_mcp_input_limit("query", a.query, 4096u64, true) is .Err(e) { return mcp.Tool.Result.error(e) }
                 let lim = if a.limit > 0u32 { if a.limit > 100u32 { 100u64 } else { a.limit.to_u64() } } else { 10u64 }
                 let k_norm = normalize_kind_alias(a.kind)
-                let has_field_op = a.query.contains("kind:") || a.query.contains("lang:") || a.query.contains("path:") || a.query.contains("name:") || a.query.contains("*")
+                let has_field_op = a.query.contains("kind:") || a.query.contains("lang:") || a.query.contains("language:") || a.query.contains("path:") || a.query.contains("name:") || a.query.contains("*")
                 if !has_field_op {
                     let (hits, qual_miss) = query_mmap(d, h, a.query, k_norm, lim, true)
                     if !hits.is_empty() || qual_miss {
-                        return mcp.Tool.Result.text(std.json.encode(hits))
+                        let live: Vec<SearchHit> = []
+                        for hi in move hits {
+                            if mcp_file_exists_on_disk(repo_root, root_exists, hi.file_path) {
+                                live.push(move hi)
+                            }
+                        }
+                        return mcp.Tool.Result.text(truncate_mcp_output(std.json.encode(live), 48_000u64))
                     }
                 }
                 if ensure_lazy_graph(bcg_path, mut lazy_g) {
                     if lazy_g is .Some(ig) {
-                        return mcp.Tool.Result.text(std.json.encode(search_symbols_qualified(ig, a.query, k_norm, lim)))
+                        let fb = search_symbols_qualified(ig, a.query, k_norm, lim)
+                        let live_fb: Vec<SearchHit> = []
+                        for hi in move fb {
+                            if mcp_file_exists_on_disk(repo_root, root_exists, hi.file_path) {
+                                live_fb.push(move hi)
+                            }
+                        }
+                        return mcp.Tool.Result.text(truncate_mcp_output(std.json.encode(live_fb), 48_000u64))
                     }
                 }
                 mcp.Tool.Result.text("[]")
@@ -381,23 +751,14 @@ priv fn dispatch_mcp_tool(
     }
     if name == "spannercg_explore" {
         return match try call.decode<McpQueryArgs>() {
-            .Ok(a) => {
-                if explore_mmap(d, h, repo_root, a.query) is .Some(txt) {
-                    return mcp.Tool.Result.text(txt)
-                }
-                if ensure_lazy_graph(bcg_path, mut lazy_g) {
-                    if lazy_g is .Some(ig) {
-                        return mcp.Tool.Result.text(format_explore(ig, a.query))
-                    }
-                }
-                mcp.Tool.Result.text("No symbols matched \"${a.query}\".")
-            }
+            .Ok(a) => handle_mcp_explore(d, h, repo_root, bcg_path, mut lazy_g, a.query)
             .Err(bad) => mcp.Tool.Result.error(bad.format())
         }
     }
     if name == "spannercg_context" {
         return match try call.decode<McpContextArgs>() {
             .Ok(a) => {
+                if validate_mcp_input_limit("query", a.query, 4096u64, true) is .Err(e) { return mcp.Tool.Result.error(e) }
                 if ensure_lazy_graph(bcg_path, mut lazy_g) {
                     if lazy_g is .Some(ig) {
                         return mcp.Tool.Result.text(build_task_context(ig, a.query, a.maxNodes.to_u64(), a.maxCodeBlocks.to_u64(), a.maxCodeBlockSize.to_u64()))
@@ -411,51 +772,84 @@ priv fn dispatch_mcp_tool(
     mcp.Tool.Result.error("unknown tool: $name")
 }
 
+priv fn dispatch_mcp_tool(
+    d: [u8],
+    h: BcgHeader,
+    repo_root: str,
+    bcg_path: str,
+    mut lazy_g: Option<IndexedGraph>,
+    name: str,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env } {
+    let res = dispatch_mcp_tool_inner(d, h, repo_root, bcg_path, mut lazy_g, name, call)
+    apply_staleness_decoration(d, h, repo_root, name, move res)
+}
+
+/// Evaluates `SPANNERCG_MCP_TOOLS` allowlist: unset/whitespace defaults to `spannercg_explore` only;
+/// CSV supports short (`explore`, `search`, `node`) or full (`spannercg_explore`) names and `*`.
 priv fn mcp_tool_allowed(allow_env: str, name: str) -> bool {
-    if allow_env.trim().is_empty() { return true }
+    let trimmed = allow_env.trim()
+    if trimmed.is_empty() {
+        return name == "spannercg_explore"
+    }
     let short_name = if name.starts_with("spannercg_") { name[10..name.len()].clone() } else { name.clone() }
-    let parts = allow_env.split(",")
+    let parts = trimmed.split(",")
     for i in 0..parts.len() {
         let p = parts[i].trim()
+        if p.is_empty() { continue }
         let p_short = if p.starts_with("spannercg_") { p[10..p.len()].clone() } else { p.clone() }
-        if p == "*" || p == name || p_short == short_name { return true }
+        if p == "*" || p == "all" || p == name || p_short == short_name { return true }
     }
     false
 }
 
-pub fn run_mcp_server(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    let bcg_path = "${resolve_data_dir(repo_root)}/graph.bcg"
-    let mapped = match open_mmap_ro(bcg_path) {
-        .Ok(m) => move m
-        .Err(e) => {
-            std.sys.Stdio.eprintln("spannercg-blood mcp: $e")
-            return 1u8
+priv fn build_mcp_catalog(allow_env: str, unattached: bool) -> Result<mcp.Catalog, str> {
+    try {
+        let q_schema = if unattached {
+            r#"{"type":"object","properties":{"query":{"type":"string"},"kind":{"type":"string"},"limit":{"type":"integer"},"maxFiles":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["query","projectPath"]}"#
+        } else {
+            r#"{"type":"object","properties":{"query":{"type":"string"},"kind":{"type":"string"},"limit":{"type":"integer"},"maxFiles":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["query"]}"#
         }
-    }
-    let h = match parse_bcg_header(mapped.view_of()) {
-        .Ok(hdr) => hdr
-        .Err(e) => {
-            close_mmap_ro(move mapped)
-            std.sys.Stdio.eprintln("spannercg-blood mcp: $e")
-            return 1u8
+        let sym_schema = if unattached {
+            r#"{"type":"object","properties":{"symbol":{"type":"string"},"file":{"type":"string"},"depth":{"type":"integer"},"limit":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["symbol","projectPath"]}"#
+        } else {
+            r#"{"type":"object","properties":{"symbol":{"type":"string"},"file":{"type":"string"},"depth":{"type":"integer"},"limit":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["symbol"]}"#
         }
-    }
-    let cur_sig = stat_snapshot_sig(bcg_path)
-    let lazy_g: Option<IndexedGraph> = .None
-    let allow_env = std.sys.Env.var("SPANNERCG_MCP_TOOLS") ?? ""
+        let node_schema = if unattached {
+            r#"{"type":"object","properties":{"symbol":{"type":"string"},"name":{"type":"string"},"path":{"type":"string"},"file":{"type":"string"},"line":{"type":"integer"},"includeCode":{"type":"boolean"},"symbolsOnly":{"type":"boolean"},"offset":{"type":"integer"},"limit":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["projectPath"]}"#
+        } else {
+            r#"{"type":"object","properties":{"symbol":{"type":"string"},"name":{"type":"string"},"path":{"type":"string"},"file":{"type":"string"},"line":{"type":"integer"},"includeCode":{"type":"boolean"},"symbolsOnly":{"type":"boolean"},"offset":{"type":"integer"},"limit":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}}}"#
+        }
+        let files_schema = if unattached {
+            r#"{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string"},"language":{"type":"string"},"limit":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["projectPath"]}"#
+        } else {
+            r#"{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string"},"language":{"type":"string"},"limit":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}}}"#
+        }
+        let aff_schema = if unattached {
+            r#"{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}},"depth":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["files","projectPath"]}"#
+        } else {
+            r#"{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}},"depth":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["files"]}"#
+        }
+        let ctx_schema = if unattached {
+            r#"{"type":"object","properties":{"query":{"type":"string"},"maxNodes":{"type":"integer"},"maxCodeBlocks":{"type":"integer"},"maxCodeBlockSize":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["query","projectPath"]}"#
+        } else {
+            r#"{"type":"object","properties":{"query":{"type":"string"},"maxNodes":{"type":"integer"},"maxCodeBlocks":{"type":"integer"},"maxCodeBlockSize":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["query"]}"#
+        }
+        let status_schema = if unattached {
+            r#"{"type":"object","properties":{"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["projectPath"]}"#
+        } else {
+            r#"{"type":"object","properties":{"repo":{"type":"string"},"projectPath":{"type":"string"}}}"#
+        }
+        let list_repos_schema = r#"{"type":"object","properties":{"repo":{"type":"string"},"projectPath":{"type":"string"}}}"#
 
-    let code = try {
-        let q_schema = r#"{"type":"object","properties":{"query":{"type":"string"},"kind":{"type":"string"},"limit":{"type":"integer"},"maxFiles":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["query"]}"#
-        let sym_schema = r#"{"type":"object","properties":{"symbol":{"type":"string"},"file":{"type":"string"},"depth":{"type":"integer"},"limit":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["symbol"]}"#
-        let node_schema = r#"{"type":"object","properties":{"symbol":{"type":"string"},"name":{"type":"string"},"path":{"type":"string"},"file":{"type":"string"},"line":{"type":"integer"},"includeCode":{"type":"boolean"},"symbolsOnly":{"type":"boolean"},"offset":{"type":"integer"},"limit":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}}}"#
-        let files_schema = r#"{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string"},"language":{"type":"string"},"limit":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}}}"#
-        let aff_schema = r#"{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}},"depth":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["files"]}"#
-        let ctx_schema = r#"{"type":"object","properties":{"query":{"type":"string"},"maxNodes":{"type":"integer"},"maxCodeBlocks":{"type":"integer"},"maxCodeBlockSize":{"type":"integer"},"repo":{"type":"string"},"projectPath":{"type":"string"}},"required":["query"]}"#
-        let empty_schema = r#"{"type":"object","properties":{"repo":{"type":"string"},"projectPath":{"type":"string"}}}"#
+        let explore_desc = if unattached {
+            "Explore an area: matched symbols, source excerpts, callers, and callees. Pass projectPath to target an indexed project."
+        } else {
+            "Explore an area: matched symbols, source excerpts, callers, and callees. Budget: make at most 2 spannercg_explore calls per task before reading or editing code."
+        }
 
-        let ro_ann = mcp.Tool.Annotations { read_only_hint: .Some(true), destructive_hint: .Some(false), idempotent_hint: .Some(true) }
         let all_defs: Vec<(str, str, str)> = [
-            ("spannercg_explore", "Explore an area: matched symbols, source excerpts, callers, and callees.", q_schema.clone()),
+            ("spannercg_explore", explore_desc, q_schema.clone()),
             ("spannercg_search", "Search symbols (supports kind:/lang:/path:/name:, #173 qualified, segment, glob, and fuzzy matching).", q_schema.clone()),
             ("spannercg_query", "Alias for spannercg_search.", q_schema.clone()),
             ("spannercg_node", "Inspect a symbol (signature, docstring, source, callers/callees) or read a file with outline and dependents.", node_schema),
@@ -466,54 +860,396 @@ pub fn run_mcp_server(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
             ("spannercg_impact", "Compute inbound blast radius (including container methods) and affected tests.", sym_schema.clone()),
             ("spannercg_context", "Build a token-budgeted task context subgraph with call paths and source excerpts.", ctx_schema),
             ("spannercg_affected", "Find test files affected by a list of changed source files.", aff_schema),
-            ("spannercg_status", "Return indexed file, node, edge, SCIP coverage, and backend status.", empty_schema.clone()),
-            ("spannercg_list_repos", "List indexed repositories available to this server.", empty_schema.clone()),
+            ("spannercg_status", "Return indexed file, node, edge, SCIP coverage, and backend status.", status_schema),
+            ("spannercg_list_repos", "List indexed repositories available to this server.", list_repos_schema),
         ]
         let tools: Vec<mcp.Tool> = []
-        for ti in 0..all_defs.len() {
-            let (tn, td, ts) = all_defs[ti]
+        for def in move all_defs {
+            let (tn, td, ts) = def
             if !mcp_tool_allowed(allow_env, tn) { continue }
-            let t = mcp.Tool.new(tn.clone(), td.clone(), mcp.Schema.parse(ts)?)
-            tools.push(t.with_annotations(ro_ann.clone()))
+            let t = mcp.Tool.new(move tn, move td, mcp.Schema.parse(ts)?)
+            let ann = mcp.Tool.Annotations { read_only_hint: .Some(true), destructive_hint: .Some(false), idempotent_hint: .Some(true), open_world_hint: .Some(false) }
+            tools.push(t.with_annotations(move ann))
         }
+        .Ok(mcp.Catalog.new(tools: move tools, resources: .Static([]), prompts: .Static([]))?)
+    } catch {
+        mcp.Error { message, .. } => .Err(message)
+    }
+}
 
-        let catalog = mcp.Catalog.new(tools: move tools)?
-        let cfg = mcp.Session.Config.new("spannercg", APP_VERSION.clone())
-        cfg.instructions = .Some(MCP_SERVER_INSTRUCTIONS)
-        let session = mcp.Session.new(move cfg, move catalog)?
-        let runner = mcp.stdio.Runner.new()
-        while runner.next(mut session)? is .Some(event) {
-            match move event {
-                .CallTool(call) => {
-                    // Live atomic snapshot reload: detect `sync` rename via `(inode, mtime, len)`
-                    // so mmap + lazy_g NEVER serve stale or mixed snapshot generations!
-                    let next_sig = stat_snapshot_sig(bcg_path)
-                    if next_sig != cur_sig && next_sig.2 > 0u64 {
-                        if open_mmap_ro(bcg_path) is .Ok(new_m) {
-                            if parse_bcg_header(new_m.view_of()) is .Ok(new_h) {
-                                close_mmap_ro(move mapped)
-                                mapped = move new_m
-                                h = new_h
-                                cur_sig = next_sig
-                                lazy_g = .None
-                            } else {
-                                close_mmap_ro(move new_m)
+priv fn build_mcp_session(allow_env: str, unattached: bool) -> Result<mcp.Session, str> {
+    let catalog = build_mcp_catalog(allow_env, unattached)?
+    let cfg = mcp.Session.Config.new("spannercg", APP_VERSION.clone())
+    cfg.instructions = .Some(if unattached { MCP_UNINDEXED_INSTRUCTIONS } else { MCP_SERVER_INSTRUCTIONS })
+    try { .Ok(mcp.Session.new(move cfg, move catalog)?) } catch { mcp.Error { message, .. } => .Err(message) }
+}
+
+priv struct McpServerState {
+    priv active_root: str
+    priv bcg_path: str
+    priv mapped_maps: Vec<std.ReadMap>
+    priv mapped_hdrs: Vec<BcgHeader>
+    priv cur_sig: (u64, i64, u64)
+    priv lazy_g: Option<IndexedGraph>
+    priv allow_env: str
+    priv session_opt: Option<mcp.Session>
+    priv want_roots_list: bool
+    priv sent_roots_list: bool
+}
+
+priv fn reload_state_mmap(mut st: McpServerState, new_root: str) needs { std.sys.Fs, std.sys.Env } {
+    st.active_root = new_root.clone()
+    st.bcg_path = "${resolve_data_dir(st.active_root)}/graph.bcg"
+    while !st.mapped_maps.is_empty() {
+        try { let old_m = st.mapped_maps.pop()?; close_mmap_ro(move old_m) } catch { std.NotFound => break }
+    }
+    st.mapped_hdrs.clear()
+    st.lazy_g = .None
+    st.cur_sig = stat_snapshot_sig(st.bcg_path)
+    match open_mmap_ro(st.bcg_path) {
+        .Ok(m) => match parse_bcg_header(m.view_of()) {
+            .Ok(hdr) => { st.mapped_maps.push(move m); st.mapped_hdrs.push(hdr) }
+            .Err(_) => close_mmap_ro(move m)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn write_raw_rpc_line(line: str) -> bool needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    b.push_str(line)
+    b.push_byte('\n')
+    try { std.sys.Stdio.write_out_no_sigpipe(b.view_of())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn flush_session_outbound(mut session: mcp.Session) -> bool needs { std.sys.Stdio } {
+    if !session.has_outbound() { return true }
+    let frames = session.take_outbound()
+    let write_buf = std.bytes.Bytes.new()
+    for frame in move frames {
+        write_buf.clear()
+        let bytes = frame.bytes.view_of()
+        write_buf.reserve(bytes.len() + 1u64)
+        write_buf.push_bytes(bytes)
+        write_buf.push_byte('\n')
+        let ok = try { std.sys.Stdio.write_out_no_sigpipe(write_buf.view_of())?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn handle_call_tool_event(
+    mut st: McpServerState,
+    mut session: mcp.Session,
+    move call: mcp.Tool.Call,
+) needs { std.sys.Fs, std.sys.Env } {
+    // Live atomic snapshot reload: detect `sync` rename via `(inode, mtime, len)`
+    let next_sig = stat_snapshot_sig(st.bcg_path)
+    if (next_sig != st.cur_sig || st.mapped_maps.is_empty()) && next_sig.2 > 0u64 {
+        if open_mmap_ro(st.bcg_path) is .Ok(new_m) {
+            if parse_bcg_header(new_m.view_of()) is .Ok(new_h) {
+                while !st.mapped_maps.is_empty() {
+                    try { let old_m = st.mapped_maps.pop()?; close_mmap_ro(move old_m) } catch { std.NotFound => break }
+                }
+                st.mapped_hdrs.clear()
+                st.mapped_maps.push(move new_m)
+                st.mapped_hdrs.push(new_h)
+                st.cur_sig = next_sig
+                st.lazy_g = .None
+            } else {
+                close_mmap_ro(move new_m)
+            }
+        }
+    }
+
+    let nm = call.name.clone()
+    let cid = call.id
+    if !mcp_tool_allowed(st.allow_env, nm) {
+        let _ = session.reply_tool(cid, mcp.Tool.Result.error("Tool '$nm' is disabled by SPANNERCG_MCP_TOOLS."))
+        return
+    }
+
+    // Validate `projectPath` and `repo` strictly against raw JSON (never swallow non-string types like `12345`!)
+    let proj_req = ""
+    let repo_req = ""
+    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(call.arguments_raw)?) } catch { std.json.Bad { .. } => .None }
+    if parsed_opt is .Some(pv) {
+        if pv.get_view("projectPath") is .Some(ppv) {
+            if ppv.encode() != "null" {
+                let .Some(pp_s) = ppv.as_str() else {
+                    let _ = session.reply_tool(cid, mcp.Tool.Result.error("invalid input: `projectPath` must be a string"))
+                    return
+                }
+                if validate_mcp_input_limit("projectPath", pp_s, 2048u64, false) is .Err(e) {
+                    let _ = session.reply_tool(cid, mcp.Tool.Result.error(e))
+                    return
+                }
+                proj_req = pp_s.trim().clone()
+            }
+        }
+        if pv.get_view("repo") is .Some(rv) {
+            if rv.encode() != "null" {
+                let .Some(r_s) = rv.as_str() else {
+                    let _ = session.reply_tool(cid, mcp.Tool.Result.error("invalid input: `repo` must be a string"))
+                    return
+                }
+                if validate_mcp_input_limit("repo", r_s, 1024u64, false) is .Err(e) {
+                    let _ = session.reply_tool(cid, mcp.Tool.Result.error(e))
+                    return
+                }
+                repo_req = r_s.trim().clone()
+            }
+        }
+    }
+
+    // Fail fast when `repo` is requested without a configured shared Cloud Spanner / Omni instance
+    if !repo_req.is_empty() {
+        let eff_root = if !proj_req.is_empty() { proj_req.clone() } else { st.active_root.clone() }
+        if !has_shared_instance_configured(eff_root) {
+            let _ = session.reply_tool(
+                cid,
+                mcp.Tool.Result.error("No shared instance is configured for repo '$repo_req'. Run `spannercg setup` or `spannercg-blood connect` to configure a shared instance."),
+            )
+            return
+        }
+    }
+
+    // Route `projectPath` override when supplied (validating system-path guard!)
+    if !proj_req.is_empty() {
+        if unsafe_index_root_reason(proj_req) is .Some(reason) {
+            let _ = session.reply_tool(cid, mcp.Tool.Result.error(reason))
+            return
+        }
+        let req_bcg = "${resolve_data_dir(proj_req)}/graph.bcg"
+        if open_mmap_ro(req_bcg) is .Ok(req_m) {
+            if parse_bcg_header(req_m.view_of()) is .Ok(req_h) {
+                let req_lazy: Option<IndexedGraph> = .None
+                let out_req = dispatch_mcp_tool(req_m.view_of(), req_h, proj_req, req_bcg, mut req_lazy, nm, call)
+                close_mmap_ro(move req_m)
+                let _ = session.reply_tool(cid, move out_req)
+                return
+            } else {
+                close_mmap_ro(move req_m)
+            }
+        } else {
+            let _ = session.reply_tool(cid, mcp.Tool.Result.text("Repository at '$proj_req' is not indexed yet. Run `spannercg index $proj_req` first."))
+            return
+        }
+    }
+
+    if !st.mapped_maps.is_empty() {
+        let out = dispatch_mcp_tool(st.mapped_maps[0].view_of(), st.mapped_hdrs[0], st.active_root, st.bcg_path, mut st.lazy_g, nm, call)
+        let _ = session.reply_tool(cid, move out)
+    } else {
+        let _ = session.reply_tool(cid, mcp.Tool.Result.text("Repository at '${st.active_root}' is not indexed yet. Run `spannercg index ${st.active_root}` or pass `projectPath` to an indexed repository."))
+    }
+}
+
+priv fn process_mcp_line(mut st: McpServerState, line: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse_bytes(line)?) } catch { std.json.Bad { .. } => .None }
+    if parsed_opt is .Some(v) {
+        let method_opt: Option<str> = if v.get_view("method") is .Some(mv) { mv.as_str() } else { .None }
+
+        // Handle client reply to our server-initiated `roots/list` request (#196)
+        if method_opt is .None {
+            let is_roots_reply = if v.get_view("id") is .Some(idv) {
+                idv.as_str() == .Some("spannercg-roots-1")
+            } else { false }
+            if is_roots_reply {
+                if v.get_view("result") is .Some(res) {
+                    if res.get_view("roots") is .Some(roots) {
+                        if roots.at_view(0u64) is .Some(r0) {
+                            if r0.get_view("uri") is .Some(uv) {
+                                if uv.as_str() is .Some(uri_s) {
+                                    if decode_file_uri(uri_s) is .Some(rpath) {
+                                        reload_state_mmap(mut st, rpath)
+                                        let cur_sess = std.mem.replace<Option<mcp.Session>>(mut st.session_opt, .None)
+                                        if move cur_sess is .Some(s_mut) {
+                                            if build_mcp_catalog(st.allow_env, st.mapped_maps.is_empty()) is .Ok(cat) {
+                                                s_mut.set_catalog(move cat)
+                                            }
+                                            let ok_fl = flush_session_outbound(mut s_mut)
+                                            st.session_opt = .Some(move s_mut)
+                                            if !ok_fl { return false }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    let nm = call.name.clone()
-                    let cid = call.id
-                    let out = dispatch_mcp_tool(mapped.view_of(), h, repo_root, bcg_path, mut lazy_g, nm, call)
-                    let _ = session.reply_tool(cid, move out)
+                }
+                return true
+            }
+        }
+
+        // Pre-inspect `initialize` for `rootUri` and `capabilities.roots` BEFORE building `Session` (#196/#964/#993)
+        if method_opt == .Some("initialize") && st.session_opt is .None {
+            let saw_root_uri = false
+            if v.get_view("params") is .Some(p) {
+                if p.get_view("rootUri") is .Some(ruv) {
+                    if ruv.as_str() is .Some(uri_s) {
+                        if !uri_s.trim().is_empty() {
+                            saw_root_uri = true
+                            if decode_file_uri(uri_s) is .Some(rpath) {
+                                reload_state_mmap(mut st, rpath)
+                            }
+                        }
+                    }
+                }
+                if !saw_root_uri {
+                    if p.get_view("capabilities") is .Some(caps) {
+                        if caps.get_view("roots") is .Some(_) {
+                            st.want_roots_list = true
+                        }
+                    }
+                }
+            }
+            match build_mcp_session(st.allow_env, st.mapped_maps.is_empty()) {
+                .Ok(s) => st.session_opt = .Some(move s)
+                .Err(e) => { std.sys.Stdio.eprintln("spannercg-blood mcp: $e"); return false }
+            }
+        }
+
+        // Defense in depth: return explicit tool error when calling a tool disabled by `SPANNERCG_MCP_TOOLS`
+        if method_opt == .Some("tools/call") {
+            if v.get_view("params") is .Some(p) {
+                if p.get_view("name") is .Some(nv) {
+                    if nv.as_str() is .Some(nm) {
+                        if !mcp_tool_allowed(st.allow_env, nm) {
+                            if v.get_view("id") is .Some(idv) {
+                                let id_enc = idv.encode()
+                                let msg_q = std.json.encode("Tool '$nm' is disabled by SPANNERCG_MCP_TOOLS.")
+                                return write_raw_rpc_line("{\"jsonrpc\":\"2.0\",\"id\":$id_enc,\"result\":{\"content\":[{\"type\":\"text\",\"text\":$msg_q}],\"isError\":true}}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if st.session_opt is .None {
+        match build_mcp_session(st.allow_env, st.mapped_maps.is_empty()) {
+            .Ok(s) => st.session_opt = .Some(move s)
+            .Err(e) => { std.sys.Stdio.eprintln("spannercg-blood mcp: $e"); return false }
+        }
+    }
+
+    let taken = std.mem.replace<Option<mcp.Session>>(mut st.session_opt, .None)
+    match move taken {
+        .Some(session) => {
+            let ev = session.feed(line)
+            if !flush_session_outbound(mut session) {
+                st.session_opt = .Some(move session)
+                return false
+            }
+            let keep_going = true
+            match move ev {
+                .Some(.Initialized { .. }) => {
+                    if st.want_roots_list && !st.sent_roots_list {
+                        st.sent_roots_list = true
+                        keep_going = write_raw_rpc_line("{\"jsonrpc\":\"2.0\",\"id\":\"spannercg-roots-1\",\"method\":\"roots/list\",\"params\":{}}")
+                    }
+                }
+                .Some(.CallTool(call)) => {
+                    handle_call_tool_event(mut st, mut session, move call)
+                    keep_going = flush_session_outbound(mut session)
                 }
                 _ => ()
+            }
+            st.session_opt = .Some(move session)
+            keep_going
+        }
+        .None => false
+    }
+}
+
+pub fn run_mcp_server(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let init_bcg = "${resolve_data_dir(repo_root)}/graph.bcg"
+    let st = McpServerState {
+        active_root: repo_root.clone(),
+        bcg_path: init_bcg.clone(),
+        mapped_maps: [],
+        mapped_hdrs: [],
+        cur_sig: stat_snapshot_sig(init_bcg),
+        lazy_g: .None,
+        allow_env: std.sys.Env.var("SPANNERCG_MCP_TOOLS") ?? "",
+        session_opt: .None,
+        want_roots_list: false,
+        sent_roots_list: false,
+    }
+    reload_state_mmap(mut st, repo_root)
+
+    let code = try {
+        let framer = mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES)?
+        let read_buf = std.bytes.Bytes.new()
+        let read_pos: u64 = 0u64
+        let line_buf = std.bytes.Bytes.new()
+        loop {
+            if read_pos < read_buf.len() {
+                let step = framer.feed(read_buf.view_range(read_pos, read_buf.len()), mut line_buf)
+                match step {
+                    .Line(consumed) => {
+                        read_pos += consumed
+                        if read_pos >= read_buf.len() {
+                            read_buf.clear()
+                            read_pos = 0u64
+                        }
+                        if !process_mcp_line(mut st, line_buf.view_of()) { break }
+                        continue
+                    }
+                    .TooLong(consumed) => {
+                        read_pos += consumed
+                        if read_pos >= read_buf.len() {
+                            read_buf.clear()
+                            read_pos = 0u64
+                        }
+                        let taken = std.mem.replace<Option<mcp.Session>>(mut st.session_opt, .None)
+                        if move taken is .Some(session) {
+                            session.reject_oversized()
+                            let ok_fl = flush_session_outbound(mut session)
+                            st.session_opt = .Some(move session)
+                            if !ok_fl { break }
+                        }
+                        continue
+                    }
+                    .NeedMore => {
+                        read_buf.clear()
+                        read_pos = 0u64
+                    }
+                }
+            }
+            read_buf.clear()
+            read_pos = 0u64
+            let n = try { std.sys.Stdio.read_in_max(mut read_buf, mcp.stdio.DEFAULT_READ_CHUNK_BYTES)? } catch {
+                std.sys.IoError { .. } => break
+            }
+            if n == 0u64 {
+                match framer.finish_into(mut line_buf) {
+                    .Line => {
+                        let _ = process_mcp_line(mut st, line_buf.view_of())
+                    }
+                    .TooLong => {
+                        let taken = std.mem.replace<Option<mcp.Session>>(mut st.session_opt, .None)
+                        if move taken is .Some(session) {
+                            session.reject_oversized()
+                            let _ = flush_session_outbound(mut session)
+                            st.session_opt = .Some(move session)
+                        }
+                    }
+                    .Empty => ()
+                }
+                break
             }
         }
         0u8
     } catch {
         mcp.Error { message, .. } => { std.sys.Stdio.eprintln("spannercg-blood mcp: $message"); 1u8 }
-        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("spannercg-blood mcp: $message"); 1u8 }
     }
-    close_mmap_ro(move mapped)
+    for m_fin in move st.mapped_maps { close_mmap_ro(move m_fin) }
     code
 }

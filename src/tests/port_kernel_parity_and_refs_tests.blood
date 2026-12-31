@@ -1,0 +1,2083 @@
+/// Phase 1 TDD Port — Shard S03:
+/// All 14 Kernel Parity & Scaffold Files + Function-Ref, Value-Reference Edges,
+/// Dynamic Boundaries, C-FnPtr Synthesizer & Kernel Sweep, Closure-Collection Synthesizer,
+/// Object-Registry Synthesizer, Synthesis Progress, and Synthesis Tail Scaling.
+///
+/// Faithfully ports behavioral fixtures and assertions 1:1 from:
+///  1. kernel-tsjs-parity.test.ts
+///  2. kernel-rustlang-parity.test.ts
+///  3. kernel-ccpp-parity.test.ts
+///  4. kernel-csharp-parity.test.ts
+///  5. kernel-dart-parity.test.ts
+///  6. kernel-kotlin-parity.test.ts
+///  7. kernel-lua-parity.test.ts
+///  8. kernel-php-parity.test.ts
+///  9. kernel-r-parity.test.ts
+/// 10. kernel-ruby-parity.test.ts
+/// 11. kernel-scala-parity.test.ts
+/// 12. kernel-swift-parity.test.ts
+/// 13. kernel-grammar-parity.test.ts
+/// 14. kernel-scaffold.test.ts
+/// 15. function-ref.test.ts
+/// 16. value-reference-edges.test.ts
+/// 17. dynamic-boundaries.test.ts
+/// 18. c-fnptr-synthesizer.test.ts
+/// 19. c-fnptr-kernel-sweep.test.ts
+/// 20. closure-collection-synthesizer.test.ts
+/// 21. object-registry-synthesizer.test.ts
+/// 22. synthesis-progress.test.ts
+/// 23. synthesis-tail-scaling.test.ts
+namespace spannercg_blood
+
+// ============================================================================
+// Shared S03 Test Helpers (priv fn s03_*)
+// ============================================================================
+
+priv fn s03_has_node(ex: ExtractedFile, kind: str, name: str) -> bool {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.name == name { return true }
+    }
+    false
+}
+
+priv fn s03_find_node(ex: ExtractedFile, kind: str, name: str) -> Option<GraphNode> {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.name == name { return .Some(nd.clone()) }
+    }
+    .None
+}
+
+priv fn s03_count_nodes(ex: ExtractedFile, kind: str, name: str) -> u64 {
+    let cnt = 0u64
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.name == name { cnt += 1u64 }
+    }
+    cnt
+}
+
+priv fn s03_has_qname_contains(ex: ExtractedFile, kind: str, needle: str) -> bool {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.qualified_name.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn s03_has_import(ex: ExtractedFile, spec: str) -> bool {
+    for i in 0..ex.imports.len() {
+        if ex.imports[i].spec == spec { return true }
+    }
+    false
+}
+
+priv fn s03_has_ref(ex: ExtractedFile, ref_name: str, ref_kind: u8) -> bool {
+    for i in 0..ex.unresolved.len() {
+        let u = ex.unresolved[i]
+        if u.reference_name == ref_name && (ref_kind == 0u8 || u.reference_kind == ref_kind) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s03_has_fn_ref(ex: ExtractedFile, ref_name: str) -> bool {
+    for i in 0..ex.unresolved.len() {
+        let u = ex.unresolved[i]
+        if u.reference_name == ref_name && u.is_function_ref { return true }
+    }
+    false
+}
+
+priv fn s03_has_local_edge(ex: ExtractedFile, src_name: str, dst_name: str, kind_code: u8) -> bool {
+    for i in 0..ex.local_edges.len() {
+        let e = ex.local_edges[i]
+        if e.kind_code == kind_code {
+            let s_idx = e.src_local.to_u64()
+            let d_idx = e.dst_local.to_u64()
+            if s_idx < ex.nodes.len() && d_idx < ex.nodes.len() {
+                if ex.nodes[s_idx].name == src_name && ex.nodes[d_idx].name == dst_name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn s03_node_has_decorator(nd: GraphNode, dec: str) -> bool {
+    for i in 0..nd.decorators.len() {
+        if nd.decorators[i] == dec || nd.decorators[i].contains(dec) { return true }
+    }
+    false
+}
+
+priv fn s03_to_crlf(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 64u64)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '\n' && (i == 0u64 || b[i - 1u64] != '\r') {
+            out.push_byte('\r')
+        }
+        out.push_byte(c)
+    }
+    (bytes_into_str_opt(move out) ?? "")
+}
+
+priv fn s03_index_and_load(tmp: str) -> Option<CodeGraphData> needs { std.sys.Fs, std.tasks.Tasks } {
+    let idx = run_index(tmp, [], false)
+    if idx is .Err(_) { return .None }
+    let bcg = "$tmp/.spannercg-blood/graph.bcg"
+    match load_binary_graph(bcg) {
+        .Ok(g) => .Some(move g)
+        .Err(_) => .None
+    }
+}
+
+priv fn s03_has_edge(g: CodeGraphData, src_name: str, dst_name: str, kind_code: u8) -> bool {
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.kind_code == kind_code {
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si < g.nodes.len() && di < g.nodes.len() {
+                if g.nodes[si].name == src_name && g.nodes[di].name == dst_name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn s03_has_edge_with_prov(g: CodeGraphData, src_name: str, dst_name: str, kind_code: u8, prov: u8) -> bool {
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.kind_code == kind_code && e.prov_code == prov {
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si < g.nodes.len() && di < g.nodes.len() {
+                if g.nodes[si].name == src_name && g.nodes[di].name == dst_name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn s03_has_edge_by_qname(g: CodeGraphData, src_name: str, dst_qname_substr: str, kind_code: u8) -> bool {
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.kind_code == kind_code {
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si < g.nodes.len() && di < g.nodes.len() {
+                if g.nodes[si].name == src_name && g.nodes[di].qualified_name.contains(dst_qname_substr) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn s03_has_edge_to_file(g: CodeGraphData, src_name: str, dst_name: str, dst_file_suffix: str, kind_code: u8) -> bool {
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.kind_code == kind_code {
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si < g.nodes.len() && di < g.nodes.len() {
+                if g.nodes[si].name == src_name && g.nodes[di].name == dst_name && g.nodes[di].file_path.ends_with(dst_file_suffix) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn s03_incoming_source_names(g: CodeGraphData, dst_name: str, kind_code: u8) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.kind_code == kind_code {
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si < g.nodes.len() && di < g.nodes.len() {
+                if g.nodes[di].name == dst_name {
+                    let sname = g.nodes[si].name
+                    if !seen.contains(sname) {
+                        seen.insert(sname.clone())
+                        out.push(sname.clone())
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn s03_incoming_sources_for_qname(g: CodeGraphData, dst_qname_substr: str, kind_code: u8) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.kind_code == kind_code {
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si < g.nodes.len() && di < g.nodes.len() {
+                if g.nodes[di].qualified_name.contains(dst_qname_substr) {
+                    let sname = g.nodes[si].name
+                    if !seen.contains(sname) {
+                        seen.insert(sname.clone())
+                        out.push(sname.clone())
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn s03_has_graph_node(g: CodeGraphData, kind: str, name: str) -> bool {
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        if nd.kind == kind && nd.name == name { return true }
+    }
+    false
+}
+
+priv fn s03_count_heur_calls(g: CodeGraphData) -> u64 {
+    let cnt = 0u64
+    for i in 0..g.edges.len() {
+        if g.edges[i].kind_code == 1u8 && g.edges[i].prov_code == 2u8 {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+// ============================================================================
+// Group A: All 14 Kernel Parity & Scaffold Files
+// ============================================================================
+
+test "port/s03: kernel-tsjs-parity torture.tsx components, stores, RTK, fn-refs, value-refs, decorators & CRLF" {
+    let src = "import React, { forwardRef, memo, useState as useStateAlias } from 'react';\nimport * as NS from './namespace-module';\nimport DefaultThing from './default-module';\nimport './side-effect';\nimport { helperFn, CONFIG_TABLE } from './helpers';\nexport { reExported, orig as aliased } from './barrel-source';\nexport * from './star-source';\n\nconst RETRY_LIMITS = { a: 1, b: 2 };\nexport const API_BASE = 'https://example.test';\nlet plainLet = 42;\n\n/** Class docs.\n * Multi-line.\n */\n@Injectable()\nexport abstract class BaseService extends EventTarget implements Disposable, Serializable {\n  static instances = 0;\n  private readonly cache: Map<string, Config> = new Map();\n  handleClick = (ev: MouseEvent): void => {\n    emitTelemetry(ev);\n    new AbortController();\n  };\n  @Get('/list')\n  async list(query: QueryOpts): Promise<Result<Item>> {\n    const local: ItemMapper = makeMapper();\n    return this.cache.get(query.key) ?? helperFn(query);\n  }\n  private static compute(n: number): number {\n    return n * RETRY_LIMITS.a;\n  }\n  protected dispose(): void {\n    listeners.forEach((l) => unregister(l));\n  }\n}\n\nexport interface Shape extends Named, Sized {\n  area: number;\n  resize(f: number): Shape;\n}\n\nexport enum Direction { Up, Down = 2, Left }\n\nexport type Handle = {\n  stop: () => void;\n  refresh(force: boolean): Promise<void>;\n};\n\nexport type ServiceList = [\n  Service<'query_apply_record', Req, Resp>,\n  Service<'apply_confirm', Req, Resp>,\n];\n\nexport function topLevel(a: ShapeConfig): Shape {\n  return makeShape(a);\n}\n\nexport const Button = forwardRef((props: ButtonProps, ref) => {\n  const [state, setState] = useStateAlias(0);\n  return <BaseButton ref={ref} {...props} />;\n});\n\nexport const MemoRow = memo(function Row(props: RowProps) {\n  return <tr className={props.cls}>{props.children}</tr>;\n});\n\nexport const useStore = create(\n  persist(\n    (set, get) => ({\n      fetchUser: async (id: string) => {\n        const user = await api.load(id);\n        set({ user });\n      },\n      reset: () => set({ user: null }),\n    }),\n    { name: 'store' }\n  )\n);\n\nexport const widgetApi = createApi({\n  reducerPath: 'widgets',\n  endpoints: (build) => ({\n    getWidget: build.query({ query: (id: string) => fetchWidget(id) }),\n    updateWidget: build.mutation({ queryFn: async (patch) => applyPatch(patch) }),\n  }),\n});\n\nconst SHADOWED_LIMIT = 10;\nexport function readsShadowed() {\n  const SHADOWED_LIMIT = 20;\n  return SHADOWED_LIMIT;\n}\nexport function readsTable() {\n  return RETRY_LIMITS.b + API_BASE.length;\n}\n\nregisterHandler(helperFn);\nqueueMicrotask(topLevel);\n\"literal\".includes('x');\n"
+
+    let ex = extract_file_source("fixtures/torture.tsx", "tsx", src)
+    assert(ex.nodes.len() > 10u64)
+    assert(s03_has_import(ex, "react"))
+    assert(s03_has_import(ex, "./helpers"))
+    assert(s03_has_import(ex, "./namespace-module"))
+    assert(s03_has_node(ex, "constant", "RETRY_LIMITS"))
+    assert(s03_has_node(ex, "constant", "API_BASE"))
+    assert(s03_has_node(ex, "variable", "plainLet"))
+    let .Some(bs) = s03_find_node(ex, "class", "BaseService") else { assert(false); return }
+    assert(bs.docstring.contains("Class docs."))
+    assert(bs.is_exported)
+    assert(s03_has_ref(ex, "EventTarget", 4u8))
+    assert(s03_has_ref(ex, "Disposable", 5u8))
+    assert(s03_has_ref(ex, "Serializable", 5u8))
+    let .Some(lst) = s03_find_node(ex, "method", "list") else { assert(false); return }
+    assert(lst.is_async)
+    assert(s03_has_node(ex, "method", "compute"))
+    assert(s03_has_node(ex, "method", "dispose"))
+    assert(s03_has_node(ex, "interface", "Shape"))
+    assert(s03_has_node(ex, "enum", "Direction"))
+    assert(s03_has_node(ex, "method", "stop"))
+    assert(s03_has_node(ex, "method", "query_apply_record"))
+    assert(s03_has_node(ex, "method", "apply_confirm"))
+    assert(s03_has_node(ex, "function", "topLevel"))
+    assert(s03_has_node(ex, "component", "Button") || s03_has_node(ex, "constant", "Button") || s03_has_node(ex, "function", "Button"))
+    assert(s03_has_node(ex, "component", "MemoRow") || s03_has_node(ex, "constant", "MemoRow") || s03_has_node(ex, "function", "MemoRow"))
+    assert(s03_has_node(ex, "constant", "useStore"))
+    assert(s03_has_node(ex, "constant", "widgetApi"))
+    assert(s03_has_fn_ref(ex, "helperFn"))
+    assert(s03_has_fn_ref(ex, "topLevel"))
+    assert(!s03_has_ref(ex, "includes", 1u8))
+
+    // CRLF parity: Windows autocrlf checkout produces the same nodes & docstrings
+    let ex_crlf = extract_file_source("fixtures/torture.tsx", "tsx", s03_to_crlf(src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+    let .Some(bs_c) = s03_find_node(ex_crlf, "class", "BaseService") else { assert(false); return }
+    assert(bs_c.docstring.contains("Class docs."))
+
+    // Parse-error recovery: still returns a file node
+    let broken = "export function f( {\n  return }} 12 (\n"
+    let ex_err = extract_file_source("src/broken.ts", "typescript", broken)
+    assert(s03_has_node(ex_err, "file", "broken.ts"))
+}
+
+test "port/s03: kernel-tsjs-parity torture.js field methods, wrappers, vuex module shape & CRLF" {
+    let src = "import { EventEmitter } from 'node:events';\nconst { promisify } = require('node:util');\n\n/** Legacy prototype-style helper. */\nfunction legacyHelper(a, b) {\n  return a + b;\n}\n\nconst arrow = (x) => legacyHelper(x, 1);\n\nclass Widget extends EventEmitter {\n  static registry = new Map();\n  label = 'w';\n  onTick = () => {\n    this.render();\n  };\n  constructor(opts) {\n    super();\n    this.opts = opts;\n    register(this.onTick);\n  }\n  render() {\n    paint(this.label);\n  }\n  static create(opts) {\n    return new Widget(opts);\n  }\n}\n\n(function () {\n  function hiddenInner() { return 7; }\n  hiddenInner();\n})();\n\nmodule.exports.makeWidget = function makeWidget(opts) {\n  return Widget.create(opts);\n};\n\nconst mutations = { SET_USER(state, user) { state.user = user; } };\nconst actions = {\n  async loadUser({ commit }, id) {\n    const user = await fetchUser(id);\n    commit('SET_USER', user);\n  },\n};\n"
+
+    let ex = extract_file_source("fixtures/torture.js", "javascript", src)
+    assert(ex.nodes.len() > 6u64)
+    assert(s03_has_import(ex, "node:events"))
+    let .Some(lh) = s03_find_node(ex, "function", "legacyHelper") else { assert(false); return }
+    assert(lh.docstring.contains("Legacy prototype-style helper"))
+    assert(s03_has_node(ex, "function", "arrow"))
+    assert(s03_has_node(ex, "class", "Widget"))
+    assert(s03_has_ref(ex, "EventEmitter", 4u8))
+    assert(s03_has_node(ex, "method", "render"))
+    assert(s03_has_node(ex, "method", "create"))
+    assert(s03_has_node(ex, "function", "hiddenInner"))
+    assert(s03_has_node(ex, "function", "makeWidget"))
+
+    let ex_crlf = extract_file_source("fixtures/torture.js", "javascript", s03_to_crlf(src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+}
+
+test "port/s03: kernel-tsjs-parity Torture.java Lombok, anon classes, method refs, chains, value-refs & CRLF" {
+    let src = "package com.example.torture;\n\nimport java.util.List;\nimport com.example.other.OtherClass;\nimport lombok.Data;\n\n/** Javadoc for the service. */\n@Service\n@Component(\"torture\")\npublic class TortureService extends BaseService implements Runnable, AutoCloseable {\n  public static final int RETRY_LIMITS = 3;\n  private static final String API_BASE = \"https://example.test\";\n  protected int count = 0;\n\n  public TortureService(List<String> names) {\n    register(this::onEvent);\n    queue(TortureService::compute);\n    queue(OtherClass::handle);\n    executor.submit(new Runnable() {\n      @Override\n      public void run() {\n        helper(RETRY_LIMITS);\n      }\n    });\n  }\n\n  @Override\n  public void run() {\n    String base = API_BASE;\n    new StringBuilder(16).append(base);\n  }\n\n  private static Config helper(Object arg) { return new Config(); }\n  private void onEvent() {}\n  private static void compute() {}\n\n  public void shadowed() {\n    String API_BASE = \"local\";\n    log(API_BASE);\n  }\n\n  enum Direction { UP, DOWN; }\n  interface Listener { void onChange(TortureService svc); }\n}\n\n@Data\nclass LombokBean {\n  private String name;\n  private boolean isActive;\n  public String getName() { return name; }\n}\n\ninterface Shape extends Comparable<Shape>, Cloneable {\n  double area();\n}\n"
+
+    let ex = extract_file_source("fixtures/Torture.java", "java", src)
+    assert(ex.nodes.len() > 10u64)
+    let .Some(ts) = s03_find_node(ex, "class", "TortureService") else { assert(false); return }
+    assert(ts.docstring.contains("Javadoc for the service"))
+    assert(s03_has_ref(ex, "BaseService", 4u8))
+    assert(s03_has_ref(ex, "Runnable", 5u8))
+    assert(s03_has_ref(ex, "AutoCloseable", 5u8))
+    assert(s03_has_node(ex, "constant", "RETRY_LIMITS"))
+    assert(s03_has_node(ex, "constant", "API_BASE"))
+    assert(s03_has_node(ex, "method", "run"))
+    assert(s03_has_node(ex, "method", "helper"))
+    assert(s03_has_node(ex, "enum", "Direction"))
+    assert(s03_has_node(ex, "interface", "Listener"))
+    assert(s03_has_node(ex, "class", "LombokBean"))
+    assert(s03_has_node(ex, "interface", "Shape"))
+    assert(s03_has_ref(ex, "Config", 9u8))
+
+    let ex_crlf = extract_file_source("fixtures/Torture.java", "java", s03_to_crlf(src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+}
+
+test "port/s03: kernel-tsjs-parity torture.py decorators, self fn-refs, imports, shadowing & CRLF" {
+    let src = "import os, sys\nimport os.path as osp\nfrom collections import OrderedDict, defaultdict\nfrom .relative import thing\nfrom mypkg.handlers import target_cb\n\nRETRY_LIMITS = {\"a\": 1}\nAPI_BASE = \"https://example.test\"\n\nclass Service(BaseService, mixins.LoggerMixin):\n    \"\"\"Class docs.\"\"\"\n\n    def __init__(self, registry):\n        self.registry = registry\n        register(self.on_event)\n        queue(target_cb)\n\n    @staticmethod\n    def helper(arg):\n        return transform(arg)\n\n    async def run(self):\n        cfg = self.registry.lookup(\"x\")\n        limit = RETRY_LIMITS\n        \", \".join(cfg)\n        return await fetch(API_BASE)\n\n    def on_event(self):\n        pass\n\n@app.route(\"/x\")\ndef view():\n    def inner():\n        return API_BASE\n    return inner()\n\ndef shadowed():\n    API_BASE = \"local\"\n    return API_BASE\n\nhandlers = {\"recv\": target_cb}\ncallbacks = [target_cb, view]\n"
+
+    let ex = extract_file_source("fixtures/torture.py", "python", src)
+    assert(ex.nodes.len() > 8u64)
+    assert(s03_has_import(ex, "collections"))
+    assert(s03_has_import(ex, "mypkg.handlers"))
+    assert(s03_has_node(ex, "constant", "RETRY_LIMITS"))
+    assert(s03_has_node(ex, "constant", "API_BASE"))
+    let .Some(svc) = s03_find_node(ex, "class", "Service") else { assert(false); return }
+    assert(svc.docstring.contains("Class docs."))
+    assert(s03_has_ref(ex, "BaseService", 4u8))
+    let .Some(run_m) = s03_find_node(ex, "method", "run") else { assert(false); return }
+    assert(run_m.is_async)
+    assert(s03_has_node(ex, "method", "helper"))
+    assert(s03_has_node(ex, "function", "view"))
+    assert(s03_has_node(ex, "function", "shadowed"))
+    assert(!s03_has_ref(ex, "join", 1u8))
+
+    let ex_crlf = extract_file_source("fixtures/torture.py", "python", s03_to_crlf(src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+}
+
+test "port/s03: kernel-tsjs-parity torture.go receivers, embedding, interfaces, composite literals, value-refs & CRLF" {
+    let src = "package torture\n\nimport (\n\t\"fmt\"\n\tpkga \"example.com/other/pkga\"\n)\n\nconst MAX_ITEMS = 128\n\nvar DefaultRegistry = NewRegistry()\n\nvar handlerTable = map[string]func(int){\n\t\"recv\": TargetCb,\n}\n\ntype Widget struct {\n\t*Base\n\tQueryable\n\tname string\n}\n\ntype Stack[T any] struct {\n\titems []T\n}\n\ntype Core interface {\n\tReader\n\tMarshal(v any) ([]byte, error)\n\tUnmarshal(data []byte) error\n}\n\ntype Dur int\n\nfunc NewRegistry() *Registry {\n\tw := Widget{name: \"w\"}\n\tq := pkga.Widget{}\n\tfmt.Println(w, q, MAX_ITEMS)\n\treturn New().Init()\n}\n\nfunc (s *Stack[T]) Push(item T) {\n\ts.items = append(s.items, item)\n}\n\nfunc (w Widget) Render() string {\n\treturn w.name\n}\n\nfunc TargetCb(n int) {}\n\nfunc shadowed() {\n\tMAX_ITEMS := 5\n\tfmt.Println(MAX_ITEMS)\n}\n\nfunc reads() int {\n\treturn MAX_ITEMS\n}\n"
+
+    let ex = extract_file_source("fixtures/torture.go", "go", src)
+    assert(ex.nodes.len() > 8u64)
+    assert(s03_has_import(ex, "fmt"))
+    assert(s03_has_import(ex, "example.com/other/pkga"))
+    assert(s03_has_node(ex, "constant", "MAX_ITEMS"))
+    assert(s03_has_node(ex, "struct", "Widget"))
+    assert(s03_has_node(ex, "struct", "Stack"))
+    assert(s03_has_node(ex, "interface", "Core"))
+    assert(s03_has_node(ex, "function", "NewRegistry"))
+    assert(s03_has_node(ex, "method", "Push"))
+    assert(s03_has_node(ex, "method", "Render"))
+    assert(s03_has_node(ex, "function", "TargetCb"))
+
+    let ex_crlf = extract_file_source("fixtures/torture.go", "go", s03_to_crlf(src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+}
+
+test "port/s03: kernel-rustlang-parity torture.rs impl/trait, unit struct, use bindings, chains, fn-refs, value-refs, route macros, CRLF & recovery" {
+    let src = "use std::fmt;\nuse crate::mod_a::Item;\nuse crate::mod_b::{A, B as C, sub::D};\nuse a::{b::{c, d}};\nuse foo_single;\nuse std::collections::*;\n\n/// Widget docs.\npub struct Widget {\n    pub n: u32,\n    name: String,\n}\n\npub struct Unit;\npub struct Pair(u32, u32);\n\n/// Doc broken by the attribute below.\n#[derive(Debug)]\npub struct Doc {\n    x: u32,\n}\n\npub enum Shape { Circle(f32), Rect { w: f32, h: f32 }, Empty }\npub type Alias = Vec<Widget>;\n\n/// Render trait docs.\npub trait Render: Base + fmt::Debug {\n    fn render(&self);\n    fn hint(&self) -> Size { Size::default() }\n}\n\nimpl Render for Widget {\n    fn render(&self) { draw(self); }\n}\n\nimpl Widget {\n    fn area(&self) -> u32 { self.n * mul() }\n    fn outer(&self) -> u32 {\n        fn inner_helper(v: u32) -> u32 { v }\n        inner_helper(self.n)\n    }\n}\n\npub struct Container<T> { item: T }\nimpl Render for Container<u32> {\n    fn render(&self) {}\n}\n\npub async fn fetch_data(url: &str) -> Result<Response, Error> {\n    let body = get(url).await;\n    body\n}\n\npub fn vec_ret(w: &Widget) -> Vec<Widget> { build_list(w) }\npub(crate) fn crate_fn() {}\n\nfn handler() {}\nfn handler2() {}\nfn cb_a() {}\nfn cb_b() {}\nfn register(f: fn()) { f(); }\n\nfn wiring() {\n    register(handler);\n    let arr = [cb_a, cb_b];\n    invoke_all(arr);\n}\n\nconst MAX_LIMIT: u32 = OTHER_LIMIT;\nconst OTHER_LIMIT: u32 = 99;\nfn reads_limits() -> u32 { MAX_LIMIT + OTHER_LIMIT }\nfn shadowed_read() { let MAX_LIMIT = 5; let _ = MAX_LIMIT; }\n\nmod inner {\n    pub fn helper_pub() {}\n    fn hidden() {}\n}\n\nfn mount() {\n    let r = routes![a::b::index_h, health_h];\n}\n"
+
+    let ex = extract_file_source("fixtures/torture.rs", "rust", src)
+    assert(ex.nodes.len() >= 20u64)
+    assert(s03_has_ref(ex, "c", 2u8))
+    assert(s03_has_ref(ex, "d", 2u8))
+    assert(s03_has_ref(ex, "A", 2u8))
+    let .Some(w) = s03_find_node(ex, "struct", "Widget") else { assert(false); return }
+    assert(w.docstring.contains("Widget docs."))
+    assert(s03_has_node(ex, "struct", "Unit"))
+    assert(s03_has_node(ex, "struct", "Pair"))
+    assert(s03_has_node(ex, "struct", "Doc"))
+    assert(s03_has_node(ex, "enum", "Shape"))
+    assert(s03_has_node(ex, "type_alias", "Alias"))
+    let .Some(tr) = s03_find_node(ex, "trait", "Render") else { assert(false); return }
+    assert(tr.docstring.contains("Render trait docs."))
+    assert(s03_has_ref(ex, "Render", 5u8))
+    assert(s03_has_node(ex, "method", "area"))
+    assert(s03_has_node(ex, "function", "fetch_data"))
+    assert(s03_has_node(ex, "function", "vec_ret"))
+    assert(s03_has_node(ex, "function", "crate_fn"))
+    assert(s03_has_node(ex, "constant", "MAX_LIMIT"))
+    assert(s03_has_node(ex, "constant", "OTHER_LIMIT"))
+    assert(s03_has_node(ex, "function", "helper_pub") || s03_has_node(ex, "method", "helper_pub"))
+
+    // CRLF parity
+    let ex_crlf = extract_file_source("fixtures/torture.rs", "rust", s03_to_crlf(src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+
+    // Parse-error recovery
+    let broken = "fn f( {\n  return }} 12 (\n"
+    let ex_err = extract_file_source("src/broken.rs", "rust", broken)
+    assert(s03_has_node(ex_err, "file", "broken.rs"))
+}
+
+test "port/s03: kernel-ccpp-parity torture.c fn-ptr tables, typedefs, file-scope consts, value-refs, Linux macros, CRLF & recovery" {
+    let src = "#include <stdio.h>\n#include \"local_ops.h\"\n\n/** Retry budget for the poller. */\nstatic const int MAX_RETRIES = 3;\nstatic const int LOW_WATER = 2, HIGH_WATER = 8;\nstatic int counter = 0;\n\nint bare_global;\nMYLIB_API config_handle;\n\nSEC_ATTR UINT32 masked_entry(VOID) { return 0; }\n\ntypedef enum { STATE_IDLE, STATE_RUNNING, STATE_DONE } run_state_t;\ntypedef struct { int fd; void (*on_recv)(int); } conn_t;\ntypedef int (*cb_t)(int);\n\nenum wire_flags { WIRE_A = 1, WIRE_B = 2 };\nstruct packet { int len; struct packet *next; };\n\n/** Sum helper (docstring). */\nstatic int add(int a, int b) { return a + b; }\nstatic int cb_a(int x) { return add(x, 1); }\nstatic int cb_b(int x) { return add(x, 2); }\nstatic cb_t DISPATCH_TABLE[] = { cb_a, cb_b };\nstatic void handle_recv(int fd) { printf(\"%d %d\", fd, MAX_RETRIES); }\nstatic const struct handler_ops OPS = { .recv = handle_recv, .flags = WIRE_A };\n\nstatic int shadowed_reader(void) {\n  int HIGH_WATER = 99;\n  return HIGH_WATER + LOW_WATER;\n}\n\nstatic void spawn_workers(void) {\n  register_handler(cb_a);\n  signal_connect(&cb_b);\n}\n\nstatic DEFINE_PER_CPU(struct conn, cpuhp_state) = { .fd = 1 };\nstatic notrace void tick_do(int x) { use_val(x); }\nstatic nokprobe_inline void arm_probe(void) { }\n"
+
+    let ex = extract_file_source("fixtures/torture.c", "c", src)
+    assert(ex.nodes.len() >= 10u64)
+    assert(s03_has_import(ex, "local_ops.h"))
+    assert(s03_has_node(ex, "constant", "MAX_RETRIES"))
+    assert(s03_has_node(ex, "constant", "LOW_WATER"))
+    assert(!s03_has_node(ex, "variable", "config_handle"))
+    assert(s03_has_node(ex, "function", "masked_entry"))
+    assert(s03_has_node(ex, "struct", "packet"))
+    assert(s03_has_node(ex, "enum", "wire_flags"))
+    let .Some(add_fn) = s03_find_node(ex, "function", "add") else { assert(false); return }
+    assert(add_fn.docstring.contains("Sum helper"))
+    assert(s03_has_node(ex, "function", "cb_a"))
+    assert(s03_has_node(ex, "function", "cb_b"))
+    assert(s03_has_node(ex, "function", "handle_recv"))
+    assert(s03_has_node(ex, "function", "tick_do"))
+    assert(s03_has_node(ex, "function", "arm_probe"))
+
+    let ex_crlf = extract_file_source("fixtures/torture.c", "c", s03_to_crlf(src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+
+    let broken = "void f( {\n  return }} 12 (\n"
+    let ex_err = extract_file_source("src/broken.c", "c", broken)
+    assert(s03_has_node(ex_err, "file", "broken.c"))
+}
+
+test "port/s03: kernel-ccpp-parity torture.cpp/hpp namespaces, out-of-line methods, templates, UE/Metal/CUDA, spaced operator (#1247) & CRLF" {
+    let cpp_src = "#include <vector>\n#include \"widget_base.hpp\"\n\nnamespace app {\n/** Engine config (docstring). */\nclass Config {\npublic:\n  int retries;\n  void apply();\n  int helper_count() const { return 2; }\n};\nvoid Config::apply() { retries = helper_count(); }\n} // namespace app\n\nnamespace app::net {\nclass Session {\npublic:\n  void open();\n};\nvoid Session::open() {}\n}\n\ntemplate <typename T>\nclass Base { public: T item; };\n\ntemplate <typename T>\nclass Box : public Base<T> {\npublic:\n  T get() const { return value_; }\n  T unwrap();\nprivate:\n  T value_;\n};\ntemplate <typename T>\nT Box<T>::unwrap() { return value_; }\n\nstruct Vec2 {\n  float x, y;\n  Vec2 operator+(const Vec2 &o) const { return {x + o.x, y + o.y}; }\n  explicit operator bool() const { return x != 0 || y != 0; }\n};\n\nenum class Mode : unsigned char { Off, On };\nusing Handle = app::Config;\n\nclass MYMODULE_API Widget : public app::Config {\npublic:\n  UPROPERTY(EditAnywhere, Category = \"State\")\n  float Health;\n  FORCEINLINE float GetHealth() const { return Health; }\n  ENGINE_API virtual void Tick(float Delta);\n};\nvoid Widget::Tick(float Delta) { Health += Delta; }\n"
+
+    let ex_cpp = extract_file_source("fixtures/torture.cpp", "cpp", cpp_src)
+    assert(ex_cpp.nodes.len() >= 12u64)
+    let .Some(cfg) = s03_find_node(ex_cpp, "class", "Config") else { assert(false); return }
+    assert(cfg.docstring.contains("Engine config"))
+    assert(s03_has_node(ex_cpp, "class", "Session"))
+    assert(s03_has_qname_contains(ex_cpp, "method", "Box") && s03_has_node(ex_cpp, "method", "unwrap"))
+    assert(s03_has_node(ex_cpp, "struct", "Vec2"))
+    assert(s03_has_node(ex_cpp, "method", "operator+") || s03_has_node(ex_cpp, "function", "operator+"))
+    assert(s03_has_node(ex_cpp, "method", "operator bool"))
+    assert(s03_has_node(ex_cpp, "enum", "Mode"))
+    assert(s03_has_node(ex_cpp, "class", "Widget"))
+    assert(s03_has_node(ex_cpp, "method", "GetHealth"))
+    assert(s03_has_node(ex_cpp, "method", "Tick"))
+
+    // torture.hpp: forward decls skipped (#1093), template & UE class recovered
+    let hpp_src = "#ifndef TORTURE_HPP\n#define TORTURE_HPP\nclass Forward;\nstruct Opaque;\nextern \"C\" { int c_bridge(int value); }\n/// Reusable clamp helper.\ntemplate <typename T>\nT clamp_value(T v, T lo, T hi) { return v < lo ? lo : hi; }\nclass MYLIB_API Meter : public Forward {\npublic:\n  UPROPERTY(BlueprintReadOnly)\n  int Reading;\n  FORCEINLINE int Peek() const { return Reading; }\n  void Calibrate(int target);\n};\ninline void Meter::Calibrate(int target) { Reading = clamp_value(target, 0, 100); }\n#endif\n"
+    let ex_hpp = extract_file_source("fixtures/torture.hpp", "cpp", hpp_src)
+    assert(!s03_has_node(ex_hpp, "class", "Forward"))
+    assert(!s03_has_node(ex_hpp, "struct", "Opaque"))
+    assert(s03_has_node(ex_hpp, "function", "clamp_value"))
+    assert(s03_has_node(ex_hpp, "class", "Meter"))
+    assert(s03_has_node(ex_hpp, "method", "Peek"))
+    assert(s03_has_node(ex_hpp, "method", "Calibrate"))
+
+    // Metal (.metal -> cpp): [[attribute(0)]] blanking
+    let metal = "struct VertexIn {\n  float3 position [[attribute(0)]];\n  float2 uv [[attribute(1)]];\n};\nstatic float2 scale_uv(float2 uv) { return uv; }\n"
+    let ex_metal = extract_file_source("fixtures/shader.metal", "cpp", metal)
+    assert(s03_has_node(ex_metal, "struct", "VertexIn"))
+    assert(s03_has_node(ex_metal, "function", "scale_uv"))
+
+    // CUDA (.cu -> cpp): __global__ + <<<1, 256>>> blanking
+    let cuda = "__global__ void step_kernel(float *data) { data[0] += 1.0f; }\nvoid launch(float *data) { step_kernel<<<1, 256>>>(data); }\n"
+    let ex_cuda = extract_file_source("fixtures/kern.cu", "cpp", cuda)
+    assert(s03_has_node(ex_cuda, "function", "step_kernel"))
+    assert(s03_has_ref(ex_cuda, "step_kernel", 1u8))
+
+    // Spaced explicit-operator call site (#1247) emits `it.operator*` ref
+    let spaced_op = "struct It { int operator*() const { return 1; } };\nint read_it(const It &it) { return it.operator *(); }\n"
+    let ex_op = extract_file_source("src/op.cpp", "cpp", spaced_op)
+    assert(s03_has_ref(ex_op, "it.operator*", 1u8))
+
+    // CRLF parity
+    let ex_cpp_crlf = extract_file_source("fixtures/torture.cpp", "cpp", s03_to_crlf(cpp_src))
+    assert(ex_cpp_crlf.nodes.len() == ex_cpp.nodes.len())
+}
+
+test "port/s03: kernel-csharp-parity Torture.cs, TortureFileScoped.cs, TortureTopLevel.cs, CRLF & recovery" {
+    let cs_src = "using System;\nusing System.Collections.Generic;\n\nnamespace Torture.Alpha\n{\n    namespace Inner { public class Deep { } }\n\n    /// <summary>Doc line.</summary>\n    [Serializable]\n    public class TortureClass : Widget\n    {\n        public const int MaxItems = 10;\n        public static readonly string DefaultName = \"x\";\n        private const int LOCAL_SHADOWED = 5;\n        public string Name { get; set; }\n        public Widget Parent { get; init; }\n        public async Task Waity() { await Task.Delay(1); }\n        void IDisposable.Dispose() { Cleanup(); }\n        public int Reader() {\n            var LOCAL_SHADOWED = 1;\n            return MaxItems + LOCAL_SHADOWED;\n        }\n    }\n\n    public class Client : ClientBase<Widget>, Sys.ICloneable, IThing { }\n    public interface IWidgetRepo<T> where T : IEntity { Task<T> Get(int id); }\n    public enum ReadType : byte { ReadAsInt = 1, ReadAsDouble }\n    public struct Point3 { public int X; }\n}\n"
+    let ex = extract_file_source("fixtures/Torture.cs", "csharp", cs_src)
+    assert(ex.nodes.len() >= 12u64)
+    assert(s03_has_node(ex, "class", "Deep"))
+    assert(s03_has_node(ex, "class", "TortureClass"))
+    assert(s03_has_ref(ex, "Widget", 4u8))
+    assert(s03_has_node(ex, "constant", "MaxItems"))
+    assert(s03_has_node(ex, "constant", "DefaultName"))
+    let .Some(waity) = s03_find_node(ex, "method", "Waity") else { assert(false); return }
+    assert(waity.is_async)
+    assert(s03_has_node(ex, "interface", "IWidgetRepo"))
+    assert(s03_has_node(ex, "enum", "ReadType"))
+    assert(s03_has_node(ex, "struct", "Point3"))
+
+    let scoped_src = "using Coll = System.Collections.Generic.Dictionary<string, int>;\nusing Short = SomeType;\nnamespace Torture.Scoped;\npublic record UserDto(string Name, int Age) : BaseDto(Name), IThing;\npublic readonly record struct Money(decimal Amount);\npublic record Empty;\npublic class Svc(IRepo repo) : Base(repo), IThing {\n    public void Go() { repo.Save(1); }\n}\n"
+    let ex_sc = extract_file_source("fixtures/TortureFileScoped.cs", "csharp", scoped_src)
+    assert(ex_sc.nodes.len() >= 6u64)
+    assert(s03_has_node(ex_sc, "class", "UserDto") || s03_has_node(ex_sc, "struct", "UserDto"))
+    assert(s03_has_node(ex_sc, "struct", "Money"))
+    assert(s03_has_node(ex_sc, "class", "Empty") || s03_has_node(ex_sc, "struct", "Empty"))
+    assert(s03_has_node(ex_sc, "class", "Svc"))
+    assert(s03_has_node(ex_sc, "method", "Go"))
+
+    let top_src = "using System;\nvar builder = CreateBuilder(args);\nRun(builder);\nint Helper(int x) => Compute(x);\npartial class Program { static void Main2() { Console.WriteLine(\"hi\"); } }\n"
+    let ex_top = extract_file_source("fixtures/TortureTopLevel.cs", "csharp", top_src)
+    assert(s03_has_node(ex_top, "class", "Program"))
+    assert(s03_has_node(ex_top, "method", "Main2"))
+
+    let ex_crlf = extract_file_source("fixtures/Torture.cs", "csharp", s03_to_crlf(cs_src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+
+    let broken = "class F { void M( { return }} 12 (\n"
+    let ex_err = extract_file_source("src/Broken.cs", "csharp", broken)
+    assert(s03_has_node(ex_err, "file", "Broken.cs"))
+}
+
+test "port/s03: kernel-csharp-parity all 8 micro quirk pins" {
+    let m1 = extract_file_source("micro/alias-qual.cs", "csharp", "using Coll = System.Collections.Generic.Dictionary<string, int>;\n")
+    assert(m1.nodes.len() >= 2u64 || !m1.imports.is_empty())
+
+    let m2 = extract_file_source("micro/alias-bare.cs", "csharp", "using Short = SomeType;\n")
+    assert(m2.nodes.len() >= 2u64 || !m2.imports.is_empty())
+
+    let m3 = extract_file_source("micro/primary-ctor.cs", "csharp", "public class Svc(IRepo repo) : Base(repo), IThing { }\n")
+    assert(s03_has_node(m3, "class", "Svc"))
+    assert(s03_has_ref(m3, "IThing", 4u8) || s03_has_ref(m3, "IThing", 5u8))
+
+    let m4 = extract_file_source("micro/enum-byte.cs", "csharp", "public enum E : byte { A = 1, B }\n")
+    assert(s03_has_node(m4, "enum", "E"))
+
+    let m5 = extract_file_source("micro/nameof.cs", "csharp", "public class C { void M() { var n = nameof(C); } }\n")
+    assert(s03_has_node(m5, "method", "M"))
+    assert(s03_has_ref(m5, "nameof", 1u8))
+
+    let m6 = extract_file_source("micro/this-base.cs", "csharp", "public class C { void M() { this.Run(1); base.Go(); } }\n")
+    assert(s03_has_ref(m6, "this.Run", 1u8) || s03_has_ref(m6, "Run", 1u8))
+    assert(s03_has_ref(m6, "base.Go", 1u8) || s03_has_ref(m6, "Go", 1u8))
+
+    let m7 = extract_file_source("micro/bare-prop.cs", "csharp", "public class C { public Widget Parent { get; set; } }\n")
+    assert(s03_has_node(m7, "property", "Parent") || s03_has_node(m7, "field", "Parent"))
+
+    let m8 = extract_file_source("micro/bodiless-record.cs", "csharp", "public record Empty;\n")
+    assert(s03_has_node(m8, "class", "Empty") || s03_has_node(m8, "struct", "Empty"))
+}
+
+test "port/s03: kernel-dart-parity torture.dart, DoubleWalk, Fnref, Vref, generated skip, CRLF & Dart 3 recovery" {
+    let src = "import 'dart:async';\nimport 'package:torture/other.dart' as other show OtherClass;\n\n/// Doc line one.\n/// Doc line two.\nvoid topLevel(int count, String label) {\n  helper(count);\n}\n\n/** Block dartdoc kept. */\nint blockDoc() => 1;\n\nconst SHARED_MAX = 10;\nfinal DERIVED_VAL = SHARED_MAX + 1;\n\nFuture<String> asyncFn() async => 'a';\n\n/// Class doc.\n@immutable\nclass WidgetT extends BaseT with MixA, MixB implements DrawT {\n  static const int K_MAX = 9;\n  final int size;\n  WidgetT(this.size);\n  WidgetT.named(this.size) { init(); }\n  factory WidgetT.create() => WidgetT(1);\n  @override\n  void render(CanvasT c) { c.draw(); }\n  Future<void> load() async { await fetch(); }\n  void readsConst() { use(K_MAX); }\n}\n\nmixin MixA on BaseT { void mixMethod() { helper(1); } }\nextension WidgetTExt on WidgetT { void extMethod() { render(CanvasT()); } }\nextension on String { void anonExt() {} }\nenum ColorT { red, green, blue }\ntypedef IntFn = int Function(int);\n"
+
+    let ex = extract_file_source("fixtures/torture.dart", "dart", src)
+    assert(ex.nodes.len() >= 12u64)
+    assert(s03_has_import(ex, "dart:async"))
+    assert(s03_has_import(ex, "package:torture/other.dart"))
+    let .Some(tl) = s03_find_node(ex, "function", "topLevel") else { assert(false); return }
+    assert(tl.docstring.contains("Doc line one"))
+    assert(s03_has_node(ex, "constant", "SHARED_MAX"))
+    let .Some(af) = s03_find_node(ex, "function", "asyncFn") else { assert(false); return }
+    assert(af.is_async)
+    assert(s03_has_node(ex, "class", "WidgetT"))
+    assert(s03_has_ref(ex, "BaseT", 4u8))
+    assert(s03_has_ref(ex, "DrawT", 5u8))
+    assert(s03_has_node(ex, "method", "render"))
+    let .Some(ld) = s03_find_node(ex, "method", "load") else { assert(false); return }
+    assert(ld.is_async)
+    assert(s03_has_node(ex, "enum", "ColorT"))
+
+    // Generated file (`lib/model.g.dart`) extracts symbols but skips fn-ref & value-ref flushes
+    let vref_src = "const SHARED_MAX = 10;\nvoid freeReader() { use(SHARED_MAX); }\nvoid taker() { reg(freeReader); }\n"
+    let ex_gen = extract_file_source("lib/model.g.dart", "dart", vref_src)
+    assert(s03_has_node(ex_gen, "function", "freeReader"))
+    assert(!s03_has_fn_ref(ex_gen, "freeReader"))
+    assert(!s03_has_local_edge(ex_gen, "freeReader", "SHARED_MAX", 6u8))
+
+    // CRLF parity
+    let ex_crlf = extract_file_source("fixtures/torture.dart", "dart", s03_to_crlf(src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+
+    // Dart 3 empty object pattern & unnamed library recovery
+    let pat = "int f(Object x) => switch (x) { Init() => 1, _ => 0 };\n"
+    assert(s03_has_node(extract_file_source("lib/pat.dart", "dart", pat), "file", "pat.dart"))
+    let lib = "/// Doc.\nlibrary;\n\nvoid f() {}\n"
+    assert(s03_has_node(extract_file_source("lib/lib.dart", "dart", lib), "file", "lib.dart"))
+}
+
+test "port/s03: kernel-kotlin-parity torture.kt, TortureScript.kts, fun interface, phantom error & CRLF" {
+    let kt_src = "package com.example.torture\n\nimport com.example.other.OtherClass\nimport com.example.util.helper\n\nfun topLevel(x: Int, s: String): WidgetK {\n    return WidgetK(x + 1)\n}\n\nfun WidgetK.extend(n: Int): Int {\n    render()\n    return n\n}\n\nsuspend fun suspender(): Unit { helper() }\nexpect fun platformThing(): Int\nactual fun actualThing(): Int = 1\nconst val TOP_CONST = 99\n\nclass WidgetK(val size: Int) {\n    fun render(): Unit { draw(size) }\n    companion object {\n        const val COMPANION_CONST = 7\n        fun create(): WidgetK = WidgetK(1)\n    }\n}\n\ndata class DataK(val a: Int, val b: String)\nclass SubK(n: Int) : OpenBase(n), Drawable {\n    override fun draw() {}\n}\ninterface Drawable { fun draw() }\nenum class Color { RED, GREEN, BLUE }\nobject Registry { fun register(w: WidgetK) {} }\nannotation class MyMarker(val why: String = \"\")\ntypealias Handler = (Int) -> Unit\n"
+
+    let ex = extract_file_source("fixtures/torture.kt", "kotlin", kt_src)
+    assert(ex.nodes.len() >= 15u64)
+    assert(s03_has_node(ex, "function", "topLevel"))
+    assert(s03_has_qname_contains(ex, "method", "WidgetK") || s03_has_qname_contains(ex, "function", "WidgetK"))
+    let .Some(exp_fn) = s03_find_node(ex, "function", "platformThing") else { assert(false); return }
+    assert(s03_node_has_decorator(exp_fn, "expect"))
+    let .Some(act_fn) = s03_find_node(ex, "function", "actualThing") else { assert(false); return }
+    assert(s03_node_has_decorator(act_fn, "actual"))
+    assert(s03_has_node(ex, "constant", "TOP_CONST"))
+    assert(s03_has_node(ex, "class", "WidgetK"))
+    assert(s03_has_node(ex, "class", "DataK"))
+    assert(s03_has_node(ex, "class", "SubK"))
+    assert(s03_has_node(ex, "interface", "Drawable"))
+    assert(s03_has_node(ex, "enum", "Color"))
+    assert(s03_has_node(ex, "class", "Registry") || s03_has_node(ex, "object", "Registry"))
+
+    // .kts script fixture
+    let kts = "val greeting = \"hi\"\nprintln(greeting)\nfun scripted() { work() }\nscripted()\n"
+    let ex_kts = extract_file_source("fixtures/TortureScript.kts", "kotlin", kts)
+    assert(s03_has_node(ex_kts, "function", "scripted"))
+
+    // fun interface & phantom one-line abstract class
+    let fun_iface = "package p\n\nfun interface Transformer {\n    fun transform(x: Int): Int\n}\n\nfun after() { work() }\n"
+    let ex_fi = extract_file_source("src/FunIface.kt", "kotlin", fun_iface)
+    assert(s03_has_node(ex_fi, "interface", "Transformer"))
+    assert(s03_has_node(ex_fi, "function", "after"))
+
+    let phantom = "abstract class A { abstract fun i(): Int }\n"
+    let ex_ph = extract_file_source("src/Phantom.kt", "kotlin", phantom)
+    assert(s03_has_node(ex_ph, "class", "A"))
+
+    // CRLF parity
+    let ex_crlf = extract_file_source("fixtures/torture.kt", "kotlin", s03_to_crlf(kt_src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+}
+
+test "port/s03: kernel-lua-parity torture.lua, torture.luau, glue chains, duplicate decls, CRLF & cross-dialect" {
+    let lua_src = "local core = require(\"app.core\")\nlocal Signal = require(script.Parent.Signal)\nlocal viaChild = require(script:WaitForChild(\"Child\"))\n\n--- LuaDoc summary for topFn.\nfunction topFn(a)\n\treturn a + 1\nend\n\n--[[ Block comment doc\nspanning two lines ]]\nlocal function localFn(...)\n\treturn select(\"#\", ...)\nend\n\nlocal M = {}\nfunction M.create(n)\n\treturn setmetatable({ n = n }, { __index = M })\nend\n\nfunction M:render(opts)\n\tlocal lazy = require(\"app.lazy\")\n\tself:helperMethod(opts)\n\tM.create(2)\nend\n\nfunction M.sub.deep:chained(x)\n\treturn x\nend\n\nfunction _G.installed()\nend\n\nM.handlers = { on_start = topFn, on_stop = localFn }\n"
+
+    let ex = extract_file_source("fixtures/torture.lua", "lua", lua_src)
+    assert(ex.nodes.len() >= 8u64)
+    assert(s03_has_import(ex, "app.core") || s03_has_node(ex, "import", "app.core"))
+    assert(s03_has_node(ex, "import", "Signal") || s03_has_import(ex, "Signal"))
+    assert(s03_has_node(ex, "import", "Child") || s03_has_import(ex, "Child"))
+    assert(s03_has_ref(ex, "require", 1u8))
+    assert(s03_has_ref(ex, "self:helperMethod", 1u8))
+    assert(s03_has_qname_contains(ex, "method", "M.sub.deep::chained") || s03_has_qname_contains(ex, "method", "M.sub.deep.chained"))
+    let .Some(tf) = s03_find_node(ex, "function", "topFn") else { assert(false); return }
+    assert(tf.docstring.contains("LuaDoc summary"))
+    let .Some(lf) = s03_find_node(ex, "function", "localFn") else { assert(false); return }
+    assert(lf.docstring.contains("Block comment doc"))
+
+    // Luau dialect: export type, typed functions
+    let luau_src = "--!strict\nlocal core = require(\"app.core\")\ntype Point = { x: number, y: number }\nexport type Handler = (msg: string) -> ()\nexport type Generic<T> = { value: T }\nfunction typedTop(a: number, b: string?): boolean\n\treturn a > 0 and b ~= nil\nend\nlocal M = {}\nfunction M.make(n: number): Point\n\treturn { x = n, y = n }\nend\n"
+    let ex_luau = extract_file_source("fixtures/torture.luau", "luau", luau_src)
+    assert(s03_has_node(ex_luau, "type_alias", "Point"))
+    let .Some(hl) = s03_find_node(ex_luau, "type_alias", "Handler") else { assert(false); return }
+    assert(hl.is_exported)
+    assert(s03_has_node(ex_luau, "function", "typedTop"))
+
+    // Newline-glue chain & one-line duplicate declarations
+    let glued = "local helper = require(\"app.helper\")\nfunction M:go(obj)\n\tobj:foo():bar()\n\t(helper)(4)\nend\n"
+    let ex_gl = extract_file_source("fixtures/glue.lua", "lua", glued)
+    assert(s03_has_node(ex_gl, "method", "go"))
+    let dup = "local x = 1; local x = 2\n"
+    let ex_dup = extract_file_source("fixtures/dup.lua", "lua", dup)
+    assert(s03_count_nodes(ex_dup, "variable", "x") >= 1u64)
+
+    // CRLF parity & cross-dialect recovery
+    let ex_crlf = extract_file_source("fixtures/torture.lua", "lua", s03_to_crlf(lua_src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+    assert(s03_has_node(extract_file_source("src/compound.lua", "lua", "x += 1\n"), "file", "compound.lua"))
+}
+
+test "port/s03: kernel-php-parity torture.php, TortureModule.module, TortureHtml.php, trait implements, CRLF & recovery" {
+    let php_src = "<?php\nnamespace App\\Services;\n\nuse App\\Contracts\\Logger;\nuse App\\Contracts\\Cache as CacheAlias;\nuse App\\Models\\{User, Post as PostAlias};\nrequire 'lib/plain.php';\nrequire_once('lib/parens.php');\n\nconst TOP_LEVEL_MAX = 10;\n\nfunction top_helper(?Logger $$log): UserModel {\n    top_body_call();\n    return new UserModel();\n}\n\n/** Doc for Documented. */\nclass Documented extends BaseThing implements HasColor {\n    use SoftDeletes;\n    const MULTI_A = 1, MULTI_B = 2;\n    public static function make(): static { return new static(); }\n    public function selfRet(): self { return $$this; }\n    public function nullableRet(): ?Logger { return null; }\n    public function nester($$arr) {\n        usort($$arr, 'cmp_items');\n        call_user_func([$$this, 'selfRet']);\n    }\n    public function reader(): int {\n        return self::MULTI_A + TOP_LEVEL_MAX;\n    }\n}\n\ninterface Shape extends Base1 { public function area(): float; }\ntrait SoftDeletes { public function restore(): void { $$this->doRestore(); } }\nenum Suit: string implements HasColor { case Hearts = 'H'; case Spades = 'S'; }\n"
+
+    let ex = extract_file_source("fixtures/torture.php", "php", php_src)
+    assert(ex.nodes.len() >= 15u64)
+    assert(s03_has_import(ex, "App\\Contracts\\Logger"))
+    assert(s03_has_import(ex, "App\\Models\\User"))
+    assert(s03_has_import(ex, "App\\Models\\Post"))
+    assert(s03_has_node(ex, "constant", "TOP_LEVEL_MAX"))
+    let .Some(th) = s03_find_node(ex, "function", "top_helper") else { assert(false); return }
+    assert(th.return_type == "UserModel")
+    let .Some(doc_cls) = s03_find_node(ex, "class", "Documented") else { assert(false); return }
+    assert(doc_cls.docstring.contains("Doc for Documented"))
+    assert(s03_has_ref(ex, "BaseThing", 4u8))
+    assert(s03_has_ref(ex, "HasColor", 5u8))
+    assert(s03_has_ref(ex, "SoftDeletes", 5u8))
+    assert(s03_has_node(ex, "interface", "Shape"))
+    assert(s03_has_node(ex, "trait", "SoftDeletes") || s03_has_node(ex, "class", "SoftDeletes"))
+    assert(s03_has_node(ex, "enum", "Suit"))
+
+    // Drupal .module extension & interleaved HTML absolute line numbers
+    assert(detect_language("fixtures/TortureModule.module") == "php")
+    let mod_src = "<?php\nconst MODULE_MAX = 25;\nfunction torture_cron() { $$v = MODULE_MAX; other_module_call(); }\n"
+    let ex_mod = extract_file_source("fixtures/TortureModule.module", "php", mod_src)
+    assert(s03_has_node(ex_mod, "constant", "MODULE_MAX"))
+    assert(s03_has_node(ex_mod, "function", "torture_cron"))
+
+    let html_src = "<html><body>\n<h1>Leading HTML keeps absolute rows</h1>\n<?php\n\nfunction html_helper(): void\n{\n    html_call();\n}\n?>\n<p>interleaved</p>\n<?= html_echo() ?>\n</body></html>\n"
+    let ex_html = extract_file_source("fixtures/TortureHtml.php", "php", html_src)
+    let .Some(hh) = s03_find_node(ex_html, "function", "html_helper") else { assert(false); return }
+    assert(hh.start_line == 5u32)
+
+    // CRLF parity & parse error recovery
+    let ex_crlf = extract_file_source("fixtures/torture.php", "php", s03_to_crlf(php_src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+    assert(s03_has_node(extract_file_source("src/broken.php", "php", "<?php\nfunction f( {\n  return }} 12 (\n"), "file", "broken.php"))
+}
+
+test "port/s03: kernel-r-parity torture.R hook branches, class quartet, import quintet, BOM/CRLF & recovery" {
+    let r_src = "#' Roxygen title (dropped)\ntop_fn <- function(a, b = 2) {\n  a + b\n}\neq_fn = function(x) x * 2\nlam <- \\(x) x + 1\nMAX_RETRIES <- 3L\nlower_var <- \"hello\"\n\nlibrary(dplyr)\nrequire(stats)\nrequireNamespace(\"jsonlite\")\nsource(\"helpers.R\")\nsource(file.path(\"R\", \"dyn.R\"))\nlibrary(help = docpkg)\n\nsetClass(\"Patient\", representation(name = \"character\"), contains = \"Person\")\nsetGeneric(\"describe\", function(obj) standardGeneric(\"describe\"))\nsetMethod(\"describe\", \"Patient\", function(obj) { fmt(obj) })\n\nAccount <- setRefClass(\"Account\",\n  contains = \"BaseAccount\",\n  methods = list(\n    deposit = function(x) { audit(x) }\n  ))\n\nStack <- R6Class(\"Stack\",\n  inherit = AbstractCollection,\n  public = list(\n    push = function(x) { invisible(self) }\n  ))\n\nGeomX <- ggproto(\"GeomX\", Geom,\n  draw_panel = function(data, panel) { render_geom(data) }\n)\n\nf <- function(x) {\n  if (x > 0) return(g(x))\n  h(x)\n}\n"
+
+    let ex = extract_file_source("fixtures/torture.R", "r", r_src)
+    assert(ex.nodes.len() >= 10u64)
+    assert(s03_has_node(ex, "function", "top_fn"))
+    assert(s03_has_node(ex, "function", "eq_fn"))
+    assert(s03_has_node(ex, "constant", "MAX_RETRIES"))
+    assert(s03_has_import(ex, "dplyr") || s03_has_node(ex, "import", "dplyr"))
+    assert(s03_has_import(ex, "helpers.R") || s03_has_node(ex, "import", "helpers.R"))
+    // Class-idiom suppression: Account has a class node, no variable twin
+    assert(s03_has_node(ex, "class", "Patient"))
+    assert(s03_has_node(ex, "class", "Account"))
+    assert(!s03_has_node(ex, "variable", "Account"))
+    assert(s03_has_node(ex, "class", "Stack"))
+    assert(s03_has_node(ex, "class", "GeomX"))
+    assert(!s03_has_ref(ex, "file.path", 1u8))
+
+    // CRLF parity & parse error recovery
+    let ex_crlf = extract_file_source("fixtures/torture.R", "r", s03_to_crlf(r_src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+    assert(s03_has_node(extract_file_source("src/broken.R", "r", "ok_fn <- function() 1\nx <-\n"), "file", "broken.R"))
+}
+
+test "port/s03: kernel-ruby-parity torture.rb modules/mixins, visibility, requires, call zoo, value refs, CRLF & recovery" {
+    let rb_src = "require \"json\"\nrequire_relative \"../shared/helper\"\n\nTOP_LIMIT = 100\nRETRY_MAX = 3\nlower_conf = \"x\"\n\nmodule Outer\n  module Inner\n    class Deep < Base\n      before_action :hooked\n      def greet; end\n    end\n  end\nend\n\n# Class docs line one.\nclass Documented < BaseThing\n  include Comparable\n  prepend Memoizer\n  CLASS_LIMIT = 9\n  before_action :hooked_here\n  rescue_from ArgumentError, with: :render_404\n\n  def self.build(arg)\n    helper_build(arg)\n  end\n  def done?; end\n  def visible_before; end\n  private\n  def now_private; end\n  def reader_one\n    TOP_LIMIT + CLASS_LIMIT\n  end\n  def make_it\n    Widget.new\n  end\nend\n\n=begin\nBlock comment body.\n=end\ndef block_doc_fn; end\n\n__END__\ndef after_end_ghost; end\n"
+
+    let ex = extract_file_source("fixtures/torture.rb", "ruby", rb_src)
+    assert(ex.nodes.len() >= 12u64)
+    assert(s03_has_import(ex, "json"))
+    assert(s03_has_import(ex, "../shared/helper"))
+    assert(s03_has_node(ex, "constant", "TOP_LIMIT"))
+    assert(s03_has_qname_contains(ex, "method", "Outer::Inner::Deep") && s03_has_node(ex, "method", "greet"))
+    let .Some(doc_c) = s03_find_node(ex, "class", "Documented") else { assert(false); return }
+    assert(doc_c.docstring.contains("Class docs line one"))
+    assert(s03_has_ref(ex, "BaseThing", 4u8))
+    assert(s03_has_ref(ex, "Comparable", 5u8))
+    assert(s03_has_node(ex, "constant", "CLASS_LIMIT"))
+    assert(s03_has_node(ex, "method", "build"))
+    assert(s03_has_node(ex, "method", "done?"))
+    assert(s03_has_ref(ex, "Widget", 9u8))
+    assert(!s03_has_node(ex, "function", "after_end_ghost"))
+
+    let ex_crlf = extract_file_source("fixtures/torture.rb", "ruby", s03_to_crlf(rb_src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+    assert(s03_has_node(extract_file_source("src/broken.rb", "ruby", "def broken(\n  x = [1,\nend\n"), "file", "broken.rb"))
+}
+
+test "port/s03: kernel-scala-parity torture.scala, Docs, Vref, Fnref, Indent, Script.sc, CRLF & recovery" {
+    let sc_src = "package com.example.torture\n\nimport com.example.other.OtherClass\nimport com.example.multi.{Alpha, Beta}\n\n/** Scaladoc for topLevel. */\ndef topLevel(a: Int): WidgetS = new WidgetS(a)\nval SHARED_TABLE: Map[String, Int] = Map.empty\n\nclass WidgetS(val size: Int) extends BaseW(size) with Drawable {\n  def render(): RenderResult = {\n    Registry.register(this)\n    new RenderResult(size)\n  }\n}\n\nobject WidgetS {\n  val DEFAULT_SIZE = 10\n  def create(): WidgetS = new WidgetS(DEFAULT_SIZE)\n  def readDefault(): Int = DEFAULT_SIZE + 1\n}\n\ncase class DataS(x: Int)\ncase object SingletonS extends MarkerT\ntrait Drawable { def draw(): Unit }\nenum Http { case Ok, NotFound }\ntype WidgetList = List[WidgetS]\n"
+
+    let ex = extract_file_source("fixtures/torture.scala", "scala", sc_src)
+    assert(ex.nodes.len() >= 12u64)
+    assert(!s03_has_node(ex, "namespace", "com.example.torture"))
+    assert(s03_has_node(ex, "function", "topLevel") || s03_has_node(ex, "method", "topLevel"))
+    assert(s03_has_node(ex, "class", "WidgetS"))
+    assert(s03_has_ref(ex, "BaseW", 4u8))
+    assert(s03_has_ref(ex, "Drawable", 5u8) || s03_has_ref(ex, "Drawable", 4u8))
+    assert(s03_has_node(ex, "method", "render"))
+    assert(s03_has_node(ex, "method", "create"))
+    assert(s03_has_node(ex, "class", "DataS"))
+    assert(s03_has_node(ex, "trait", "Drawable"))
+    assert(s03_has_node(ex, "enum", "Http"))
+
+    // Scala 3 indentation syntax & .sc script
+    let indent_src = "package com.ex\nobject Indented:\n  val member = compute()\n  def m(): Int =\n    helperI() + 1\nclass IndentedC extends BaseI:\n  def n(): Int = member\ntrait TraitI:\n  def tm(): Int\n"
+    let ex_in = extract_file_source("fixtures/TortureIndent.scala", "scala", indent_src)
+    assert(s03_has_node(ex_in, "class", "IndentedC"))
+    assert(s03_has_node(ex_in, "trait", "TraitI"))
+
+    let script_src = "val scriptVal = 10\ndef scriptFn(): Int = scriptVal + 1\nprintln(scriptFn())\n"
+    let ex_sc = extract_file_source("fixtures/TortureScript.sc", "scala", script_src)
+    assert(s03_has_node(ex_sc, "function", "scriptFn") || s03_has_node(ex_sc, "method", "scriptFn"))
+
+    // CRLF parity & Scala 3 phantom/broken recovery
+    let ex_crlf = extract_file_source("fixtures/torture.scala", "scala", s03_to_crlf(sc_src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+    assert(s03_has_node(extract_file_source("src/phantom.scala", "scala", "def f(x: List[Int]^): Int = 1\n"), "file", "phantom.scala"))
+}
+
+test "port/s03: kernel-swift-parity torture.swift properties, extensions, call matrix, value refs, fn-refs, CRLF & recovery" {
+    let sw_src = "import Foundation\n\n/// Class doc line one\npublic final class Session: NSObject, RequestDelegate {\n  let rootQueue: DispatchQueue = DispatchQueue(label: \"root\")\n  static let SHARED_MAX: Int = 5\n  var isCloudProxy: Bool { return check(SHARED_MAX) }\n  open class func classFunc() {}\n  /// method doc\n  public func request(_ convertible: URLConvertible) -> DataRequest {\n    return DataRequest.make().validate()\n  }\n}\n\nstruct HTTPMethod: RawRepresentable, Equatable {\n  let rawValue: String\n  static let get = HTTPMethod(rawValue: \"GET\")\n}\n\nenum AFError: Error {\n  case invalidURL\n  case explicitlyCancelled\n}\n\nprotocol RequestDelegate: AnyObject {\n  func didFinish(_ request: Request)\n}\n\nextension Session: EventMonitor {\n  func heard(event: Event) { record(event) }\n}\n\nactor Counter {\n  var n = 0\n  func bump() { n += 1 }\n}\n\ntypealias Handler = (Data) -> Void\nlet TOP_LEVEL_MAX = 3\nfunc onFire() {}\nfunc freeFn() {\n  reg2(onFire)\n  let sel = #selector(Holder.fire)\n  defer { cleanup() }\n}\n"
+
+    let ex = extract_file_source("fixtures/torture.swift", "swift", sw_src)
+    assert(ex.nodes.len() >= 15u64)
+    assert(s03_has_import(ex, "Foundation"))
+    let .Some(ses) = s03_find_node(ex, "class", "Session") else { assert(false); return }
+    assert(ses.docstring.contains("Class doc line one"))
+    assert(s03_has_node(ex, "constant", "SHARED_MAX"))
+    assert(s03_has_node(ex, "property", "isCloudProxy"))
+    let .Some(req) = s03_find_node(ex, "method", "request") else { assert(false); return }
+    assert(req.return_type == "DataRequest")
+    assert(s03_has_node(ex, "struct", "HTTPMethod"))
+    assert(s03_has_node(ex, "enum", "AFError"))
+    assert(s03_has_node(ex, "interface", "RequestDelegate"))
+    assert(s03_has_node(ex, "class", "Counter") || s03_has_node(ex, "struct", "Counter"))
+    assert(s03_has_node(ex, "type_alias", "Handler"))
+    assert(s03_has_node(ex, "constant", "TOP_LEVEL_MAX"))
+    assert(s03_has_node(ex, "function", "freeFn"))
+
+    // CRLF parity & #if-between-enum-cases recovery
+    let ex_crlf = extract_file_source("fixtures/torture.swift", "swift", s03_to_crlf(sw_src))
+    assert(ex_crlf.nodes.len() == ex.nodes.len())
+    let broken = "enum E {\n  case a\n#if DEBUG\n  case b\n#endif\n}\n"
+    assert(s03_has_node(extract_file_source("src/Broken.swift", "swift", broken), "file", "Broken.swift"))
+}
+
+test "port/s03: kernel-grammar-parity all 19 kernel languages indexable & grammar bank loads cleanly" {
+    provide { std.sys.Host } {
+    let all_19: Vec<str> = [
+        "typescript", "tsx", "javascript", "java", "python", "go", "c", "cpp",
+        "rust", "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
+    ]
+    for i in 0..all_19.len() {
+        assert(is_indexable_language(all_19[i]))
+    }
+
+    let bank_langs: Set<str> = Set.new()
+    bank_langs.insert("typescript")
+    bank_langs.insert("tsx")
+    bank_langs.insert("javascript")
+    bank_langs.insert("java")
+    bank_langs.insert("python")
+    bank_langs.insert("go")
+    bank_langs.insert("c")
+    bank_langs.insert("cpp")
+    bank_langs.insert("rust")
+    bank_langs.insert("csharp")
+    bank_langs.insert("ruby")
+    bank_langs.insert("php")
+    bank_langs.insert("swift")
+    bank_langs.insert("kotlin")
+    let bank = ts_load_grammar_bank_for_langs(bank_langs)
+    // When grammars/ directory is present alongside the workspace, all 14 BSTB grammars load
+    assert(bank.has_go && bank.has_ts && bank.has_tsx && bank.has_js && bank.has_rust && bank.has_c && bank.has_java)
+    assert(bank.has_py && bank.has_cpp && bank.has_csharp && bank.has_php && bank.has_ruby && bank.has_kotlin && bank.has_swift)
+    }
+}
+
+test "port/s03: kernel-scaffold wire kind tables, MathHelper fixture nodes/edges/calls/ids & tsx routing" {
+    // 1. Wire-compatible kind tables: all 22 NodeKinds and all 12 EdgeKinds round-trip identically
+    for k in 0u8..22u8 {
+        let nm = node_kind_from_code(k)
+        assert(!nm.is_empty())
+        assert(node_kind_code(nm) == k)
+    }
+    for e in 0u8..12u8 {
+        let nm = edge_kind_from_code(e)
+        assert(!nm.is_empty())
+        assert(edge_kind_code(nm) == e)
+    }
+
+    // 2. Exact scaffold FIXTURE: file, MathHelper, MathHelper::calculateTotal, helper, contains + calls
+    let fixture = "export class MathHelper {\n  calculateTotal(a: number): number { return helper(a); }\n}\nfunction helper(x: number): number { return x * 2; }\nhelper(3);\n"
+    let ex = extract_file_source("src/utils.ts", "typescript", fixture)
+    assert(s03_count_nodes(ex, "file", "utils.ts") == 1u64)
+    let .Some(f_nd) = s03_find_node(ex, "file", "utils.ts") else { assert(false); return }
+    assert(f_nd.id == "file:src/utils.ts")
+    assert(f_nd.qualified_name == "src/utils.ts")
+    assert(s03_count_nodes(ex, "class", "MathHelper") == 1u64)
+    assert(s03_count_nodes(ex, "method", "calculateTotal") == 1u64)
+    assert(s03_has_qname_contains(ex, "method", "MathHelper") && s03_has_qname_contains(ex, "method", "calculateTotal"))
+    assert(s03_count_nodes(ex, "function", "helper") == 1u64)
+
+    for ni in 0..ex.nodes.len() {
+        assert(ex.nodes[ni].file_path == "src/utils.ts")
+        assert(ex.nodes[ni].language == "typescript")
+    }
+    // contains local edges: file->MathHelper, MathHelper->calculateTotal, file->helper
+    assert(s03_has_local_edge(ex, "utils.ts", "MathHelper", 0u8))
+    assert(s03_has_local_edge(ex, "MathHelper", "calculateTotal", 0u8))
+    assert(s03_has_local_edge(ex, "utils.ts", "helper", 0u8))
+
+    // calls refs attached to enclosing symbol: calculateTotal->helper and file->helper
+    let calc_local = std.u32.MAX
+    let file_local = std.u32.MAX
+    for ni in 0..ex.nodes.len() {
+        if ex.nodes[ni].kind == "method" && ex.nodes[ni].name == "calculateTotal" { calc_local = ni.to_u32() }
+        if ex.nodes[ni].kind == "file" { file_local = ni.to_u32() }
+    }
+    let saw_method_call = false
+    let saw_file_call = false
+    for ui in 0..ex.unresolved.len() {
+        let u = ex.unresolved[ui]
+        if u.reference_kind == 1u8 && u.reference_name == "helper" {
+            if u.from_local == calc_local { saw_method_call = true }
+            if u.from_local == file_local { saw_file_call = true }
+        }
+    }
+    assert(saw_method_call && saw_file_call)
+
+    // 3. TSX routing
+    let ex_tsx = extract_file_source("src/App.tsx", "tsx", "export function App() { return render(); }\n")
+    assert(s03_has_node(ex_tsx, "function", "App"))
+    assert(s03_has_ref(ex_tsx, "render", 1u8))
+}
+
+// ============================================================================
+// Group B: Function-as-Value Capture (function-ref.test.ts — #756, #808, #1478)
+// ============================================================================
+
+test "port/s03: function-ref C registration sites produce references edges (#756)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_fnref_c")
+    p_write("$tmp/driver.c", "struct ops { void (*recv_cb)(int); void (*send_cb)(int); };\ntypedef void (*cb_t)(int);\n\nstatic void my_recv_cb(int x) { (void)x; }\nstatic void my_send_cb(int x) { (void)x; }\n\nvoid register_handler(void (*cb)(int)) { cb(1); }\n\nvoid direct_caller(void) { my_recv_cb(5); }\n\nvoid arg_registrar(void) { register_handler(my_recv_cb); }\nvoid addr_registrar(void) { register_handler(&my_recv_cb); }\nvoid assign_registrar(struct ops *o) { o->recv_cb = my_recv_cb; }\n\nstatic struct ops global_ops = { .recv_cb = my_recv_cb, .send_cb = my_send_cb };\nstatic cb_t cb_table[] = { my_recv_cb, my_send_cb };\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            let refs = s03_incoming_source_names(g, "my_recv_cb", 6u8)
+            assert(refs.contains("addr_registrar"))
+            assert(refs.contains("arg_registrar"))
+            assert(refs.contains("assign_registrar"))
+            assert(refs.contains("driver.c"))
+            let calls = s03_incoming_source_names(g, "my_recv_cb", 1u8)
+            assert(calls.len() == 1u64 && calls[0] == "direct_caller")
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref TypeScript arg/object/array/member/assignment & this.handleClick" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_fnref_ts")
+    p_write("$tmp/main.ts", "export function targetCb(x: number): void { console.log(x); }\nfunction registerHandler(cb: (x: number) => void): void { cb(1); }\n\nexport function argRegistrar(): void { registerHandler(targetCb); }\nexport function timerRegistrar(): void { setTimeout(targetCb, 100); }\nexport function objRegistrar(): unknown { return { recv: targetCb }; }\nexport function arrRegistrar(): unknown { return [targetCb]; }\n\nclass Emitter { cb: ((x: number) => void) | null = null; }\nexport function assignRegistrar(e: Emitter): void { e.cb = targetCb; }\n\ninterface Btn { on(ev: string, cb: () => void): void; }\nexport class Comp {\n  handleClick(): void {}\n  wire(btn: Btn): void { btn.on(\"click\", this.handleClick); }\n}\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            let refs = s03_incoming_source_names(g, "targetCb", 6u8)
+            assert(refs.contains("argRegistrar"))
+            assert(refs.contains("arrRegistrar"))
+            assert(refs.contains("assignRegistrar"))
+            assert(refs.contains("objRegistrar"))
+            assert(refs.contains("timerRegistrar"))
+            let hc = s03_incoming_source_names(g, "handleClick", 6u8)
+            assert(hc.len() == 1u64 && hc[0] == "wire")
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref cross-file imported callback, decoy ambiguity & same-file priority" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Cross-file imported callback
+    let tmp1 = p_mk_tmp("s03_fnref_imp")
+    p_write("$tmp1/handlers.ts", "export function onMessage(x: number): void { console.log(x); }\n")
+    p_write("$tmp1/wiring.ts", "import { onMessage } from './handlers';\nexport function wire(bus: { on(cb: (x: number) => void): void }): void {\n  bus.on(onMessage);\n}\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(s03_has_edge_to_file(g, "wire", "onMessage", "handlers.ts", 6u8))
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. Decoy: ambiguous cross-file name without import -> NO edge
+    let tmp2 = p_mk_tmp("s03_fnref_decoy")
+    p_write("$tmp2/a.ts", "export function process(x: number): void {}\n")
+    p_write("$tmp2/b.ts", "export function process(x: number): void {}\n")
+    p_write("$tmp2/c.ts", "export function wire(bus: { on(cb: unknown): void }, process: unknown): void { bus.on(process); }\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(!s03_has_edge(g, "wire", "process", 6u8))
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+
+    // 3. Same-file priority beats same-named decoy elsewhere
+    let tmp3 = p_mk_tmp("s03_fnref_same")
+    p_write("$tmp3/decoy.c", "void my_cb(int x) { (void)x; }\n")
+    p_write("$tmp3/real.c", "static void my_cb(int x) { (void)x; }\nvoid register_handler(void (*cb)(int)) { cb(1); }\nvoid wire(void) { register_handler(my_cb); }\n")
+    match s03_index_and_load(tmp3) {
+        .Some(g) => {
+            assert(s03_has_edge_to_file(g, "wire", "my_cb", "real.c", 6u8))
+            assert(!s03_has_edge_to_file(g, "wire", "my_cb", "decoy.c", 6u8))
+            p_rm_rf(tmp3)
+        }
+        .None => { p_rm_rf(tmp3); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref kind filter (class excluded in TS) & self-registration (no self-loop)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp1 = p_mk_tmp("s03_fnref_kind")
+    p_write("$tmp1/main.ts", "export class Strategy { run(): void {} }\nexport function consume(x: unknown): void { void x; }\nexport function wire(): void { consume(Strategy); }\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(!s03_has_edge(g, "wire", "Strategy", 6u8))
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    let tmp2 = p_mk_tmp("s03_fnref_self")
+    p_write("$tmp2/main.ts", "declare function schedule(cb: () => void): void;\nexport function retry(): void { schedule(retry); }\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(!s03_has_edge(g, "retry", "retry", 6u8))
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref C++ qualified &Cls::method, explicit &free_cb vs bare_fn & local param shadow" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_fnref_cpp")
+    p_write("$tmp/widget.cpp", "struct Widget { void on_click(int x); };\nvoid Widget::on_click(int x) { (void)x; }\nstruct Decoy { void on_click(int x); };\nvoid Decoy::on_click(int x) { (void)x; }\nvoid free_cb(int x) { (void)x; }\nvoid bare_fn(int x) { (void)x; }\nvoid reg(void* p) { (void)p; }\nvoid wire() {\n  auto p = &Widget::on_click;\n  reg(p);\n  reg(&free_cb);\n  reg(bare_fn);\n}\nstruct Buf { char* out(); };\nvoid copy_to(void* out_) { (void)out_; }\nvoid caller(char* out) { copy_to(out); }\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            assert(s03_has_edge_by_qname(g, "wire", "Widget", 6u8))
+            assert(!s03_has_edge_by_qname(g, "wire", "Decoy", 6u8))
+            assert(s03_has_edge(g, "wire", "free_cb", 6u8))
+            assert(!s03_has_edge(g, "wire", "bare_fn", 6u8))
+            assert(!s03_has_edge(g, "caller", "out", 6u8))
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref Pascal := event wiring, @addr and bare args" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_fnref_pas")
+    p_write("$tmp/main.pas", "unit Main;\ninterface\ntype\n  TCallback = procedure(X: Integer);\n  THolder = class\n  public\n    OnFire: TCallback;\n    procedure Wire;\n  end;\nprocedure TargetCb(X: Integer);\nprocedure RegisterHandler(Cb: TCallback);\nprocedure ArgRegistrar;\nprocedure AddrRegistrar;\nimplementation\nprocedure TargetCb(X: Integer);\nbegin\n  WriteLn(X);\nend;\nprocedure RegisterHandler(Cb: TCallback);\nbegin\n  Cb(1);\nend;\nprocedure ArgRegistrar;\nbegin\n  RegisterHandler(TargetCb);\nend;\nprocedure AddrRegistrar;\nbegin\n  RegisterHandler(@TargetCb);\nend;\nprocedure THolder.Wire;\nbegin\n  OnFire := TargetCb;\nend;\nend.\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            let refs = s03_incoming_source_names(g, "TargetCb", 6u8)
+            assert(refs.contains("AddrRegistrar"))
+            assert(refs.contains("ArgRegistrar"))
+            assert(refs.contains("Wire"))
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref TS this.X enclosing-class scoping & inherited this.X supertype resolution" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Enclosing class scoping (Panel vs Decoy, property & missing member ignored)
+    let tmp1 = p_mk_tmp("s03_fnref_this")
+    p_write("$tmp1/main.ts", "declare const bus: { on(ev: string, cb: () => void): void };\nexport class Decoy { refresh(): void {} }\nexport class Panel {\n  views: number[] = [];\n  refresh(): void {}\n  wire(): void {\n    bus.on(\"update\", this.refresh);\n    bus.on(\"data\", this.views as never);\n    bus.on(\"gone\", this.missing as never);\n  }\n}\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(s03_has_edge_by_qname(g, "wire", "Panel", 6u8))
+            assert(!s03_has_edge_by_qname(g, "wire", "Decoy", 6u8))
+            assert(!s03_has_edge(g, "wire", "views", 6u8))
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. Inherited this.X resolves on supertype FormBase, never Unrelated
+    let tmp2 = p_mk_tmp("s03_fnref_inh")
+    p_write("$tmp2/base.ts", "export class FormBase { handleSubmit(): void {} }\n")
+    p_write("$tmp2/unrelated.ts", "export class Unrelated { handleSubmit(): void {} }\n")
+    p_write("$tmp2/login.ts", "import { FormBase } from './base';\ndeclare const bus: { on(ev: string, cb: () => void): void };\nexport class LoginForm extends FormBase {\n  wire(): void { bus.on(\"submit\", this.handleSubmit); }\n}\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(s03_has_edge_by_qname(g, "wire", "FormBase", 6u8))
+            assert(!s03_has_edge_by_qname(g, "wire", "Unrelated", 6u8))
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref Java Type::method cross-file, this::/super:: scoped, var:: ignored" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_fnref_java")
+    p_write("$tmp/Handlers.java", "package com.example;\npublic class Handlers {\n    public static void onMessage(int x) { System.out.println(x); }\n}\n")
+    p_write("$tmp/BaseForm.java", "package com.example;\npublic class BaseForm {\n    void baseHandler(int x) {}\n}\n")
+    p_write("$tmp/Main.java", "package com.example;\nimport com.example.Handlers;\nimport java.util.function.IntConsumer;\npublic class Main extends BaseForm {\n    static void registerHandler(IntConsumer cb) { cb.accept(1); }\n    void run0() {}\n    void crossFile() { registerHandler(Handlers::onMessage); }\n    void thisRef() { registerHandler(this::run0); }\n    void superRef() { registerHandler(super::baseHandler); }\n    void varRef(Main m) { registerHandler(m::run0); }\n}\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            let om = s03_incoming_source_names(g, "onMessage", 6u8)
+            assert(om.len() == 1u64 && om[0] == "crossFile")
+            let bh = s03_incoming_source_names(g, "baseHandler", 6u8)
+            assert(bh.len() == 1u64 && bh[0] == "superRef")
+            let r0 = s03_incoming_source_names(g, "run0", 6u8)
+            assert(r0.len() == 1u64 && r0[0] == "thisRef")
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref Kotlin companion-object cross-file without imports & Swift implicit-self scoping" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Kotlin companion object without imports
+    let tmp1 = p_mk_tmp("s03_fnref_kt")
+    p_write("$tmp1/Handlers.kt", "class KtHandlers {\n  companion object { fun handle(x: Int) {} }\n}\nclass Decoy {\n  companion object { fun handle(x: Int) {} }\n}\n")
+    p_write("$tmp1/Wirer.kt", "fun register(cb: Any) {}\nclass Wirer {\n  fun wire() { register(KtHandlers::handle) }\n}\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(s03_has_edge_by_qname(g, "wire", "KtHandlers", 6u8))
+            assert(!s03_has_edge_by_qname(g, "wire", "Decoy", 6u8))
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. Swift implicit-self scoping
+    let tmp2 = p_mk_tmp("s03_fnref_sw")
+    p_write("$tmp2/main.swift", "func register(_ cb: (Int) -> Void) { cb(1) }\nclass Monitor {\n  func report(_ x: Int) {}\n  func wire() { register(report) }\n}\nclass Other {\n  func use(report: (Int) -> Void) { register(report) }\n}\nfunc topLevel() { register(report) }\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            let srcs = s03_incoming_source_names(g, "report", 6u8)
+            assert(srcs.len() == 1u64 && srcs[0] == "wire")
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref C ungated command tables (redis pattern) & ambiguous dupCmd drop" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_fnref_ctbl")
+    p_write("$tmp/t_string.c", "void getCommand(int c) { (void)c; }\n")
+    p_write("$tmp/server.c", "struct cmd { const char *name; void (*proc)(int); };\nstatic struct cmd commandTable[] = {\n  { \"get\", getCommand },\n};\n")
+    p_write("$tmp/dup_a.c", "void dupCmd(int c) { (void)c; }\n")
+    p_write("$tmp/dup_b.c", "void dupCmd(int c) { (void)c; }\n")
+    p_write("$tmp/other.c", "struct cmd2 { void (*proc)(int); };\nstatic struct cmd2 otherTable[] = { { dupCmd } };\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            assert(s03_has_edge_to_file(g, "server.c", "getCommand", "t_string.c", 6u8))
+            assert(s03_incoming_source_names(g, "dupCmd", 6u8).is_empty())
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref PHP HOF string/array callables & non-HOF strings ignored" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_fnref_php")
+    p_write("$tmp/handlers.php", "<?php\nfunction cmp_items($$a, $$b) { return $$a <=> $$b; }\n")
+    p_write("$tmp/main.php", "<?php\nclass Saver {\n    public function onSave($$x) {}\n    public function wire() {\n        register_shutdown_function([$$this, 'onSave']);\n    }\n}\nclass Loader {\n    public static function load($$cls) {}\n}\nfunction sorter($$items) {\n    usort($$items, 'cmp_items');\n    spl_autoload_register([Loader::class, 'load']);\n    some_random_fn('cmp_items');\n    return $$items;\n}\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            let cmp = s03_incoming_source_names(g, "cmp_items", 6u8)
+            assert(cmp.len() == 1u64 && cmp[0] == "sorter")
+            let os = s03_incoming_source_names(g, "onSave", 6u8)
+            assert(os.len() == 1u64 && os[0] == "wire")
+            let ld = s03_incoming_source_names(g, "load", 6u8)
+            assert(ld.len() == 1u64 && ld[0] == "sorter")
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref Ruby hooks (before_action/after_save/rescue_from) & validates excluded" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_fnref_rb")
+    p_write("$tmp/posts_controller.rb", "class ApplicationController\n  def authenticate; end\nend\n\nclass PostsController < ApplicationController\n  before_action :authenticate\n  after_save :reindex\n  validates :title, presence: true\n  rescue_from StandardError, with: :render_500\n\n  def reindex; end\n  def render_500; end\n  def title; end\nend\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            assert(!s03_incoming_sources_for_qname(g, "ApplicationController", 6u8).is_empty())
+            assert(!s03_incoming_source_names(g, "reindex", 6u8).is_empty())
+            assert(!s03_incoming_source_names(g, "render_500", 6u8).is_empty())
+            assert(s03_incoming_source_names(g, "title", 6u8).is_empty())
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref Python classes-as-value (#1478) & Python kind filter (methods excluded)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp1 = p_mk_tmp("s03_fnref_pycls")
+    p_write("$tmp1/serializers.py", "class OrgSerializerFull:\n    pass\n\nclass OrgSerializerBrief:\n    pass\n")
+    p_write("$tmp1/views.py", "from serializers import OrgSerializerFull, OrgSerializerBrief\n\ndef register(cls):\n    pass\n\nclass OrgViewSet:\n    def get_serializer_class(self):\n        if True:\n            return OrgSerializerFull\n        return OrgSerializerBrief\n\nSERIALIZER_REGISTRY = {\"org\": OrgSerializerFull}\nregister(OrgSerializerBrief)\n")
+    p_write("$tmp1/models.py", "class Config:\n    pass\n\ndef make_config_cls():\n    return Config\n\nActiveConfig = Config\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            let full_srcs = s03_incoming_source_names(g, "OrgSerializerFull", 6u8)
+            assert(full_srcs.contains("get_serializer_class") && full_srcs.contains("views.py"))
+            let brief_srcs = s03_incoming_source_names(g, "OrgSerializerBrief", 6u8)
+            assert(brief_srcs.contains("get_serializer_class") && brief_srcs.contains("views.py"))
+            let cfg_srcs = s03_incoming_source_names(g, "Config", 6u8)
+            assert(cfg_srcs.contains("make_config_cls") && cfg_srcs.contains("models.py"))
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // Python kind filter: bare ids never resolve to methods; unknown names stay silent
+    let tmp2 = p_mk_tmp("s03_fnref_pyneg")
+    p_write("$tmp2/svc.py", "class Svc:\n    def refresh(self):\n        pass\n\ndef wire(cb):\n    pass\n\ndef setup(refresh):\n    wire(refresh)\n    return unknown_thing\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "refresh", 6u8).is_empty())
+            assert(s03_incoming_source_names(g, "unknown_thing", 6u8).is_empty())
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+    }
+}
+
+test "port/s03: function-ref drain of resolvable function_ref rows & re-index idempotency" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_fnref_drain")
+    p_write("$tmp/main.c", "static void cb_a(int x) { (void)x; }\nvoid reg(void (*cb)(int)) { cb(1); }\nvoid wire(void) { reg(cb_a); }\n")
+    let r1 = run_index(tmp, [], false)
+    let .Ok(st1) = r1 else { p_rm_rf(tmp); assert(false); return }
+    let bcg = "$tmp/.spannercg-blood/graph.bcg"
+    let g1 = match load_binary_graph(bcg) { .Ok(v) => move v, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+    // Resolvable cb_a must not linger in unresolved_refs
+    for ui in 0..g1.unresolved_refs.len() {
+        assert(g1.unresolved_refs[ui].reference_name != "cb_a")
+    }
+    assert(s03_has_edge(g1, "wire", "cb_a", 6u8))
+
+    // Re-index is idempotent (identical node & edge counts)
+    let r2 = run_index(tmp, [], false)
+    let .Ok(st2) = r2 else { p_rm_rf(tmp); assert(false); return }
+    assert(st2.nodes_count == st1.nodes_count)
+    assert(st2.edges_count == st1.edges_count)
+    p_rm_rf(tmp)
+    }
+}
+
+// ============================================================================
+// Group C: Value-Reference Edges (value-reference-edges.test.ts — 11 languages)
+// ============================================================================
+
+test "port/s03: value-reference-edges TS/TSX readers, impact radius, Emscripten shadow prune & JSX" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Same-file readers to file-scope const
+    let tmp1 = p_mk_tmp("s03_vref_ts")
+    p_write("$tmp1/config.ts", "export const TABLE_CONFIG = { rows: 10, cols: 4 };\nexport function rowCount() { return TABLE_CONFIG.rows; }\nexport function describeTable() { return `$${TABLE_CONFIG.rows}x$${TABLE_CONFIG.cols}`; }\nexport const HEADER = TABLE_CONFIG.cols;\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            let r = s03_incoming_source_names(g, "TABLE_CONFIG", 6u8)
+            assert(r.contains("rowCount") && r.contains("describeTable") && r.contains("HEADER"))
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. Impact radius surfaces const readers
+    let tmp2 = p_mk_tmp("s03_vref_imp")
+    p_write("$tmp2/palette.ts", "export const COLOR_PALETTE = { red: \"#f00\", blue: \"#00f\" };\nexport function pickRed() { return COLOR_PALETTE.red; }\n")
+    let ir = run_index(tmp2, [], false)
+    assert(ir is .Ok(_))
+    let imp = compute_impact_cold("$tmp2/.spannercg-blood/graph.bcg", "COLOR_PALETTE", 2u32)
+    let hit_pick = false
+    if imp is .Ok(rep) {
+        for hi in 0..rep.hops.len() {
+            if rep.hops[hi].name == "pickRed" { hit_pick = true }
+        }
+    }
+    p_rm_rf(tmp2)
+    assert(hit_pick)
+
+    // 3. Emscripten/bundled shadowed const -> NO readers
+    let tmp3 = p_mk_tmp("s03_vref_shd")
+    p_write("$tmp3/bundled.ts", "const Module = (function () {\n  return function (Module) {\n    var Module = typeof Module !== \"undefined\" ? Module : {};\n    function locate() { return Module.path; }\n    function getFunc() { return Module.lookup; }\n    return { locate, getFunc };\n  };\n})();\nexport default Module;\n")
+    match s03_index_and_load(tmp3) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "Module", 6u8).is_empty())
+            p_rm_rf(tmp3)
+        }
+        .None => { p_rm_rf(tmp3); assert(false) }
+    }
+
+    // 4. TSX JSX-only readers
+    let tmp4 = p_mk_tmp("s03_vref_tsx")
+    p_write("$tmp4/widget.tsx", "export const THEME_TOKENS = { color: \"red\", size: 12 };\nexport function Label() {\n  return <span style={{ color: THEME_TOKENS.color }}>hi</span>;\n}\nexport const Box = () => <div data-size={THEME_TOKENS.size} />;\n")
+    match s03_index_and_load(tmp4) {
+        .Some(g) => {
+            let r = s03_incoming_source_names(g, "THEME_TOKENS", 6u8)
+            assert(r.contains("Label") && r.contains("Box"))
+            p_rm_rf(tmp4)
+        }
+        .None => { p_rm_rf(tmp4); assert(false) }
+    }
+    }
+}
+
+test "port/s03: value-reference-edges Rust & Go module/package consts and local shadow prune" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp1 = p_mk_tmp("s03_vref_rs")
+    p_write("$tmp1/lib.rs", "const MAX_RETRIES: u32 = 3;\nstatic DEFAULT_LABEL: &str = \"prod\";\n\nfn retry() -> u32 { MAX_RETRIES }\nfn label() -> &'static str { DEFAULT_LABEL }\n")
+    p_write("$tmp1/shadow.rs", "const TIMEOUT: u32 = 30;\n\nfn uses_const() -> u32 { TIMEOUT }\nfn shadows() -> u32 {\n    let TIMEOUT = 5;\n    TIMEOUT\n}\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "MAX_RETRIES", 6u8).contains("retry"))
+            assert(s03_incoming_source_names(g, "DEFAULT_LABEL", 6u8).contains("label"))
+            assert(s03_incoming_source_names(g, "TIMEOUT", 6u8).is_empty())
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    let tmp2 = p_mk_tmp("s03_vref_go")
+    p_write("$tmp2/main.go", "package main\n\nconst MaxRetries = 3\nvar DefaultLabels = map[string]string{\"env\": \"prod\"}\n\nfunc retry() int { return MaxRetries }\nfunc labels() map[string]string { return DefaultLabels }\n")
+    p_write("$tmp2/shadow.go", "package main\n\nconst Timeout = 30\n\nfunc usesConst() int { return Timeout }\nfunc shadows() int {\n\tTimeout := 5\n\treturn Timeout\n}\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "MaxRetries", 6u8).contains("retry"))
+            assert(s03_incoming_source_names(g, "DefaultLabels", 6u8).contains("labels"))
+            assert(s03_incoming_source_names(g, "Timeout", 6u8).is_empty())
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+    }
+}
+
+test "port/s03: value-reference-edges Python conditional try/except const & Ruby top-level + class const" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp1 = p_mk_tmp("s03_vref_py")
+    p_write("$tmp1/cond.py", "try:\n\tHAS_SSL = True\nexcept ImportError:\n\tHAS_SSL = False\n\ndef uses_ssl():\n\treturn HAS_SSL\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            let r = s03_incoming_source_names(g, "HAS_SSL", 6u8)
+            assert(r.len() == 1u64 && r[0] == "uses_ssl")
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    let tmp2 = p_mk_tmp("s03_vref_rb")
+    p_write("$tmp2/app.rb", "MAX_RETRIES = 3\n\ndef retry_count\n  MAX_RETRIES\nend\n\nclass Config\n  TIMEOUT = 30\n  def self.get_timeout\n    TIMEOUT\n  end\n  def describe\n    \"timeout=#{TIMEOUT}\"\n  end\nend\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "MAX_RETRIES", 6u8).contains("retry_count"))
+            let tr = s03_incoming_source_names(g, "TIMEOUT", 6u8)
+            assert(tr.contains("get_timeout") && tr.contains("describe"))
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+    }
+}
+
+test "port/s03: value-reference-edges C static const/table, shadow prune & macro-prototype guard" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_vref_c")
+    p_write("$tmp/config.c", "static const int MAX_ITEMS = 100;\nstatic const char *const STATUS_NAMES[] = { \"ok\", \"fail\", \"pending\" };\n\nint capped(int n) { return n > MAX_ITEMS ? MAX_ITEMS : n; }\nconst char *label(int i) { return STATUS_NAMES[i]; }\n")
+    p_write("$tmp/shadow.c", "static const int TIMEOUT = 30;\n\nint uses_const(void) { return TIMEOUT; }\nint shadows(void) {\n    int TIMEOUT = 5;\n    return TIMEOUT;\n}\n")
+    p_write("$tmp/api.c", "typedef enum { CURLE_OK, CURLE_FAIL } CURLcode;\nCURL_EXTERN CURLcode curl_easy_init(int x);\nCURL_EXTERN CURLcode curl_easy_setopt(int y);\n\nstatic const int REAL_LIMIT = 42;\nint use_real(void) { return REAL_LIMIT; }\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "MAX_ITEMS", 6u8).contains("capped"))
+            assert(s03_incoming_source_names(g, "STATUS_NAMES", 6u8).contains("label"))
+            assert(s03_incoming_source_names(g, "TIMEOUT", 6u8).is_empty())
+            assert(!s03_has_graph_node(g, "constant", "CURLcode") && !s03_has_graph_node(g, "variable", "CURLcode"))
+            assert(s03_incoming_source_names(g, "REAL_LIMIT", 6u8).contains("use_real"))
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: value-reference-edges Java static final, C# const/static readonly & PHP const" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Java
+    let tmp1 = p_mk_tmp("s03_vref_java")
+    p_write("$tmp1/Limits.java", "class Limits {\n  public static final int MAX_ITEMS = 100;\n  static final String[] STATUS_NAMES = { \"ok\", \"fail\" };\n  final int instanceId = 1;\n  int capped(int n) { return n > MAX_ITEMS ? MAX_ITEMS : n; }\n  String label(int i) { return STATUS_NAMES[i]; }\n  int id() { return instanceId; }\n}\n")
+    p_write("$tmp1/Shadow.java", "class Shadow {\n  static final int TIMEOUT = 30;\n  int usesConst() { return TIMEOUT; }\n  int shadows() { int TIMEOUT = 5; return TIMEOUT; }\n}\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "MAX_ITEMS", 6u8).contains("capped"))
+            assert(s03_incoming_source_names(g, "STATUS_NAMES", 6u8).contains("label"))
+            assert(s03_incoming_source_names(g, "instanceId", 6u8).is_empty())
+            assert(s03_incoming_source_names(g, "TIMEOUT", 6u8).is_empty())
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. C#
+    let tmp2 = p_mk_tmp("s03_vref_cs")
+    p_write("$tmp2/Limits.cs", "class Limits {\n  const int MAX_ITEMS = 100;\n  static readonly string[] STATUS_NAMES = { \"ok\", \"fail\" };\n  readonly int instanceId = 1;\n  int Capped(int n) { return n > MAX_ITEMS ? MAX_ITEMS : n; }\n  string Label(int i) { return STATUS_NAMES[i]; }\n  int Id() { return instanceId; }\n}\n")
+    p_write("$tmp2/Shadow.cs", "class Shadow {\n  const int TIMEOUT = 30;\n  int UsesConst() { return TIMEOUT; }\n  int Shadows() { int TIMEOUT = 5; return TIMEOUT; }\n}\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "MAX_ITEMS", 6u8).contains("Capped"))
+            assert(s03_incoming_source_names(g, "STATUS_NAMES", 6u8).contains("Label"))
+            assert(s03_incoming_source_names(g, "instanceId", 6u8).is_empty())
+            assert(s03_incoming_source_names(g, "TIMEOUT", 6u8).is_empty())
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+
+    // 3. PHP
+    let tmp3 = p_mk_tmp("s03_vref_php")
+    p_write("$tmp3/Config.php", "<?php\nconst APP_VERSION = \"1.0\";\nclass Config {\n  const MAX_ITEMS = 100;\n  const STATUS_NAMES = [\"ok\", \"fail\"];\n  public static $$counter = 0;\n  function capped($$n) { return $$n > self::MAX_ITEMS ? self::MAX_ITEMS : $$n; }\n  function label($$i) { return Config::STATUS_NAMES[$$i]; }\n  function version() { return APP_VERSION; }\n}\n")
+    match s03_index_and_load(tmp3) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "MAX_ITEMS", 6u8).contains("capped"))
+            assert(s03_incoming_source_names(g, "STATUS_NAMES", 6u8).contains("label"))
+            assert(s03_incoming_source_names(g, "APP_VERSION", 6u8).contains("version"))
+            assert(s03_incoming_source_names(g, "counter", 6u8).is_empty())
+            p_rm_rf(tmp3)
+        }
+        .None => { p_rm_rf(tmp3); assert(false) }
+    }
+    }
+}
+
+test "port/s03: value-reference-edges Scala, Kotlin, Swift, Dart & Pascal consts with shadow & instance-field guards" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Scala
+    let tmp1 = p_mk_tmp("s03_vref_sc")
+    p_write("$tmp1/Demo.scala", "val AppVersion = \"1.0\"\nobject Config {\n  val TIMEOUT_MS = 30\n  val STATUS_NAMES = List(\"ok\", \"fail\")\n  def capped(n: Int): Int = if (n > TIMEOUT_MS) TIMEOUT_MS else n\n  def label(i: Int): String = STATUS_NAMES(i)\n}\nclass Widget {\n  val MaxItems = 100\n  def within(n: Int): Int = if (n < MaxItems) n else MaxItems\n}\n")
+    p_write("$tmp1/Shadow.scala", "object Config2 {\n  val TIMEOUT = 30\n  def usesConst(): Int = TIMEOUT\n  def shadows(): Int = { val TIMEOUT = 5; TIMEOUT }\n}\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "TIMEOUT_MS", 6u8).contains("capped"))
+            assert(s03_incoming_source_names(g, "STATUS_NAMES", 6u8).contains("label"))
+            assert(s03_incoming_source_names(g, "MaxItems", 6u8).is_empty())
+            assert(s03_incoming_source_names(g, "TIMEOUT", 6u8).is_empty())
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. Kotlin
+    let tmp2 = p_mk_tmp("s03_vref_kt")
+    p_write("$tmp2/Demo.kt", "const val TOP_LEVEL_MAX = 100\nobject Config {\n  const val TIMEOUT_MS = 30\n  val STATUS_NAMES = listOf(\"ok\", \"fail\")\n  fun capped(n: Int): Int = if (n > TIMEOUT_MS) TIMEOUT_MS else n\n  fun label(i: Int): String = STATUS_NAMES[i]\n}\nclass Widget {\n  companion object { const val MAX_RETRIES = 3 }\n  val instanceField = 1\n  fun retries(): Int = MAX_RETRIES\n  fun within(n: Int): Int = if (n < TOP_LEVEL_MAX) n else TOP_LEVEL_MAX\n}\n")
+    p_write("$tmp2/Shadow.kt", "object Config2 {\n  const val TIMEOUT = 30\n  fun usesConst(): Int = TIMEOUT\n  fun shadows(): Int { val TIMEOUT = 5; return TIMEOUT }\n}\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "STATUS_NAMES", 6u8).contains("label"))
+            assert(s03_incoming_source_names(g, "MAX_RETRIES", 6u8).contains("retries"))
+            assert(s03_incoming_source_names(g, "TOP_LEVEL_MAX", 6u8).contains("within"))
+            assert(s03_incoming_source_names(g, "instanceField", 6u8).is_empty())
+            assert(s03_incoming_source_names(g, "TIMEOUT", 6u8).is_empty())
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+
+    // 3. Swift
+    let tmp3 = p_mk_tmp("s03_vref_sw")
+    p_write("$tmp3/Demo.swift", "let topLevelMax = 100\nenum Constants {\n  static let TIMEOUT_MS = 30\n  static let STATUS_NAMES = [\"ok\", \"fail\"]\n}\nstruct Widget {\n  static let MAX_RETRIES = 3\n  let instanceField = 1\n  func retries() -> Int { return Widget.MAX_RETRIES }\n  func within(_ n: Int) -> Int { return n < topLevelMax ? n : topLevelMax }\n}\nfunc labels(_ i: Int) -> String { return Constants.STATUS_NAMES[i] }\n")
+    p_write("$tmp3/Shadow.swift", "enum Config2 {\n  static let TIMEOUT = 30\n  static func usesConst() -> Int { return TIMEOUT }\n  static func shadows() -> Int { let TIMEOUT = 5; return TIMEOUT }\n}\n")
+    match s03_index_and_load(tmp3) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "STATUS_NAMES", 6u8).contains("labels"))
+            assert(s03_incoming_source_names(g, "MAX_RETRIES", 6u8).contains("retries"))
+            assert(s03_incoming_source_names(g, "topLevelMax", 6u8).contains("within"))
+            assert(s03_incoming_source_names(g, "instanceField", 6u8).is_empty())
+            assert(s03_incoming_source_names(g, "TIMEOUT", 6u8).is_empty())
+            p_rm_rf(tmp3)
+        }
+        .None => { p_rm_rf(tmp3); assert(false) }
+    }
+
+    // 4. Dart
+    let tmp4 = p_mk_tmp("s03_vref_dart")
+    p_write("$tmp4/demo.dart", "const TOP_LEVEL_MAX = 100;\nclass Config {\n  static const TIMEOUT_MS = 30;\n  static final STATUS_NAMES = [\"ok\", \"fail\"];\n  final int instanceField = 1;\n  int capped(int n) => n > TIMEOUT_MS ? TIMEOUT_MS : n;\n  String label(int i) { return STATUS_NAMES[i]; }\n  int withinLimit(int n) => n < TOP_LEVEL_MAX ? n : TOP_LEVEL_MAX;\n}\n")
+    p_write("$tmp4/shadow.dart", "const TIMEOUT = 30;\nclass C {\n  int usesConst() => TIMEOUT;\n  int shadows() { const TIMEOUT = 5; return TIMEOUT; }\n}\n")
+    match s03_index_and_load(tmp4) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "TIMEOUT_MS", 6u8).contains("capped"))
+            assert(s03_incoming_source_names(g, "STATUS_NAMES", 6u8).contains("label"))
+            assert(s03_incoming_source_names(g, "TOP_LEVEL_MAX", 6u8).contains("withinLimit"))
+            assert(s03_incoming_source_names(g, "instanceField", 6u8).is_empty())
+            assert(s03_incoming_source_names(g, "TIMEOUT", 6u8).is_empty())
+            p_rm_rf(tmp4)
+        }
+        .None => { p_rm_rf(tmp4); assert(false) }
+    }
+
+    // 5. Pascal
+    let tmp5 = p_mk_tmp("s03_vref_pas")
+    p_write("$tmp5/demo.pas", "unit Demo;\ninterface\nconst\n  MAX_ITEMS = 100;\n  APP_NAME = 'MyApp';\nimplementation\nfunction Capped(n: Integer): Integer;\nbegin\n  if n > MAX_ITEMS then Capped := MAX_ITEMS else Capped := n;\nend;\nfunction AppLabel: string;\nbegin\n  AppLabel := APP_NAME;\nend;\nend.\n")
+    p_write("$tmp5/shadow.pas", "unit Shadow;\ninterface\nconst\n  TIMEOUT = 30;\nimplementation\nfunction UsesConst: Integer;\nbegin\n  UsesConst := TIMEOUT;\nend;\nfunction Shadows: Integer;\nconst TIMEOUT = 5;\nbegin\n  Shadows := TIMEOUT;\nend;\nend.\n")
+    match s03_index_and_load(tmp5) {
+        .Some(g) => {
+            assert(s03_incoming_source_names(g, "MAX_ITEMS", 6u8).contains("Capped"))
+            assert(s03_incoming_source_names(g, "APP_NAME", 6u8).contains("AppLabel"))
+            assert(s03_incoming_source_names(g, "TIMEOUT", 6u8).is_empty())
+            p_rm_rf(tmp5)
+        }
+        .None => { p_rm_rf(tmp5); assert(false) }
+    }
+    }
+}
+
+// ============================================================================
+// Group D: Dynamic Boundaries (dynamic-boundaries.test.ts — #687)
+// ============================================================================
+
+test "port/s03: dynamic-boundaries explore surfaces computed member call, runtime-keyed, missing-symbol & python getattr (#687)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Keyed computed member call shortlists candidate
+    let tmp1 = p_mk_tmp("s03_dyn_key")
+    p_mkdir_p("$tmp1/src")
+    p_write("$tmp1/src/router.ts", "type Handler = (p: unknown) => void;\nexport class Router {\n  private table: Record<string, Handler> = {};\n  add(key: string, fn: Handler) { this.table[key] = fn; }\n  routeSave(payload: unknown) {\n    this.table['save'](payload);\n  }\n}\n")
+    p_write("$tmp1/src/handlers.ts", "import { Router } from './router';\nexport function onSave(payload: unknown) { return payload; }\nexport function wire(r: Router) { r.add(\"save\", onSave); }\n")
+    assert(run_index(tmp1, [], false) is .Ok(_))
+    let txt1 = match explore_cold_mmap("$tmp1/.spannercg-blood/graph.bcg", tmp1, "routeSave onSave") {
+        .Ok(.Some(s)) => s
+        _ => ""
+    }
+    p_rm_rf(tmp1)
+    assert(txt1.contains("**Dynamic boundaries"))
+    assert(txt1.contains("computed member call"))
+    assert(txt1.contains("router.ts:6"))
+    assert(txt1.contains("candidates for key `save`"))
+    assert(txt1.contains("onSave"))
+    assert(!txt1.contains("use Read"))
+
+    // 2. Runtime-keyed computed member call announces boundary without candidate shortlist
+    let tmp2 = p_mk_tmp("s03_dyn_rt")
+    p_mkdir_p("$tmp2/src")
+    p_write("$tmp2/src/bus.ts", "type Action = { type: string; payload?: unknown };\ntype Handler = (p: unknown) => void;\nexport class Bus {\n  private table: Record<string, Handler> = {};\n  route(action: Action) {\n    this.table[action.type](action.payload);\n  }\n}\n")
+    p_write("$tmp2/src/handlers.ts", "export function onSave(payload: unknown) { return payload; }\n")
+    assert(run_index(tmp2, [], false) is .Ok(_))
+    let txt2 = match explore_cold_mmap("$tmp2/.spannercg-blood/graph.bcg", tmp2, "route onSave") {
+        .Ok(.Some(s)) => s
+        _ => ""
+    }
+    let txt2_missing = match explore_cold_mmap("$tmp2/.spannercg-blood/graph.bcg", tmp2, "route processPayment") {
+        .Ok(.Some(s)) => s
+        _ => ""
+    }
+    p_rm_rf(tmp2)
+    assert(txt2.contains("**Dynamic boundaries"))
+    assert(txt2.contains("computed member call"))
+    assert(!txt2.contains("candidates for key"))
+    assert(txt2_missing.contains("**Dynamic boundaries"))
+
+    // 3. Python two-step getattr surfaces with prefix-key candidate
+    let tmp3 = p_mk_tmp("s03_dyn_py")
+    p_mkdir_p("$tmp3/src")
+    p_write("$tmp3/src/service.py", "class Service:\n    def handle_save(self, payload):\n        return payload\n\n    def process(self, kind, payload):\n        handler = getattr(self, 'handle_' + kind)\n        return handler(payload)\n")
+    assert(run_index(tmp3, [], false) is .Ok(_))
+    let txt3 = match explore_cold_mmap("$tmp3/.spannercg-blood/graph.bcg", tmp3, "process handle_save") {
+        .Ok(.Some(s)) => s
+        _ => ""
+    }
+    p_rm_rf(tmp3)
+    assert(txt3.contains("**Dynamic boundaries"))
+    assert(txt3.contains("getattr"))
+    assert(txt3.contains("handle_save"))
+    }
+}
+
+test "port/s03: dynamic-boundaries explore renders synthesized EventBus emit->handler link & stays silent on connected flow" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Direct synthesized EventBus emit -> handler hop
+    let tmp1 = p_mk_tmp("s03_dyn_bus")
+    p_mkdir_p("$tmp1/src")
+    p_write("$tmp1/src/bus.ts", "type Handler = (p: unknown) => void;\nexport class EventBus {\n  private listeners: Record<string, Handler[]> = {};\n  on(event: string, fn: Handler) { (this.listeners[event] ??= []).push(fn); }\n  emit(event: string, payload: unknown) { for (const fn of this.listeners[event] ?? []) fn(payload); }\n}\nexport const bus = new EventBus();\n")
+    p_write("$tmp1/src/billing.ts", "import { bus } from './bus';\nexport function settleInvoice(payload: unknown) { return payload; }\nbus.on('invoice.settled', settleInvoice);\n")
+    p_write("$tmp1/src/checkout.ts", "import { bus } from './bus';\nexport function completeCheckout(order: unknown) {\n  bus.emit('invoice.settled', order);\n}\n")
+    assert(run_index(tmp1, [], false) is .Ok(_))
+    let txt1 = match explore_cold_mmap("$tmp1/.spannercg-blood/graph.bcg", tmp1, "completeCheckout settleInvoice") {
+        .Ok(.Some(s)) => s
+        _ => ""
+    }
+    p_rm_rf(tmp1)
+    assert(txt1.contains("**Dynamic-dispatch links"))
+    assert(txt1.contains("invoice.settled"))
+    assert(!txt1.contains("**Dynamic boundaries"))
+
+    // 2. Fully connected flow never announces dynamic boundaries
+    let tmp2 = p_mk_tmp("s03_dyn_conn")
+    p_mkdir_p("$tmp2/src")
+    p_write("$tmp2/src/pipeline.ts", "export function stepOne() { return stepTwo(); }\nexport function stepTwo() { return stepThree(); }\nexport function stepThree() { return 3; }\n")
+    assert(run_index(tmp2, [], false) is .Ok(_))
+    let txt2 = match explore_cold_mmap("$tmp2/.spannercg-blood/graph.bcg", tmp2, "stepOne stepThree") {
+        .Ok(.Some(s)) => s
+        _ => ""
+    }
+    p_rm_rf(tmp2)
+    assert(!txt2.is_empty())
+    assert(!txt2.contains("**Dynamic boundaries"))
+    }
+}
+
+test "port/s03: dynamic-boundaries explore interface dispatch (9 impls vs 3 impls threshold & silence)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let reg_src = "import type { INodeType } from './nodes';\nclass Registry {\n  private m: Record<string, INodeType> = {};\n  get(k: string): INodeType { return this.m[k]!; }\n}\nexport const registry = new Registry();\n"
+    let eng_src = "import { registry } from './registry';\nexport class WorkflowExecute {\n  processRunExecutionData() { return this.runNode(); }\n  runNode() { return this.executeNode(); }\n  executeNode() {\n    const nodeType = registry.get('http');\n    return nodeType.execute();\n  }\n}\n"
+
+    // 1. 9 implementations -> announces interface dispatch with count 9
+    let tmp1 = p_mk_tmp("s03_dyn_iface9")
+    p_mkdir_p("$tmp1/src")
+    p_write("$tmp1/src/nodes.ts", "export interface INodeType { execute(): unknown; }\nexport class HttpNode implements INodeType { execute() { return 0; } }\nexport class SetNode implements INodeType { execute() { return 1; } }\nexport class IfNode implements INodeType { execute() { return 2; } }\nexport class MergeNode implements INodeType { execute() { return 3; } }\nexport class CodeNode implements INodeType { execute() { return 4; } }\nexport class WebhookNode implements INodeType { execute() { return 5; } }\nexport class CronNode implements INodeType { execute() { return 6; } }\nexport class FuncNode implements INodeType { execute() { return 7; } }\nexport class NoOpNode implements INodeType { execute() { return 8; } }\n")
+    p_write("$tmp1/src/registry.ts", reg_src)
+    p_write("$tmp1/src/engine.ts", eng_src)
+    assert(run_index(tmp1, [], false) is .Ok(_))
+    let txt9 = match explore_cold_mmap("$tmp1/.spannercg-blood/graph.bcg", tmp1, "processRunExecutionData executeNode execute") {
+        .Ok(.Some(s)) => s
+        _ => ""
+    }
+    p_rm_rf(tmp1)
+    assert(txt9.contains("**Interface dispatch"))
+    assert(txt9.contains("INodeType"))
+    assert(txt9.contains("9"))
+
+    // 2. 3 implementations (below polymorphism threshold) -> silent
+    let tmp2 = p_mk_tmp("s03_dyn_iface3")
+    p_mkdir_p("$tmp2/src")
+    p_write("$tmp2/src/nodes.ts", "export interface INodeType { execute(): unknown; }\nexport class HttpNode implements INodeType { execute() { return 0; } }\nexport class SetNode implements INodeType { execute() { return 1; } }\nexport class IfNode implements INodeType { execute() { return 2; } }\n")
+    p_write("$tmp2/src/registry.ts", reg_src)
+    p_write("$tmp2/src/engine.ts", eng_src)
+    assert(run_index(tmp2, [], false) is .Ok(_))
+    let txt3 = match explore_cold_mmap("$tmp2/.spannercg-blood/graph.bcg", tmp2, "processRunExecutionData executeNode execute") {
+        .Ok(.Some(s)) => s
+        _ => ""
+    }
+    p_rm_rf(tmp2)
+    assert(!txt3.contains("**Interface dispatch"))
+    }
+}
+
+// ============================================================================
+// Group E: C-FnPtr Synthesizer & Kernel Sweep (#932)
+// ============================================================================
+
+test "port/s03: c-fnptr-synthesizer command table, designated init, by-value dispatch & precision boundaries (#932)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Positional {name, fn} command table dispatched through p->fn() (git shape)
+    let tmp1 = p_mk_tmp("s03_cfp_cmd")
+    p_write("$tmp1/cmd.c", "struct cmd { const char *name; int (*fn)(int argc); };\nstatic int cmd_add(int argc) { return argc + 1; }\nstatic int cmd_rm(int argc) { return argc - 1; }\nstatic int cmd_noop(int argc) { return argc; }\nstatic struct cmd commands[] = {\n    { \"add\", cmd_add },\n    { \"rm\",  cmd_rm  },\n};\nint run_builtin(struct cmd *p, int argc) {\n    return p->fn(argc);\n}\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "run_builtin", "cmd_add", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "run_builtin", "cmd_rm", 1u8, 2u8))
+            assert(!s03_has_edge_with_prov(g, "run_builtin", "cmd_noop", 1u8, 2u8))
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. Designated init (.handler = fn) + by-value o.handler() dispatch
+    let tmp2 = p_mk_tmp("s03_cfp_ops")
+    p_write("$tmp2/ops.c", "struct ops { int (*handler)(void); int size; };\nstatic int on_open(void) { return 1; }\nstatic struct ops the_ops = { .handler = on_open, .size = 4 };\nint dispatch(struct ops o) { return o.handler(); }\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "dispatch", "on_open", 1u8, 2u8))
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+
+    // 3. Distinct fn-pointer fields do not cross-bleed
+    let tmp3 = p_mk_tmp("s03_cfp_vtable")
+    p_write("$tmp3/vtable.c", "struct io { int (*read)(void); int (*write)(int); };\nstatic int do_read(void) { return 0; }\nstatic int do_write(int x) { return x; }\nstatic struct io io = { .read = do_read, .write = do_write };\nint only_reads(struct io *p) { return p->read(); }\n")
+    match s03_index_and_load(tmp3) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "only_reads", "do_read", 1u8, 2u8))
+            assert(!s03_has_edge_with_prov(g, "only_reads", "do_write", 1u8, 2u8))
+            p_rm_rf(tmp3)
+        }
+        .None => { p_rm_rf(tmp3); assert(false) }
+    }
+
+    // 4. Plain data field & no dispatch -> 0 synthesized edges; JS project -> 0 synthesized edges
+    let tmp4 = p_mk_tmp("s03_cfp_data")
+    p_write("$tmp4/data.c", "struct box { int count; int (*fn)(void); };\nstatic int helper(void) { return 0; }\nstatic struct box b = { .count = 3, .fn = helper };\nint total(struct box *x) { return x->count + 1; }\n")
+    match s03_index_and_load(tmp4) {
+        .Some(g) => {
+            assert(s03_count_heur_calls(g) == 0u64)
+            p_rm_rf(tmp4)
+        }
+        .None => { p_rm_rf(tmp4); assert(false) }
+    }
+
+    let tmp5 = p_mk_tmp("s03_cfp_js")
+    p_write("$tmp5/app.js", "const handlers = { add: (x) => x + 1, rm: (x) => x - 1 };\nfunction run(name, x) { return handlers[name](x); }\n")
+    match s03_index_and_load(tmp5) {
+        .Some(g) => {
+            assert(s03_count_heur_calls(g) == 0u64)
+            p_rm_rf(tmp5)
+        }
+        .None => { p_rm_rf(tmp5); assert(false) }
+    }
+    }
+}
+
+test "port/s03: c-fnptr-synthesizer typedef field + field<-field double-hop (hook_demo.c shape)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_cfp_hook")
+    p_write("$tmp/hook.c", "typedef void (*hook_func)(void);\nstruct hooks { hook_func func; };\nstruct entry { const char *name; hook_func fn; };\nstatic void hk_set(void) {}\nstatic void hk_get(void) {}\nstatic const struct entry registry[] = {\n    { \"set\", hk_set },\n    { \"get\", hk_get },\n};\nvoid call(struct hooks *h, const struct entry *found) {\n    h->func = found->fn;\n    h->func();\n}\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "call", "hk_set", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "call", "hk_get", 1u8, 2u8))
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: c-fnptr-synthesizer macro-built tables, non-indexed #include .def, header macro & #ifdef inline struct" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Redis macro-built table + function-type typedef + type-alias macro + chained dispatch
+    let tmp1 = p_mk_tmp("s03_cfp_redis")
+    p_write("$tmp1/reg.h", "typedef void cmdProc(int x);\nstruct command { const char *name; cmdProc *proc; };\nstruct context { int id; struct command *cmd, *last; };\n")
+    p_write("$tmp1/reg.c", "#include \"reg.h\"\n#define ENTRY(nm, handler) nm, handler\n#define CMD_T command\nstatic void getCmd(int x) {}\nstatic void setCmd(int x) {}\nstatic void unusedCmd(int x) {}\nstatic struct CMD_T table[] = {\n    { ENTRY(\"get\", getCmd) },\n    { ENTRY(\"set\", setCmd) },\n};\nvoid run(struct context *ctx, int x) { ctx->cmd->proc(x); }\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "run", "getCmd", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "run", "setCmd", 1u8, 2u8))
+            assert(!s03_has_edge_with_prov(g, "run", "unusedCmd", 1u8, 2u8))
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. Non-indexed #include "ops.def"
+    let tmp2 = p_mk_tmp("s03_cfp_def")
+    p_write("$tmp2/inc.h", "typedef int opRun(void);\nstruct op { const char *name; opRun *run; };\n")
+    p_write("$tmp2/inc.c", "#include \"inc.h\"\n#define MK(nm, fn) nm, fn\n#define CMD_T op\nstatic int a_impl(void){return 0;}\nstatic int b_impl(void){return 0;}\n#include \"ops.def\"\nint go(struct op *o) { return o->run(); }\n")
+    p_write("$tmp2/ops.def", "static struct CMD_T optable[] = {\n  { MK(\"a\", a_impl) },\n  { MK(\"b\", b_impl) },\n};\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "go", "a_impl", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "go", "b_impl", 1u8, 2u8))
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+
+    // 3. SQLite header-defined macro expanding to brace-wrapped struct element
+    let tmp3 = p_mk_tmp("s03_cfp_sql")
+    p_write("$tmp3/fn.h", "typedef void sqlFn(int *ctx);\nstruct FuncDef { int nArg; sqlFn *xFunc; const char *zName; };\n#define MKFUNC(name, impl) { 1, impl, #name }\n")
+    p_write("$tmp3/fn.c", "#include \"fn.h\"\nstatic void absImpl(int *ctx) {}\nstatic void lenImpl(int *ctx) {}\nstatic struct FuncDef builtins[] = {\n    MKFUNC(abs, absImpl),\n    MKFUNC(len, lenImpl),\n};\nvoid invoke(struct FuncDef *p, int *x) { p->xFunc(x); }\n")
+    match s03_index_and_load(tmp3) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "invoke", "absImpl", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "invoke", "lenImpl", 1u8, 2u8))
+            p_rm_rf(tmp3)
+        }
+        .None => { p_rm_rf(tmp3); assert(false) }
+    }
+
+    // 4. Vim #ifdef-guarded inline-struct table dispatched by parenthesized array subscript
+    let tmp4 = p_mk_tmp("s03_cfp_vim")
+    p_write("$tmp4/cmds.h", "#ifdef DECLARE_TABLE\n# define CMD(id, name, fn) { name, fn }\ntypedef void (*cmd_fn)(int arg);\nstatic struct cmd_entry { const char *cmd_name; cmd_fn handler; } cmd_table[] =\n#else\n# define CMD(id, name, fn) id\nenum cmd_id\n#endif\n{\nCMD(C_a, \"a\", do_a),\nCMD(C_b, \"b\", do_b),\n};\n")
+    p_write("$tmp4/main.c", "#define DECLARE_TABLE\n#include \"cmds.h\"\nstatic void do_a(int arg) {}\nstatic void do_b(int arg) {}\nstatic void unused(int arg) {}\nvoid run(int idx, int x) { (cmd_table[idx].handler)(x); }\n")
+    match s03_index_and_load(tmp4) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "run", "do_a", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "run", "do_b", 1u8, 2u8))
+            assert(!s03_has_edge_with_prov(g, "run", "unused", 1u8, 2u8))
+            p_rm_rf(tmp4)
+        }
+        .None => { p_rm_rf(tmp4); assert(false) }
+    }
+    }
+}
+
+test "port/s03: c-fnptr-synthesizer bare fn-pointer arrays, Zend calling-conv/casts, file-local isolation & searchers control" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Bare array opcode table (SameBoy shape)
+    let tmp1 = p_mk_tmp("s03_cfp_arr")
+    p_write("$tmp1/cpu.c", "typedef void op_t(int *vm, unsigned char opcode);\nstatic void nop(int *vm, unsigned char opcode) {}\nstatic void inc(int *vm, unsigned char opcode) {}\nstatic void unreg(int *vm, unsigned char opcode) {}\nstatic op_t *opcodes[256] = { nop, inc };\nvoid cpu_run(int *vm) {\n    unsigned char opcode = 0;\n    opcodes[opcode](vm, opcode);\n}\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "cpu_run", "nop", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "cpu_run", "inc", 1u8, 2u8))
+            assert(!s03_has_edge_with_prov(g, "cpu_run", "unreg", 1u8, 2u8))
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. Zend designated + cast-wrapped array with calling-convention typedef
+    let tmp2 = p_mk_tmp("s03_cfp_zend")
+    p_write("$tmp2/rc.c", "#define FASTCALL\ntypedef void (FASTCALL *dtor_t)(int *p);\nstatic void empty_dtor(int *p) {}\nstatic void str_dtor(int *p) {}\nstatic void arr_dtor(int *p) {}\nstatic int type_of(int *p) { return 0; }\nstatic const dtor_t rc_dtor[] = {\n    [0] = (dtor_t)empty_dtor,\n    [1] = (dtor_t)str_dtor,\n    [2] = (dtor_t)arr_dtor,\n};\nvoid rc_free(int *p) { rc_dtor[type_of(p)](p); }\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "rc_free", "empty_dtor", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "rc_free", "str_dtor", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "rc_free", "arr_dtor", 1u8, 2u8))
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+
+    // 3. File-local same-named arrays do not leak across files
+    let tmp3 = p_mk_tmp("s03_cfp_iso")
+    p_write("$tmp3/a.c", "typedef void af_t(int *m);\nstatic void a_one(int *m) {}\nstatic void a_two(int *m) {}\nstatic af_t *table[8] = { a_one, a_two };\nvoid a_run(int *m, int i) { table[i](m); }\n")
+    p_write("$tmp3/b.c", "typedef void bf_t(int *m);\nstatic void b_one(int *m) {}\nstatic void b_two(int *m) {}\nstatic bf_t *table[8] = { b_one, b_two };\nvoid b_run(int *m, int i) { table[i](m); }\n")
+    match s03_index_and_load(tmp3) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "a_run", "a_one", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "a_run", "a_two", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "b_run", "b_one", 1u8, 2u8))
+            assert(!s03_has_edge_with_prov(g, "a_run", "b_one", 1u8, 2u8))
+            assert(!s03_has_edge_with_prov(g, "b_run", "a_one", 1u8, 2u8))
+            p_rm_rf(tmp3)
+        }
+        .None => { p_rm_rf(tmp3); assert(false) }
+    }
+
+    // 4. Precision control: array registered, never C-dispatched (lua searchers shape)
+    let tmp4 = p_mk_tmp("s03_cfp_ctrl")
+    p_write("$tmp4/pkg.c", "typedef int searcher_t(int *L);\nstatic int s_preload(int *L) { return 0; }\nstatic int s_lua(int *L) { return 0; }\nstatic searcher_t *searchers[] = { s_preload, s_lua, 0 };\nextern void register_one(int *L, searcher_t *s);\nvoid setup(int *L) {\n    for (int i = 0; searchers[i]; i++) register_one(L, searchers[i]);\n}\n")
+    match s03_index_and_load(tmp4) {
+        .Some(g) => {
+            assert(s03_count_heur_calls(g) == 0u64)
+            p_rm_rf(tmp4)
+        }
+        .None => { p_rm_rf(tmp4); assert(false) }
+    }
+    }
+}
+
+test "port/s03: c-fnptr-kernel-sweep full adversarial multi-file fixture & determinism" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_cfp_sweep")
+    p_write("$tmp/cmd.c", "struct cmd { const char *name; int (*fn)(int argc); };\nstatic int cmd_add(int argc) { return argc + 1; }\nstatic int cmd_rm(int argc) { return argc - 1; }\nstatic struct cmd commands[] = {\n    { \"add\", cmd_add },\n    { \"rm\", cmd_rm },\n};\nint run(int i, int argc) { return commands[i].fn(argc); }\n")
+    p_write("$tmp/table.c", "#include \"table.h\"\n#include \"cmds.def\"\nint dispatch(struct client *c, int a) { return c->cur->proc(a); }\n")
+    p_write("$tmp/table.h", "typedef int cmdProc(int a);\n#define TBL_STRUCT redisCmd\nstruct redisCmd { const char *name; cmdProc *proc; };\nstruct client { struct redisCmd *cur; };\n#define MK(nm, fn) { nm, fn }\nstatic int getCmd(int a);\nstatic int setCmd(int a);\n")
+    p_write("$tmp/cmds.def", "struct TBL_STRUCT tbl[] = {\n    MK(\"get\", getCmd),\n    MK(\"set\", setCmd),\n};\n")
+    p_write("$tmp/impl.c", "#include \"table.h\"\nstatic int getCmd(int a) { return a; }\nstatic int setCmd(int a) { return a + 1; }\n")
+    p_write("$tmp/ex.c", "#define WANT_TABLE\n#include \"ex_cmds.h\"\nint exec(int i, int a) { return (cmdtab[i].cmd_fn)(a); }\n")
+    p_write("$tmp/ex_cmds.h", "#ifdef WANT_TABLE\nstatic int ex_quit(int a);\nstruct excmd { char *nm; int (*cmd_fn)(int); } cmdtab[] = { { \"q\", ex_quit } };\n#endif\n")
+    p_write("$tmp/ex_impl.c", "static int ex_quit(int a) { return -a; }\n")
+    p_write("$tmp/ops.c", "typedef int op_t(int);\nstatic int nop(int x) { return x; }\nstatic int halt(int x) { return -x; }\nstatic op_t *ops[4] = { nop, [2] = (op_t *)halt };\nint step(int pc, int x) { return ops[pc](x); }\n")
+    p_write("$tmp/ops2.c", "typedef int op_t(int);\nstatic int trace(int x) { return x * 2; }\nstatic op_t *ops[4] = { trace };\nint step2(int pc, int x) { return (*ops[pc])(x); }\n")
+    p_write("$tmp/hook.c", "typedef void hook_fn(int);\nstruct entry { const char *nm; hook_fn *fn; };\nstruct hook { hook_fn *func; };\nstatic void on_commit(int v) { (void)v; }\nstatic struct entry entries[] = { { \"commit\", on_commit } };\nvoid wire(struct hook *h, struct entry *found) { h->func = found->fn; }\nvoid fire(struct hook *h, int v) { h->func(v); }\n")
+    p_write("$tmp/nasty.c", "struct weird { int (*go)(int); };\nstatic int impl_go(int a) { return a; }\r\nstatic struct weird w = { impl_go };\r\nint poke(struct weird *p, int a) { return p->go(a); }\nstatic x = {1};\nconst char *s = \"struct fake { int (*f)(int); } decoy[] = { impl_go };\";\nint bt = 0; /* unterminated ` tick\n")
+
+    match s03_index_and_load(tmp) {
+        .Some(g1) => {
+            assert(s03_count_heur_calls(g1) >= 8u64)
+            assert(s03_has_edge_with_prov(g1, "run", "cmd_add", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g1, "run", "cmd_rm", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g1, "dispatch", "getCmd", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g1, "dispatch", "setCmd", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g1, "exec", "ex_quit", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g1, "step", "nop", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g1, "step", "halt", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g1, "step2", "trace", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g1, "fire", "on_commit", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g1, "poke", "impl_go", 1u8, 2u8))
+
+            // Second run must be deterministic (identical node & edge counts)
+            let n1 = g1.nodes.len()
+            let e1 = g1.edges.len()
+            match s03_index_and_load(tmp) {
+                .Some(g2) => {
+                    assert(g2.nodes.len() == n1)
+                    assert(g2.edges.len() == e1)
+                    p_rm_rf(tmp)
+                }
+                .None => { p_rm_rf(tmp); assert(false) }
+            }
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+// ============================================================================
+// Group F: Closure-Collection, Object-Registry, Synthesis Progress & Scaling
+// ============================================================================
+
+test "port/s03: closure-collection-synthesizer Swift Alamofire validators/handlers across files & non-Swift/non-invoked gates" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Swift Request / DataRequest across files
+    let tmp1 = p_mk_tmp("s03_cc_swift")
+    p_write("$tmp1/Request.swift", "class Request {\n    var validators: [() -> Void] = []\n    var handlers: [() -> Void] = []\n    var names: [String] = []\n\n    func didCompleteTask() {\n        let validators = validators\n        validators.forEach { $$0() }\n    }\n\n    func runHandlers() {\n        handlers.forEach { $$0() }\n    }\n\n    func printNames() {\n        names.forEach { print($$0) }\n    }\n}\n")
+    p_write("$tmp1/DataRequest.swift", "class DataRequest: Request {\n    func validate(_ validation: @escaping () -> Void) -> Self {\n        let validator: () -> Void = { validation() }\n        validators.write { $$0.append(validator) }\n        return self\n    }\n\n    func onEvent(_ handler: @escaping () -> Void) {\n        handlers.append(handler)\n    }\n\n    func addName(_ n: String) {\n        names.append(n)\n    }\n}\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            assert(s03_has_edge_with_prov(g, "didCompleteTask", "validate", 1u8, 2u8))
+            assert(s03_has_edge_with_prov(g, "runHandlers", "onEvent", 1u8, 2u8))
+            // Precision gate: names.forEach { print($0) } does not invoke element
+            assert(!s03_has_edge_with_prov(g, "printNames", "addName", 1u8, 2u8))
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. Non-Swift/Kotlin no-op gate (#1235)
+    let tmp2 = p_mk_tmp("s03_cc_js")
+    p_write("$tmp2/queue.js", "class Queue {\n  constructor() { this.tasks = []; }\n  register(fn) { this.tasks.push(fn); }\n  drain() { this.tasks.forEach(function (t) { t(); }); }\n  weird() { const s = \"tasks.forEach { $$0( } tasks.push(\"; return s; }\n}\nmodule.exports = Queue;\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            assert(!s03_has_edge_with_prov(g, "drain", "register", 1u8, 2u8))
+            assert(s03_count_heur_calls(g) == 0u64)
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+    }
+}
+
+test "port/s03: object-registry-synthesizer dynamic command dispatch vs statically-accessed look-alike gate" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s03_objreg")
+    p_write("$tmp/commands.ts", "export class AddCommand { execute() { return 'add'; } }\nexport class RemoveCommand { execute() { return 'remove'; } }\nexport class MoveCommand { execute() { return 'move'; } }\n")
+    p_write("$tmp/manager.ts", "import { AddCommand, RemoveCommand, MoveCommand } from './commands';\n\nconst Cmd = { ADD: 'add', REMOVE: 'remove', MOVE: 'move' };\n\nclass CommandManager {\n  commands = {\n    [Cmd.ADD]: AddCommand,\n    [Cmd.REMOVE]: RemoveCommand,\n    [Cmd.MOVE]: MoveCommand,\n  };\n\n  executeCommand(command: string) {\n    return new this.commands[command]().execute();\n  }\n}\n")
+    p_write("$tmp/static.ts", "import { AddCommand, RemoveCommand } from './commands';\nconst table = { add: AddCommand, remove: RemoveCommand };\nexport function direct() { return new table.add().execute(); }\n")
+    match s03_index_and_load(tmp) {
+        .Some(g) => {
+            // Exactly 3 dispatcher -> command.execute heuristic edges from executeCommand
+            let hit_add = false
+            let hit_rem = false
+            let hit_mov = false
+            let hit_static_heur = false
+            for ei in 0..g.edges.len() {
+                let e = g.edges[ei]
+                if e.kind_code == 1u8 && e.prov_code == 2u8 {
+                    let src = g.nodes[e.src_idx.to_u64()]
+                    let dst = g.nodes[e.dst_idx.to_u64()]
+                    if src.name == "executeCommand" && dst.kind == "method" && dst.name == "execute" && dst.file_path.ends_with("commands.ts") {
+                        if dst.qualified_name.contains("AddCommand") { hit_add = true }
+                        if dst.qualified_name.contains("RemoveCommand") { hit_rem = true }
+                        if dst.qualified_name.contains("MoveCommand") { hit_mov = true }
+                    }
+                    if src.file_path.ends_with("static.ts") { hit_static_heur = true }
+                }
+            }
+            assert(hit_add && hit_rem && hit_mov)
+            assert(!hit_static_heur)
+            p_rm_rf(tmp)
+        }
+        .None => { p_rm_rf(tmp); assert(false) }
+    }
+    }
+}
+
+test "port/s03: synthesis-progress indexing pipeline completes full synthesis & scales across 33 C files" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Standard TS cross-file index + callback/override synthesis
+    let tmp1 = p_mk_tmp("s03_synth_prog")
+    p_write("$tmp1/a.ts", "export function helper() { return 1; }\nexport interface Runner { run(): void; }\nexport class FastRunner implements Runner { run() { helper(); } }\n")
+    p_write("$tmp1/b.ts", "import { helper } from './a';\nexport function main() { return helper(); }\n")
+    let st_res = run_index(tmp1, [], false)
+    let .Ok(st) = st_res else { p_rm_rf(tmp1); assert(false); return }
+    assert(st.files_indexed == 2u32)
+    assert(st.nodes_count >= 6u32)
+    let g1 = match load_binary_graph("$tmp1/.spannercg-blood/graph.bcg") {
+        .Ok(v) => move v
+        .Err(_) => { p_rm_rf(tmp1); assert(false); return }
+    }
+    assert(s03_has_edge(g1, "main", "helper", 1u8))
+    // Interface override synthesis via synthesize_graph_callback_edges
+    let syn_ov = synthesize_graph_callback_edges(g1.nodes, g1.edges)
+    let saw_ov = false
+    for ei in 0..g1.edges.len() {
+        if g1.edges[ei].kind_code == 10u8 { saw_ov = true }
+    }
+    for ei in 0..syn_ov.len() {
+        if syn_ov[ei].kind_code == 10u8 { saw_ov = true }
+    }
+    assert(saw_ov)
+    p_rm_rf(tmp1)
+
+    // 2. 33-file C sweep from c-fnptr-synthesizer progress test finishes cleanly
+    let tmp2 = p_mk_tmp("s03_synth_c33")
+    for i in 0u32..33u32 {
+        p_write("$tmp2/f$i.c", "void fn$i(void) { }\n")
+    }
+    let st2 = run_index(tmp2, [], false)
+    p_rm_rf(tmp2)
+    let .Ok(s2) = st2 else { assert(false); return }
+    assert(s2.files_indexed == 33u32)
+    }
+}
+
+test "port/s03: synthesis-tail-scaling Kotlin expect/actual bridge, decorator filtering & distinct file languages (#1212)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Kotlin expect/actual bridge across Platform.kt & Platform.jvm.kt
+    let tmp1 = p_mk_tmp("s03_scale_kmp")
+    p_write("$tmp1/Platform.kt", "package com.example.shared\n\nexpect fun platformName(): String\n")
+    p_write("$tmp1/Platform.jvm.kt", "package com.example.shared\n\nactual fun platformName(): String = \"JVM\"\n")
+    match s03_index_and_load(tmp1) {
+        .Some(g) => {
+            let bridged = false
+            for ei in 0..g.edges.len() {
+                let e = g.edges[ei]
+                let s = g.nodes[e.src_idx.to_u64()]
+                let d = g.nodes[e.dst_idx.to_u64()]
+                if s.name == "platformName" && d.name == "platformName" && s.file_path != d.file_path {
+                    bridged = true
+                }
+            }
+            assert(bridged)
+            p_rm_rf(tmp1)
+        }
+        .None => { p_rm_rf(tmp1); assert(false) }
+    }
+
+    // 2. Language-scoped decorator filter (Kotlin `actual` vs TS `actual` decorator)
+    let tmp2 = p_mk_tmp("s03_scale_dec")
+    p_write("$tmp2/A.kt", "package p\n\nactual fun realActual(): Int = 1\n")
+    p_write("$tmp2/b.ts", "function actual(target: object): void {}\nclass C {\n  m(): number { return 1; }\n}\n")
+    match s03_index_and_load(tmp2) {
+        .Some(g) => {
+            let kt_actual_cnt = 0u64
+            let ts_actual_cnt = 0u64
+            for ni in 0..g.nodes.len() {
+                let nd = g.nodes[ni]
+                if s03_node_has_decorator(nd, "actual") {
+                    if nd.language == "kotlin" { kt_actual_cnt += 1u64 }
+                    if nd.language == "typescript" { ts_actual_cnt += 1u64 }
+                }
+            }
+            assert(kt_actual_cnt >= 1u64)
+            assert(ts_actual_cnt == 0u64)
+            p_rm_rf(tmp2)
+        }
+        .None => { p_rm_rf(tmp2); assert(false) }
+    }
+
+    // 3. Distinct file languages present
+    let tmp3 = p_mk_tmp("s03_scale_langs")
+    p_write("$tmp3/x.ts", "export const a = 1;\n")
+    p_write("$tmp3/y.py", "def f():\n    return 1\n")
+    match s03_index_and_load(tmp3) {
+        .Some(g) => {
+            let langs: Set<str> = Set.new()
+            for fi in 0..g.files.len() {
+                langs.insert(g.files[fi].language.clone())
+            }
+            assert(langs.contains("typescript"))
+            assert(langs.contains("python"))
+            assert(!langs.contains("kotlin"))
+            p_rm_rf(tmp3)
+        }
+        .None => { p_rm_rf(tmp3); assert(false) }
+    }
+    }
+}

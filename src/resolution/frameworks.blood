@@ -90,6 +90,315 @@ pub fn strip_c_style_comments(raw: str) -> str {
     (bytes_into_str_opt(move out) ?? raw.clone())
 }
 
+/// Byte-exact C-style comment stripper matching `strip-cstyle-differential.test.ts` oracle:
+/// blanks every non-newline byte inside `//` and `/* ... */` comments with `' '`
+/// while preserving string literals (`"`, backtick, and optionally `'`) and exact byte length.
+priv fn fw_strip_cstyle_exact(raw: str, allow_single_quote: bool) -> str {
+    let b: [u8] = raw
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        let has_next = i + 1u64 < n
+        let c2: u8 = if has_next { b[i + 1u64] } else { 0u8 }
+        if c == '/' && c2 == '*' {
+            let start = i
+            i += 2u64
+            while i < n && !(b[i] == '*' && i + 1u64 < n && b[i + 1u64] == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 }
+            let k = start
+            while k < i {
+                if b[k] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+                k += 1u64
+            }
+            continue
+        }
+        if c == '/' && c2 == '/' {
+            let start = i
+            while i < n && b[i] != '\n' { i += 1u64 }
+            let k = start
+            while k < i {
+                if b[k] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+                k += 1u64
+            }
+            continue
+        }
+        if c == '"' || (allow_single_quote && c == '\'') || c == '`' {
+            let quote = c
+            out.push_byte(c)
+            i += 1u64
+            while i < n && b[i] != quote {
+                if b[i] == '\\' && i + 1u64 < n {
+                    out.push_byte(b[i])
+                    out.push_byte(b[i + 1u64])
+                    i += 2u64
+                    continue
+                }
+                if quote != '`' && b[i] == '\n' { break }
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            if i < n && b[i] == quote {
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Multi-language offset/newline-preserving comment & docstring stripper (`strip-comments.test.ts` parity).
+/// Blanks every non-newline comment byte with `' '` so `out.len() == raw.len()` ALWAYS holds!
+/// Preserves string literals (incl. Go backticks) and exact line count across Python (`#`, `"""`, `'''`),
+/// Ruby (`#`, `=begin`..`=end`, `__END__`), Rust (nested `/* /* */ */`), PHP (`#`, `//`, `/* */`),
+/// Lua (`--`, `--[[...]]`), Pascal (`//`, `{...}`, `(*...*)`), Erlang (`%`), and C/JS/TS/Java/C#/Go/Swift/Kotlin.
+pub fn strip_comments_for_lang(lang: str, raw: str) -> str {
+    if lang == "c" || lang == "cpp" || lang == "objc"
+        || lang == "javascript" || lang == "jsx" || lang == "typescript" || lang == "tsx"
+        || lang == "java" || lang == "kotlin" || lang == "scala"
+        || lang == "csharp" || lang == "swift" || lang == "dart"
+        || lang == "solidity" || lang == "arkts" || lang == "cfscript"
+    {
+        let allow_sq = lang == "javascript" || lang == "jsx" || lang == "typescript" || lang == "tsx"
+        return fw_strip_cstyle_exact(raw, allow_sq)
+    }
+
+    let b: [u8] = raw
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let is_py = lang == "python"
+    let is_rb = lang == "ruby"
+    let is_rs = lang == "rust"
+    let is_php = lang == "php"
+    let is_go = lang == "go"
+    let is_lua = lang == "lua" || lang == "luau"
+    let is_pas = lang == "pascal"
+    let is_erl = lang == "erlang"
+    let is_hash = is_py || is_rb || is_php || lang == "r" || lang == "nix" || lang == "play-routes" || lang == "yaml" || lang == "terraform"
+    let is_cstyle = is_rs || is_php || is_go || is_pas || lang == "terraform"
+
+    let i: u64 = 0u64
+    let at_line_start = true
+    while i < n {
+        let c = b[i]
+        // Ruby `=begin`..`=end` and `__END__` trailer cutoff at line start (after optional spaces/tabs)
+        if is_rb && at_line_start && c == '=' && i + 6u64 <= n && b_eq(b, i, i + 6u64, b"=begin")
+            && (i + 6u64 == n || b[i + 6u64] == '\n' || b[i + 6u64] == '\r' || b[i + 6u64] == ' ' || b[i + 6u64] == '\t')
+        {
+            let start = i
+            i += 6u64
+            while i < n {
+                if b[i] == '\n' {
+                    let j = i + 1u64
+                    while j < n && (b[j] == ' ' || b[j] == '\t') { j += 1u64 }
+                    if j + 4u64 <= n && b_eq(b, j, j + 4u64, b"=end")
+                        && (j + 4u64 == n || b[j + 4u64] == '\n' || b[j + 4u64] == '\r' || b[j + 4u64] == ' ' || b[j + 4u64] == '\t')
+                    {
+                        i = j + 4u64
+                        while i < n && b[i] != '\n' { i += 1u64 }
+                        break
+                    }
+                }
+                i += 1u64
+            }
+            let k = start
+            while k < i {
+                if b[k] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+                k += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        if is_rb && at_line_start && c == '_' && i + 7u64 <= n && b_eq(b, i, i + 7u64, b"__END__")
+            && (i + 7u64 == n || b[i + 7u64] == '\n' || b[i + 7u64] == '\r')
+        {
+            while i < n {
+                if b[i] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+                i += 1u64
+            }
+            break
+        }
+        // Python triple-quoted docstrings (`"""..."""` and `'''...'''`) -> blank with spaces
+        if is_py && (c == '"' || c == '\'') && i + 2u64 < n && b[i + 1u64] == c && b[i + 2u64] == c {
+            let q = c
+            let start = i
+            i += 3u64
+            while i < n {
+                if b[i] == '\\' && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if i + 2u64 < n && b[i] == q && b[i + 1u64] == q && b[i + 2u64] == q {
+                    i += 3u64
+                    break
+                }
+                i += 1u64
+            }
+            let k = start
+            while k < i {
+                if b[k] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+                k += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        // Go backtick raw strings (no `\` escape, spans lines)
+        if is_go && c == '`' {
+            out.push_byte(c)
+            i += 1u64
+            while i < n && b[i] != '`' {
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            if i < n && b[i] == '`' {
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        // Quoted string literals (Rust & Go do NOT treat `'` as multi-char string)
+        let allow_sq_other = is_py || is_rb || is_php || is_lua || is_pas || lang == "r" || lang == "yaml"
+        if c == '"' || (allow_sq_other && c == '\'') {
+            let quote = c
+            out.push_byte(c)
+            i += 1u64
+            while i < n && b[i] != quote {
+                if b[i] == '\\' && i + 1u64 < n {
+                    out.push_byte(b[i])
+                    out.push_byte(b[i + 1u64])
+                    i += 2u64
+                    continue
+                }
+                if b[i] == '\n' { break }
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            if i < n && b[i] == quote {
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        // Erlang `% ...` line comments
+        if is_erl && c == '%' {
+            while i < n && b[i] != '\n' {
+                out.push_byte(' ')
+                i += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        // Hash comments (`# ...`)
+        if is_hash && c == '#' {
+            while i < n && b[i] != '\n' {
+                out.push_byte(' ')
+                i += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        // Lua `--[[...]]` and `-- ...`
+        if is_lua && c == '-' && i + 1u64 < n && b[i + 1u64] == '-' {
+            if i + 3u64 < n && b[i + 2u64] == '[' && b[i + 3u64] == '[' {
+                let start = i
+                i += 4u64
+                while i < n && !(b[i] == ']' && i + 1u64 < n && b[i + 1u64] == ']') {
+                    i += 1u64
+                }
+                if i + 1u64 < n { i += 2u64 }
+                let k = start
+                while k < i {
+                    if b[k] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+                    k += 1u64
+                }
+                at_line_start = false
+                continue
+            }
+            while i < n && b[i] != '\n' {
+                out.push_byte(' ')
+                i += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        // Pascal `{...}` and `(*...*)`
+        if is_pas && c == '{' {
+            let start = i
+            i += 1u64
+            while i < n && b[i] != '}' { i += 1u64 }
+            if i < n { i += 1u64 }
+            let k = start
+            while k < i {
+                if b[k] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+                k += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        if is_pas && c == '(' && i + 1u64 < n && b[i + 1u64] == '*' {
+            let start = i
+            i += 2u64
+            while i < n && !(b[i] == '*' && i + 1u64 < n && b[i + 1u64] == ')') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 }
+            let k = start
+            while k < i {
+                if b[k] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+                k += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        // C-style `//` and `/* ... */` (nested for Rust!)
+        if is_cstyle && c == '/' && i + 1u64 < n && b[i + 1u64] == '/' {
+            while i < n && b[i] != '\n' {
+                out.push_byte(' ')
+                i += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        if is_cstyle && c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
+            let start = i
+            i += 2u64
+            let depth: u32 = 1u32
+            while i < n && depth > 0u32 {
+                if is_rs && b[i] == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
+                    depth += 1u32
+                    i += 2u64
+                } else if b[i] == '*' && i + 1u64 < n && b[i + 1u64] == '/' {
+                    depth -= 1u32
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let k = start
+            while k < i {
+                if b[k] == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+                k += 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        out.push_byte(c)
+        if c == '\n' {
+            at_line_start = true
+        } else if c != ' ' && c != '\t' {
+            at_line_start = false
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Loads `compilerOptions.paths` alias mappings (`@/*` -> `src/*`, `*` -> `public/*`) from `tsconfig.json` / `jsconfig.json`
 /// (following 1 level of `"extends"`) AND workspace packages from `packages/*/package.json` (`@grafana/data` -> `packages/grafana-data/src`).
 pub fn load_tsconfig_path_aliases(root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
@@ -103,7 +412,9 @@ pub fn load_tsconfig_path_aliases(root: str) -> Vec<(str, str)> needs { std.sys.
         let .Some(raw) = read_text_opt(cur_p) else { continue }
         let clean = strip_c_style_comments(raw)
         let lines = clean.lines()
+        let base_url = ""
         let in_paths = false
+        let pending_pat = ""
         for li in 0..lines.len() {
             let t = lines[li].trim()
             if t.starts_with("\"extends\"") && t.contains(":") && candidates.len() < 6u64 {
@@ -116,9 +427,32 @@ pub fn load_tsconfig_path_aliases(root: str) -> Vec<(str, str)> needs { std.sys.
                     }
                 }
             }
-            if t.contains("\"paths\"") && t.contains("{") { in_paths = true; continue }
+            if t.starts_with("\"baseUrl\"") && t.contains(":") {
+                let parts = t.split("\"")
+                if parts.len() >= 4u64 {
+                    let bu = parts[3].trim()
+                    let bu_clean = if bu == "." || bu == "./" { "" } else if bu.starts_with("./") { bu[2..bu.len()].clone() } else { bu.clone() }
+                    base_url = if bu_clean.ends_with("/") { bu_clean } else if !bu_clean.is_empty() { "$bu_clean/" } else { "" }
+                }
+            }
+            if t.contains("\"paths\"") && t.contains("{") { in_paths = true; pending_pat = ""; continue }
             if in_paths {
-                if t.starts_with("}") { in_paths = false; continue }
+                if t.starts_with("}") { in_paths = false; pending_pat = ""; continue }
+                if !pending_pat.is_empty() {
+                    if t.starts_with("]") { pending_pat = ""; continue }
+                    let parts = t.split("\"")
+                    if parts.len() >= 2u64 {
+                        let tgt = parts[1].replace("*", "")
+                        let clean_tgt = if tgt.starts_with("./") { tgt[2..tgt.len()].clone() } else { tgt }
+                        let full_tgt = if !base_url.is_empty() && !clean_tgt.starts_with(base_url) { "$base_url$clean_tgt" } else { clean_tgt }
+                        if !full_tgt.is_empty() && !seen.contains(pending_pat) {
+                            seen.insert(pending_pat.clone())
+                            out.push((pending_pat.replace("*", ""), full_tgt))
+                        }
+                        pending_pat = ""
+                    }
+                    continue
+                }
                 if t.contains(":") && t.contains("[") {
                     let parts = t.split("\"")
                     if parts.len() >= 4u64 {
@@ -126,16 +460,20 @@ pub fn load_tsconfig_path_aliases(root: str) -> Vec<(str, str)> needs { std.sys.
                         let pat = raw_pat.replace("*", "")
                         let tgt = parts[3].replace("*", "")
                         let clean_tgt = if tgt.starts_with("./") { tgt[2..tgt.len()].clone() } else { tgt }
-                        if !clean_tgt.is_empty() && !seen.contains(raw_pat) {
+                        let full_tgt = if !base_url.is_empty() && !clean_tgt.starts_with(base_url) { "$base_url$clean_tgt" } else { clean_tgt }
+                        if !full_tgt.is_empty() && !seen.contains(raw_pat) {
                             seen.insert(raw_pat.clone())
-                            out.push((pat, clean_tgt))
+                            out.push((pat, full_tgt))
                         }
+                    } else if parts.len() >= 2u64 {
+                        // Multi-line `"@utils/*": [\n  "utils/*"\n]`
+                        pending_pat = parts[1].clone()
                     }
                 }
             }
         }
     }
-    // Scan `packages/*/package.json` for monorepo workspace packages (`@scope/pkg` -> `packages/<dir>/src`)
+    // Scan `packages/*/package.json` for monorepo workspace packages (`@scope/pkg` -> BOTH `packages/<dir>/` and `packages/<dir>/src/`)
     let pkg_dir = "$root/packages"
     let ents = (fs_list_opt(pkg_dir) ?? [])
     for ei in 0..ents.len() {
@@ -152,7 +490,9 @@ pub fn load_tsconfig_path_aliases(root: str) -> Vec<(str, str)> needs { std.sys.
                     if !pkg_name.is_empty() && !seen.contains(pkg_name) {
                         seen.insert(pkg_name.clone())
                         out.push(("$pkg_name/", "packages/${e.name}/src/"))
+                        out.push(("$pkg_name/", "packages/${e.name}/"))
                         out.push((pkg_name.clone(), "packages/${e.name}/src/index"))
+                        out.push((pkg_name.clone(), "packages/${e.name}/index"))
                     }
                 }
                 break
@@ -164,22 +504,31 @@ pub fn load_tsconfig_path_aliases(root: str) -> Vec<(str, str)> needs { std.sys.
     out
 }
 
-/// Applies `tsconfig`/`jsconfig` aliases & workspace packages to an import specifier (`@app/foo` -> `src/app/foo`).
-pub fn apply_path_aliases(spec: str, aliases: Vec<(str, str)>) -> Option<str> {
-    if spec.starts_with("./") || spec.starts_with("../") { return .None }
+/// Applies `tsconfig`/`jsconfig` aliases & workspace packages, returning ALL candidate rewrites
+/// (handles workspace packages with subpaths at both `packages/<dir>/src/` and `packages/<dir>/`).
+pub fn apply_path_aliases_all(spec: str, aliases: Vec<(str, str)>) -> Vec<str> {
+    let res: Vec<str> = []
+    if spec.starts_with("./") || spec.starts_with("../") { return res }
     for i in 0..aliases.len() {
         let (pfx, rep) = aliases[i]
-        if pfx.is_empty() {
-            return .Some("$rep$spec")
+        let cand = if pfx.is_empty() {
+            "$rep$spec"
+        } else if spec == pfx {
+            rep.clone()
+        } else if spec.starts_with(pfx) {
+            "$rep${spec[pfx.len()..spec.len()]}"
+        } else {
+            ""
         }
-        if spec == pfx {
-            return .Some(rep.clone())
-        }
-        if spec.starts_with(pfx) {
-            return .Some("$rep${spec[pfx.len()..spec.len()]}")
-        }
+        if !cand.is_empty() && !res.contains(cand) { res.push(cand) }
     }
-    .None
+    res
+}
+
+/// Applies `tsconfig`/`jsconfig` aliases & workspace packages to an import specifier (`@app/foo` -> `src/app/foo`).
+pub fn apply_path_aliases(spec: str, aliases: Vec<(str, str)>) -> Option<str> {
+    let all = apply_path_aliases_all(spec, aliases)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
 }
 
 /// Loads local `replace mod => ./local/dir` directives from root `go.mod` (e.g. Kubernetes `staging/src/k8s.io/*`, Grafana `apps/*`).
@@ -213,7 +562,8 @@ pub fn load_go_module_replaces(root: str) -> Vec<(str, str)> needs { std.sys.Fs 
     out
 }
 
-/// Loads Cargo workspace crate map (`crate_name` -> `member_dir/src/lib.rs`) from root `Cargo.toml`.
+/// Loads Cargo workspace crate map (`crate_name` -> `member_dir/src/lib.rs` or `src/main.rs`)
+/// from root `Cargo.toml`, expanding glob members (`crates/*`, `helix-*`).
 pub fn load_cargo_workspace_crates(root: str) -> Map<str, str> needs { std.sys.Fs } {
     let out: Map<str, str> = Map.new()
     let .Some(raw) = read_text_opt("$root/Cargo.toml") else { return out }
@@ -228,9 +578,35 @@ pub fn load_cargo_workspace_crates(root: str) -> Map<str, str> needs { std.sys.F
             let pi: u64 = 1u64
             while pi < parts.len() {
                 let m = parts[pi]
-                if !m.is_empty() && !m.contains("*") {
-                    let crate_nm = path_basename(m).replace("-", "_")
-                    out.insert(crate_nm, "$m/src/lib.rs")
+                if !m.is_empty() {
+                    let expanded: Vec<str> = []
+                    if m.contains("*") {
+                        let slash = try { m.rfind("/")? } catch { std.NotFound => 0u64 }
+                        let parent_rel = if slash > 0u64 { m[0..slash].clone() } else { "" }
+                        let pat = if slash > 0u64 && slash + 1u64 < m.len() { m[(slash + 1u64)..m.len()].clone() } else { m.clone() }
+                        let scan_dir = if parent_rel.is_empty() { "$root" } else { "$root/$parent_rel" }
+                        let ents = (fs_list_opt(scan_dir) ?? [])
+                        for ei in 0..ents.len() {
+                            let e = ents[ei]
+                            if e.kind == std.sys.FileKind.Dir && glob_match(pat, e.name) {
+                                expanded.push(if parent_rel.is_empty() { e.name.clone() } else { "$parent_rel/${e.name}" })
+                            }
+                        }
+                    } else {
+                        expanded.push(m.clone())
+                    }
+                    for xi in 0..expanded.len() {
+                        let md = expanded[xi]
+                        let crate_nm = path_basename(md).replace("-", "_")
+                        let entry = if fs_exists_quiet("$root/$md/src/lib.rs") {
+                            "$md/src/lib.rs"
+                        } else if fs_exists_quiet("$root/$md/src/main.rs") {
+                            "$md/src/main.rs"
+                        } else {
+                            "$md/src/lib.rs"
+                        }
+                        out.insert(crate_nm, entry)
+                    }
                 }
                 pi += 2u64
             }
@@ -276,16 +652,70 @@ priv fn objc_selector_for_swift_init(param_labels: Vec<str>) -> str {
     objc_selector_for_swift_method("init", param_labels)
 }
 
-/// Converts an ObjC selector (`setUserWithName:age:`) back into candidate Swift base names (`["setUser", "setUserWithName"]`).
+priv fn fw_lower_first(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b: [u8] = s
+    let c0 = b[0]
+    let lo0 = if c0 >= 'A' && c0 <= 'Z' { c0 + 32u8 } else { c0 }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_byte(lo0)
+    if b.len() > 1u64 { out.push_str(s[1..b.len()]) }
+    (bytes_into_str_opt(move out) ?? s.clone())
+}
+
+/// Converts an ObjC selector (`setUserWithName:age:`, `objectForKey:`, `setName:`) back into
+/// candidate Swift base names (`["setUserWithName", "setUser"]`, `["objectForKey", "object"]`, `["setName", "name"]`).
 priv fn swift_base_names_for_objc_selector(selector: str) -> Vec<str> {
-    let first = try {
-        let colon = selector.find(":")?
-        selector[0..colon].clone()
-    } catch { std.NotFound => selector.clone() }
+    if selector.is_empty() { return [] }
+    // Strip trailing colons and split into keywords
+    let end = selector.len()
+    let sb: [u8] = selector
+    while end > 0u64 && sb[end - 1u64] == ':' { end -= 1u64 }
+    if end == 0u64 { return [] }
+    let trimmed = selector[0..end].clone()
+    let keywords = trimmed.split(":")
+    if keywords.is_empty() || keywords[0].is_empty() { return [] }
+    let first = keywords[0].clone()
     let out: Vec<str> = [first.clone()]
-    if first.contains("With") {
-        let idx = try { first.find("With")? } catch { std.NotFound => 0u64 }
-        if idx > 0u64 { out.push(first[0..idx].clone()) }
+
+    // `initWith<X>:` always reduces to `init`
+    if first.starts_with("initWith") && !out.contains("init") {
+        out.push("init")
+    }
+
+    // Cocoa preposition-prefix patterns: `<base>(With|For|By|In|On|At|From|To|Of|As)<Cap>`
+    let fb: [u8] = first
+    let fn_len = fb.len()
+    if fn_len > 2u64 && fb[0] >= 'a' && fb[0] <= 'z' {
+        let preps: Vec<str> = ["With", "For", "By", "In", "On", "At", "From", "To", "Of", "As"]
+        let best_pos = fn_len
+        for pi in 0..preps.len() {
+            let pr = preps[pi]
+            let plen = pr.len()
+            let scan: u64 = 1u64
+            while scan + plen < fn_len {
+                if first[scan..(scan + plen)] == pr {
+                    let after = fb[scan + plen]
+                    if after >= 'A' && after <= 'Z' {
+                        if scan < best_pos { best_pos = scan }
+                        break
+                    }
+                }
+                scan += 1u64
+            }
+        }
+        if best_pos > 0u64 && best_pos < fn_len {
+            let base = first[0..best_pos].clone()
+            if !base.is_empty() && !out.contains(base) { out.push(base) }
+        }
+    }
+
+    // `setX:` single-arg property setter -> Swift property `x`
+    if keywords.len() == 1u64 && selector.ends_with(":") && fn_len > 3u64
+        && first.starts_with("set") && fb[3] >= 'A' && fb[3] <= 'Z'
+    {
+        let prop = fw_lower_first(first[3..fn_len].clone())
+        if !prop.is_empty() && !out.contains(prop) { out.push(prop) }
     }
     out
 }
@@ -306,8 +736,18 @@ priv fn all_framework_resolver_names() -> Vec<str> {
     ]
 }
 
+priv fn fw_is_valid_json(raw: str) -> bool {
+    if raw.trim().is_empty() { return false }
+    try {
+        let _ = std.json.Value.parse(raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
 /// Detects active frameworks present in `root` from manifest files and source file extensions.
-pub fn detect_frameworks(root: str, files: Vec<FileRecord>) -> Vec<str> needs { std.sys.Fs } {
+priv fn detect_frameworks(root: str, files: Vec<FileRecord>) -> Vec<str> needs { std.sys.Fs } {
     let detected: Vec<str> = []
     let seen: Set<str> = Set.new()
     let pkg_json = (read_text_opt("$root/package.json") ?? "")
@@ -321,7 +761,7 @@ pub fn detect_frameworks(root: str, files: Vec<FileRecord>) -> Vec<str> needs { 
 
     if pkg_json.contains("\"react\"") || pkg_json.contains("\"next\"") { seen.insert("react") }
     if pkg_json.contains("\"react-native\"") { seen.insert("react-native"); seen.insert("fabric") }
-    if pkg_json.contains("\"expo\"") { seen.insert("expo-modules") }
+    if pkg_json.contains("\"expo\"") || pkg_json.contains("\"expo-modules-core\"") { seen.insert("expo-modules") }
     if pkg_json.contains("\"express\"") { seen.insert("express") }
     if pkg_json.contains("\"@nestjs/") { seen.insert("nestjs") }
     if pkg_json.contains("\"vue\"") || pkg_json.contains("\"nuxt\"") { seen.insert("vue") }
@@ -333,24 +773,77 @@ pub fn detect_frameworks(root: str, files: Vec<FileRecord>) -> Vec<str> needs { 
     if cargo_toml.contains("[workspace]") { seen.insert("cargo-workspace") }
     if gemfile.contains("rails") || fs_exists_quiet("$root/config/routes.rb") { seen.insert("ruby-rails") }
     if composer.contains("laravel/framework") || fs_exists_quiet("$root/artisan") { seen.insert("php-laravel") }
-    if composer.contains("drupal/") { seen.insert("php-drupal") }
+    if !composer.is_empty() && fw_is_valid_json(composer)
+        && (composer.contains("\"drupal/") || composer.contains("\"drupal-module\"") || composer.contains("\"drupal-theme\"") || composer.contains("\"drupal-profile\""))
+    {
+        seen.insert("php-drupal")
+    }
     if reqs.contains("django") || pyproj.contains("django") || fs_exists_quiet("$root/manage.py") { seen.insert("python-django") }
     if reqs.contains("flask") || pyproj.contains("flask") { seen.insert("python-flask") }
     if reqs.contains("fastapi") || pyproj.contains("fastapi") { seen.insert("python-fastapi") }
     if pom.contains("spring-boot") || pom.contains("springframework") { seen.insert("java-spring") }
     if fs_exists_quiet("$root/conf/routes") { seen.insert("play") }
 
+    let has_swift = false
+    let has_objc = false
+    let has_info_yml = false
+    let has_drupal_companion = false
+    let nest_checked: u64 = 0u64
+    let rn_checked: u64 = 0u64
+
     for fi in 0..files.len() {
         let f = files[fi]
+        let p = f.path
         if f.language == "terraform" { seen.insert("terraform") }
         else if f.language == "cobol" { seen.insert("cobol-cics") }
-        else if f.language == "swift" { seen.insert("swift-swiftui"); seen.insert("swift-uikit"); seen.insert("swift-vapor") }
-        else if f.language == "objc" { seen.insert("swift-objc-bridge") }
+        else if f.language == "swift" {
+            has_swift = true
+            seen.insert("swift-swiftui"); seen.insert("swift-uikit"); seen.insert("swift-vapor")
+        }
+        else if f.language == "objc" || p.ends_with(".m") || p.ends_with(".mm") {
+            has_objc = true
+        }
         else if f.language == "csharp" { seen.insert("csharp-aspnet") }
         else if f.language == "vue" { seen.insert("vue") }
         else if f.language == "svelte" { seen.insert("svelte") }
         else if f.language == "astro" { seen.insert("astro") }
+
+        // Drupal fallback when composer.json absent: *.info.yml + Drupal companion (*.routing.yml / .module / .install / .theme)
+        if p.ends_with(".info.yml") { has_info_yml = true }
+        if p.ends_with(".routing.yml") || p.ends_with(".module") || p.ends_with(".install") || p.ends_with(".theme") || p.ends_with(".services.yml") {
+            has_drupal_companion = true
+        }
+
+        // NestJS fallback via *.controller.ts / *.module.ts / *.resolver.ts / *.gateway.ts
+        if !seen.contains("nestjs") && nest_checked < 16u64
+            && (p.ends_with(".controller.ts") || p.ends_with(".controller.js") || p.ends_with(".module.ts") || p.ends_with(".resolver.ts") || p.ends_with(".gateway.ts"))
+        {
+            nest_checked += 1u64
+            if read_text_opt("$root/$p") is .Some(src) {
+                if src.contains("@nestjs/") || src.contains("@Controller") || src.contains("@Module(") || src.contains("@Resolver(") || src.contains("@WebSocketGateway(") {
+                    seen.insert("nestjs")
+                }
+            }
+        }
+
+        // React Native fallback via RCT_EXPORT_MODULE / TurboModuleRegistry / @ReactMethod / codegenNativeComponent
+        if !seen.contains("react-native") && rn_checked < 32u64
+            && (f.language == "objc" || f.language == "typescript" || f.language == "tsx" || f.language == "javascript" || f.language == "jsx" || f.language == "java" || f.language == "kotlin")
+        {
+            rn_checked += 1u64
+            if read_text_opt("$root/$p") is .Some(src) {
+                if src.contains("RCT_EXPORT_MODULE") || src.contains("RCT_EXPORT_METHOD")
+                    || src.contains("TurboModuleRegistry") || src.contains("codegenNativeComponent")
+                    || src.contains("@ReactMethod") || src.contains("ReactContextBaseJavaModule")
+                {
+                    seen.insert("react-native")
+                }
+            }
+        }
     }
+    if has_swift && has_objc { seen.insert("swift-objc-bridge") }
+    if has_info_yml && has_drupal_companion { seen.insert("php-drupal") }
+
     let items = seen.items_view()
     for i in 0..items.len() { detected.push(items[i].clone()) }
     detected.sort()
@@ -367,114 +860,843 @@ pub struct SynthesizedRoute {
     pub line: u32
 }
 
+priv fn skip_decorators_for_handler(lines: Vec<str>, start_li: u64) -> str {
+    let j = start_li
+    let lim = if start_li + 8u64 < lines.len() { start_li + 8u64 } else { lines.len() }
+    while j < lim {
+        let t = lines[j].trim()
+        if t.is_empty() || t.starts_with("@") || t.starts_with("#[") || t.starts_with("[") {
+            j += 1u64
+            continue
+        }
+        return extract_decl_name_simple(t)
+    }
+    ""
+}
+
+priv fn join_route_prefix(prefix: str, sub: str) -> str {
+    let p = prefix.trim()
+    let s = sub.trim()
+    let p_clean = if p.starts_with("/") { p[1..p.len()].clone() } else { p.clone() }
+    let p_clean2 = if p_clean.ends_with("/") && !p_clean.is_empty() { p_clean[0..(p_clean.len() - 1u64)].clone() } else { p_clean }
+    let s_clean = if s.starts_with("/") { s[1..s.len()].clone() } else { s.clone() }
+    let s_clean2 = if s_clean.ends_with("/") && !s_clean.is_empty() { s_clean[0..(s_clean.len() - 1u64)].clone() } else { s_clean }
+    if p_clean2.is_empty() && s_clean2.is_empty() { return "/" }
+    if p_clean2.is_empty() { return "/$s_clean2" }
+    if s_clean2.is_empty() { return "/$p_clean2" }
+    "/$p_clean2/$s_clean2"
+}
+
+priv fn fw_ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+    }
+    (bytes_into_str_opt(move out) ?? s.clone())
+}
+
+/// Extracts the FIRST quoted string literal in `s`, returning `.Some("")` for an empty literal `""` or `''`!
+priv fn fw_extract_first_quoted(s: str) -> Option<str> {
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let q = b[i]
+        if q == '"' || q == '\'' || q == '`' {
+            let j = i + 1u64
+            while j < n && b[j] != q {
+                if b[j] == '\\' && j + 1u64 < n { j += 2u64; continue }
+                j += 1u64
+            }
+            if j < n && b[j] == q {
+                return .Some(s[(i + 1u64)..j].clone())
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extracts ALL non-empty quoted string literals in `s` in left-to-right order.
+priv fn fw_extract_all_quoted(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let q = b[i]
+        if q == '"' || q == '\'' || q == '`' {
+            let j = i + 1u64
+            while j < n && b[j] != q {
+                if b[j] == '\\' && j + 1u64 < n { j += 2u64; continue }
+                j += 1u64
+            }
+            if j < n && b[j] == q {
+                if j > i + 1u64 { out.push(s[(i + 1u64)..j].clone()) }
+                i = j + 1u64
+                continue
+            }
+            break
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn fw_strip_yaml_val(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    let b: [u8] = s
+    let q = b[0]
+    if q == '\'' || q == '"' {
+        let j: u64 = 1u64
+        while j < b.len() && b[j] != q { j += 1u64 }
+        if j < b.len() { return s[1..j].trim().clone() }
+    }
+    // Strip trailing `# comment`
+    let hi = b.len()
+    for i in 0..b.len() {
+        if b[i] == '#' { hi = i; break }
+    }
+    s[0..hi].trim().clone()
+}
+
+priv fn fw_match_paren(s: str, open_pos: u64) -> Option<u64> {
+    let b: [u8] = s
+    let n = b.len()
+    if open_pos >= n || b[open_pos] != '(' { return .None }
+    let depth: i32 = 0i32
+    let in_q: u8 = 0u8
+    let i = open_pos
+    while i < n {
+        let c = b[i]
+        if in_q != 0u8 {
+            if c == '\\' && i + 1u64 < n { i += 2u64; continue }
+            if c == in_q { in_q = 0u8 }
+            i += 1u64
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' { in_q = c; i += 1u64; continue }
+        if c == '(' { depth += 1i32 }
+        else if c == ')' {
+            depth -= 1i32
+            if depth == 0i32 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fw_match_brace(s: str, open_pos: u64) -> Option<u64> {
+    let b: [u8] = s
+    let n = b.len()
+    if open_pos >= n || b[open_pos] != '{' { return .None }
+    let depth: i32 = 0i32
+    let in_q: u8 = 0u8
+    let i = open_pos
+    while i < n {
+        let c = b[i]
+        if in_q != 0u8 {
+            if c == '\\' && i + 1u64 < n { i += 2u64; continue }
+            if c == in_q { in_q = 0u8 }
+            i += 1u64
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' { in_q = c; i += 1u64; continue }
+        if c == '{' { depth += 1i32 }
+        else if c == '}' {
+            depth -= 1i32
+            if depth == 0i32 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fw_split_top_level(body: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = body
+    let n = b.len()
+    let depth: i32 = 0i32
+    let in_q: u8 = 0u8
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if in_q != 0u8 {
+            if c == '\\' && i + 1u64 < n { i += 2u64; continue }
+            if c == in_q { in_q = 0u8 }
+            i += 1u64
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' { in_q = c; i += 1u64; continue }
+        if c == '(' || c == '{' || c == '[' { depth += 1i32 }
+        else if c == ')' || c == '}' || c == ']' { depth -= 1i32 }
+        else if c == sep && depth == 0i32 {
+            out.push(body[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(body[start..n].clone())
+    out
+}
+
+priv fn fw_extract_drupal_routing_yml(rel_path: str, source: str) -> Vec<SynthesizedRoute> {
+    let out: Vec<SynthesizedRoute> = []
+    let lines = source.lines()
+    let pending_name = ""
+    let pending_line: u32 = 0u32
+    let cur_path = ""
+    let handlers: Vec<str> = []
+    let methods: Vec<str> = []
+
+    for li in 0..lines.len() {
+        let raw_line = lines[li]
+        let t = raw_line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let rb: [u8] = raw_line
+        let is_top = rb.len() > 0u64 && rb[0] != ' ' && rb[0] != '\t' && t.ends_with(":")
+        if is_top {
+            if !pending_name.is_empty() && !cur_path.is_empty() {
+                let m_str = if methods.is_empty() { "ANY" } else { std.text.join(methods, ",") }
+                if handlers.is_empty() {
+                    out.push(SynthesizedRoute { framework: "drupal", method: m_str, path: cur_path.clone(), handler_name: "", file_path: rel_path.clone(), line: pending_line })
+                } else {
+                    for hi in 0..handlers.len() {
+                        out.push(SynthesizedRoute { framework: "drupal", method: m_str.clone(), path: cur_path.clone(), handler_name: handlers[hi].clone(), file_path: rel_path.clone(), line: pending_line })
+                    }
+                }
+            }
+            pending_name = t[0..(t.len() - 1u64)].trim().clone()
+            pending_line = (li + 1u64).to_u32()
+            cur_path = ""
+            handlers = []
+            methods = []
+            continue
+        }
+        if t.starts_with("path:") {
+            cur_path = fw_strip_yaml_val(t[5..t.len()])
+        } else if t.starts_with("_controller:") {
+            let v = fw_strip_yaml_val(t[12..t.len()])
+            if !v.is_empty() { handlers.push(v) }
+        } else if t.starts_with("_form:") {
+            let v = fw_strip_yaml_val(t[6..t.len()])
+            if !v.is_empty() { handlers.push(v) }
+        } else if t.starts_with("_entity_form:") || t.starts_with("_entity_list:") || t.starts_with("_entity_view:") {
+            let col = try { t.find(":")? } catch { std.NotFound => 0u64 }
+            if col + 1u64 < t.len() {
+                let v = fw_strip_yaml_val(t[(col + 1u64)..t.len()])
+                if !v.is_empty() { handlers.push(v) }
+            }
+        } else if t.starts_with("methods:") && t.contains("[") && t.contains("]") {
+            let lb = try { t.find("[")? } catch { std.NotFound => 0u64 }
+            let rb2 = try { t.find("]")? } catch { std.NotFound => 0u64 }
+            if rb2 > lb + 1u64 {
+                let part_s = t[(lb + 1u64)..rb2].clone()
+                let parts = part_s.split(",")
+                for pi in 0..parts.len() {
+                    let mv = fw_ascii_upper(fw_strip_yaml_val(parts[pi]))
+                    if !mv.is_empty() { methods.push(mv) }
+                }
+            }
+        }
+    }
+    if !pending_name.is_empty() && !cur_path.is_empty() {
+        let m_str = if methods.is_empty() { "ANY" } else { std.text.join(methods, ",") }
+        if handlers.is_empty() {
+            out.push(SynthesizedRoute { framework: "drupal", method: m_str, path: cur_path, handler_name: "", file_path: rel_path.clone(), line: pending_line })
+        } else {
+            for hi in 0..handlers.len() {
+                out.push(SynthesizedRoute { framework: "drupal", method: m_str.clone(), path: cur_path.clone(), handler_name: handlers[hi].clone(), file_path: rel_path.clone(), line: pending_line })
+            }
+        }
+    }
+    out
+}
+
+priv fn map_file_router_path(rel_path: str) -> Option<str> {
+    let base = path_basename(rel_path)
+    // Exclude config files (`vite.config.ts`, `next.config.mjs`) and `_`-prefixed partials (`_partial.astro`)
+    if base.starts_with("_") || base.contains(".config.") || base.ends_with(".test.ts") || base.ends_with(".test.tsx") {
+        return .None
+    }
+    // Astro ONLY routes under `src/pages/` (rejects `docs/pages/guide.astro`, `src/components/Button.astro`)
+    if rel_path.ends_with(".astro") && !(rel_path.starts_with("src/pages/") || rel_path.contains("/src/pages/")) {
+        return .None
+    }
+    let idx = try { rel_path.find("/pages/")? } catch { std.NotFound => std.u64.MAX }
+    let sub = if idx != std.u64.MAX {
+        rel_path[(idx + 7u64)..rel_path.len()].clone()
+    } else if rel_path.starts_with("pages/") {
+        rel_path[6..rel_path.len()].clone()
+    } else if rel_path.contains("/app/") && (rel_path.ends_with("page.tsx") || rel_path.ends_with("route.ts") || rel_path.ends_with("+page.svelte")) {
+        let aidx = try { rel_path.find("/app/")? } catch { std.NotFound => 0u64 }
+        rel_path[(aidx + 5u64)..rel_path.len()].clone()
+    } else {
+        return .None
+    }
+    if !(sub.ends_with(".astro") || sub.ends_with(".svelte") || sub.ends_with(".vue") || sub.ends_with(".tsx") || sub.ends_with(".ts") || sub.ends_with(".jsx") || sub.ends_with(".js")) {
+        return .None
+    }
+    // Reject any `_`-prefixed parent segment (`src/pages/blog/_components/Card.astro`)
+    let raw_segs = sub.split("/")
+    for ri in 0..raw_segs.len() {
+        if raw_segs[ri].starts_with("_") { return .None }
+    }
+    // Strip extension
+    let dot = try { sub.rfind(".")? } catch { std.NotFound => sub.len() }
+    let stem = sub[0..dot].clone()
+    // Map `[...slug]` -> `*slug`, `[slug]` -> `:slug`, strip trailing `/index`
+    let segs = stem.split("/")
+    let mapped: Vec<str> = []
+    for si in 0..segs.len() {
+        let sg = segs[si]
+        if sg.is_empty() || (sg == "index" && si + 1u64 == segs.len()) { continue }
+        if sg.starts_with("[...") && sg.ends_with("]") && sg.len() > 5u64 {
+            mapped.push("*${sg[4..(sg.len() - 1u64)]}")
+        } else if sg.starts_with("[") && sg.ends_with("]") && sg.len() > 2u64 {
+            mapped.push(":${sg[1..(sg.len() - 1u64)]}")
+        } else {
+            mapped.push(sg.clone())
+        }
+    }
+    if mapped.is_empty() { .Some("/") } else { .Some("/${std.text.join(mapped, "/")}") }
+}
+
+priv fn fw_bytes_eq_at(b: [u8], pos: u64, lit: [u8]) -> bool {
+    if pos + lit.len() > b.len() { return false }
+    for i in 0..lit.len() {
+        if b[pos + i] != lit[i] { return false }
+    }
+    true
+}
+
+priv fn fw_extract_django_routes_on_line(t: str, rel_path: str, ln: u32, mut out: Vec<SynthesizedRoute>) {
+    let tb: [u8] = t
+    let tn = tb.len()
+    let pos: u64 = 0u64
+    while pos < tn {
+        let hit_open: u64 = tn
+        // Check `re_path(`, `path(`, `url(` at `pos` with non-ident preceding byte
+        let prev_ok = pos == 0u64 || !pg_is_id_ch(tb[pos - 1u64])
+        if prev_ok {
+            if fw_bytes_eq_at(tb, pos, b"re_path(") {
+                hit_open = pos + 7u64
+            } else if fw_bytes_eq_at(tb, pos, b"path(") {
+                hit_open = pos + 4u64
+            } else if fw_bytes_eq_at(tb, pos, b"url(") {
+                hit_open = pos + 3u64
+            }
+        }
+        if hit_open >= tn {
+            pos += 1u64
+            continue
+        }
+        let close_p = (fw_match_paren(t, hit_open) ?? tn)
+        if close_p > hit_open + 1u64 && close_p < tn {
+            let inner = t[(hit_open + 1u64)..close_p]
+            let args = fw_split_top_level(inner, ',')
+            if args.len() >= 2u64 {
+                let rpath = (fw_extract_first_quoted(args[0]) ?? "")
+                let a2 = args[1].trim()
+                let h = ""
+                if a2.starts_with("include(") {
+                    h = (fw_extract_first_quoted(a2) ?? "")
+                } else {
+                    let (dotted, _) = pg_read_dotted_at(a2, 0u64)
+                    let clean_d = if dotted.ends_with(".as_view") {
+                        dotted[0..(dotted.len() - 8u64)].clone()
+                    } else {
+                        dotted
+                    }
+                    h = reference_name_tail(clean_d)
+                }
+                if !rpath.is_empty() {
+                    out.push(SynthesizedRoute { framework: "django", method: "ANY", path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+                }
+            }
+            pos = close_p + 1u64
+        } else {
+            pos = hit_open + 1u64
+        }
+    }
+}
+
+priv fn fw_extract_react_routes_on_line(t: str, rel_path: str, ln: u32, in_router_obj: bool, mut out: Vec<SynthesizedRoute>) {
+    // 1. JSX `<Route ... />` (NEVER `<Routes>`)
+    let tb: [u8] = t
+    let tn = tb.len()
+    let pos: u64 = 0u64
+    while pos + 7u64 <= tn {
+        if fw_bytes_eq_at(tb, pos, b"<Route ") || fw_bytes_eq_at(tb, pos, b"<Route\t") {
+            // Find end of `<Route ...>` tag (skip nested `<Comp/>` inside `element={...}`)
+            let depth_b: i32 = 0i32
+            let j = pos + 6u64
+            while j < tn {
+                let c = tb[j]
+                if c == '{' { depth_b += 1i32 }
+                else if c == '}' { depth_b -= 1i32 }
+                else if c == '>' && depth_b == 0i32 { break }
+                j += 1u64
+            }
+            let tag = t[pos..(if j < tn { j + 1u64 } else { tn })]
+            let rpath = ""
+            if tag.contains("path=") {
+                let pidx = try { tag.find("path=")? } catch { std.NotFound => 0u64 }
+                rpath = (fw_extract_first_quoted(tag[(pidx + 5u64)..tag.len()]) ?? "")
+            }
+            let h = ""
+            if tag.contains("element=") {
+                let eidx = try { tag.find("element=")? } catch { std.NotFound => 0u64 }
+                let erest = tag[(eidx + 8u64)..tag.len()]
+                let lt = try { erest.find("<")? } catch { std.NotFound => erest.len() }
+                if lt + 1u64 < erest.len() {
+                    let (cnm, _) = pg_read_ident_at(erest, lt + 1u64)
+                    h = cnm
+                }
+            } else if tag.contains("component=") || tag.contains("Component=") {
+                let cidx = try { tag.find("component=")? } catch {
+                    std.NotFound => try { tag.find("Component=")? } catch { std.NotFound => 0u64 }
+                }
+                let crest = tag[(cidx + 10u64)..tag.len()]
+                let lb = try { crest.find("{")? } catch { std.NotFound => crest.len() }
+                if lb + 1u64 < crest.len() {
+                    let (cnm, _) = pg_read_ident_at(crest, lb + 1u64)
+                    h = cnm
+                }
+            }
+            if !rpath.is_empty() {
+                out.push(SynthesizedRoute { framework: "react-router", method: "ANY", path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+            }
+            pos = if j < tn { j + 1u64 } else { tn }
+            continue
+        }
+        pos += 1u64
+    }
+
+    // 2. Object routes inside `createBrowserRouter([...])` / `createHashRouter` / `useRoutes`
+    if in_router_obj && t.contains("path:") && (t.contains("element:") || t.contains("Component:") || t.contains("component:")) {
+        let pidx = try { t.find("path:")? } catch { std.NotFound => 0u64 }
+        let rpath = (fw_extract_first_quoted(t[(pidx + 5u64)..t.len()]) ?? "")
+        let h = ""
+        if t.contains("element:") {
+            let eidx = try { t.find("element:")? } catch { std.NotFound => 0u64 }
+            let erest = t[(eidx + 8u64)..t.len()]
+            let lt = try { erest.find("<")? } catch { std.NotFound => erest.len() }
+            if lt + 1u64 < erest.len() {
+                let (cnm, _) = pg_read_ident_at(erest, lt + 1u64)
+                h = cnm
+            }
+        } else if t.contains("Component:") || t.contains("component:") {
+            let cidx = try { t.find("Component:")? } catch {
+                std.NotFound => try { t.find("component=")? } catch {
+                    std.NotFound => try { t.find("component:")? } catch { std.NotFound => 0u64 }
+                }
+            }
+            let (cnm, _) = pg_read_ident_at(t, cidx + 10u64)
+            h = cnm
+        }
+        if !rpath.is_empty() {
+            out.push(SynthesizedRoute { framework: "react-router", method: "ANY", path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+        }
+    }
+}
+
 /// Extracts HTTP/framework routes & handler links across ALL supported frameworks:
-/// Express, NestJS, Spring (`@GetMapping`/`@RequestMapping`), Django (`path`/`url`),
-/// Flask (`@app.route`), FastAPI (`@router.get`), Gin/Chi/net-http/Go 1.22, GoFrame (`g.Meta`),
-/// Rust (Actix/Axum/Rocket), ASP.NET (`[HttpGet]`/`MapGet`), Rails (`routes.rb`),
-/// Laravel (`Route::get`), Play (`conf/routes`), Vapor, Next.js/Nuxt/SvelteKit/Astro file routes!
+/// Express, NestJS (HTTP/GraphQL/WS/Microservices), React Router, Spring, Django (`urls.py`),
+/// Flask (stacked decorators, tuple methods, `add_resource`/`add_org_resource`), FastAPI (empty root & multi-line),
+/// Go (Gin/Chi/net-http/Go 1.22/#1259 guard/Gorilla `.Methods`), GoFrame, Rust (Actix/Axum/Rocket),
+/// ASP.NET, Rails, Laravel, Drupal (`*.routing.yml`), Play (`conf/routes`), Vapor (`grouped`/`group`/`use:`), & file-based routers.
+/// Strips ALL comments & docstrings first so commented-out routes NEVER emit phantom nodes!
 pub fn extract_framework_routes_from_source(rel_path: str, lang: str, source: str) -> Vec<SynthesizedRoute> {
+    if rel_path.ends_with(".routing.yml") {
+        return fw_extract_drupal_routing_yml(rel_path, source)
+    }
     let out: Vec<SynthesizedRoute> = []
     // File-based routes (Next.js / Nuxt / SvelteKit / Astro)
-    if rel_path.contains("/pages/") || rel_path.contains("/app/") && (rel_path.ends_with("page.tsx") || rel_path.ends_with("route.ts") || rel_path.ends_with("+page.svelte") || rel_path.ends_with(".astro") || rel_path.ends_with(".vue")) {
-        out.push(SynthesizedRoute { framework: "file-router", method: "ANY", path: rel_path.clone(), handler_name: path_basename(rel_path), file_path: rel_path.clone(), line: 1u32 })
+    if map_file_router_path(rel_path) is .Some(fr_path) {
+        out.push(SynthesizedRoute { framework: "file-router", method: "ANY", path: fr_path, handler_name: path_basename(rel_path), file_path: rel_path.clone(), line: 1u32 })
     }
-    let lines = source.lines()
+    let clean_source = strip_comments_for_lang(lang, source)
+    let lines = clean_source.lines()
     let class_prefix = ""
+    let nest_scope_kind = ""
+    let ws_namespace = ""
+    let vapor_groups: Map<str, str> = Map.new()
+    let is_django_urls = rel_path.ends_with("urls.py") || rel_path.contains("urls_")
+    let has_react_router_obj = (lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx")
+        && (clean_source.contains("createBrowserRouter") || clean_source.contains("createHashRouter")
+            || clean_source.contains("createMemoryRouter") || clean_source.contains("useRoutes("))
+
     for li in 0..lines.len() {
         let ln = (li + 1u64).to_u32()
         let t = lines[li].trim()
         if t.is_empty() { continue }
 
-        // Express: `app.get('/users', getUsers)` / `router.post('/items', createItem)`
-        if (lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx")
-            && (t.contains("app.get(") || t.contains("app.post(") || t.contains("app.put(") || t.contains("app.delete(") || t.contains("router.get(") || t.contains("router.post(") || t.contains("router.put(") || t.contains("router.delete(")) {
-            let rpath = pg_extract_quoted(t)
-            let method = if t.contains(".post(") { "POST" } else if t.contains(".put(") { "PUT" } else if t.contains(".delete(") { "DELETE" } else { "GET" }
-            let h = extract_last_ident_arg(t)
-            if !rpath.is_empty() {
-                out.push(SynthesizedRoute { framework: "express", method, path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+        // Play `conf/routes` (`GET /computers controllers.Application.list()`)
+        if lang == "play-routes" || rel_path == "conf/routes" || rel_path.ends_with(".routes") {
+            if t.starts_with("->") { continue }
+            let raw_parts = t.split(" ")
+            let toks: Vec<str> = []
+            for pi in 0..raw_parts.len() {
+                let tk = raw_parts[pi].trim()
+                if !tk.is_empty() { toks.push(tk.clone()) }
             }
-        }
-        // NestJS: `@Controller('users')` + `@Get(':id')`
-        if (lang == "typescript" || lang == "tsx") && t.starts_with("@Controller(") {
-            class_prefix = pg_extract_quoted(t)
-        }
-        if (lang == "typescript" || lang == "tsx") && (t.starts_with("@Get(") || t.starts_with("@Post(") || t.starts_with("@Put(") || t.starts_with("@Delete(") || t.starts_with("@Patch(")) {
-            let sub = pg_extract_quoted(t)
-            let full_p = if class_prefix.is_empty() { sub } else { "/$class_prefix/$sub" }
-            let method = if t.starts_with("@Post") { "POST" } else if t.starts_with("@Put") { "PUT" } else if t.starts_with("@Delete") { "DELETE" } else if t.starts_with("@Patch") { "PATCH" } else { "GET" }
-            let next_h = if li + 1u64 < lines.len() { extract_decl_name_simple(lines[li + 1u64]) } else { "" }
-            out.push(SynthesizedRoute { framework: "nestjs", method, path: full_p, handler_name: next_h, file_path: rel_path.clone(), line: ln })
-        }
-        // Spring / Java / Kotlin: `@RequestMapping` + `@GetMapping`/`@PostMapping`
-        if (lang == "java" || lang == "kotlin") && t.starts_with("@RequestMapping(") {
-            class_prefix = pg_extract_quoted(t)
-        }
-        if (lang == "java" || lang == "kotlin") && (t.starts_with("@GetMapping") || t.starts_with("@PostMapping") || t.starts_with("@PutMapping") || t.starts_with("@DeleteMapping")) {
-            let sub = pg_extract_quoted(t)
-            let full_p = if class_prefix.is_empty() { sub } else { "$class_prefix$sub" }
-            let method = if t.starts_with("@Post") { "POST" } else if t.starts_with("@Put") { "PUT" } else if t.starts_with("@Delete") { "DELETE" } else { "GET" }
-            let next_h = if li + 1u64 < lines.len() { extract_decl_name_simple(lines[li + 1u64]) } else { "" }
-            out.push(SynthesizedRoute { framework: "spring", method, path: full_p, handler_name: next_h, file_path: rel_path.clone(), line: ln })
-        }
-        // Python: Django `path('...', view)`, Flask `@app.route('...')`, FastAPI `@router.get('...')`
-        if lang == "python" {
-            if t.starts_with("@app.route(") || t.starts_with("@bp.route(") || t.starts_with("@router.get(") || t.starts_with("@router.post(") || t.starts_with("@app.get(") || t.starts_with("@app.post(") {
-                let rpath = pg_extract_quoted(t)
-                let method = if t.contains(".post(") { "POST" } else { "GET" }
-                let next_h = if li + 1u64 < lines.len() { extract_decl_name_simple(lines[li + 1u64]) } else { "" }
-                let fw = if t.contains(".route(") { "flask" } else { "fastapi" }
-                out.push(SynthesizedRoute { framework: fw, method, path: rpath, handler_name: next_h, file_path: rel_path.clone(), line: ln })
-            } else if t.starts_with("path(") || t.starts_with("re_path(") || t.starts_with("url(") {
-                let rpath = pg_extract_quoted(t)
-                let h = extract_last_ident_arg(t)
-                if !rpath.is_empty() {
-                    out.push(SynthesizedRoute { framework: "django", method: "ANY", path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+            if toks.len() >= 3u64 {
+                let m = toks[0]
+                if m == "GET" || m == "POST" || m == "PUT" || m == "DELETE" || m == "PATCH" || m == "HEAD" || m == "OPTIONS" {
+                    let h_raw = toks[2]
+                    let lp = try { h_raw.find("(")? } catch { std.NotFound => h_raw.len() }
+                    let h_tail = reference_name_tail(h_raw[0..lp].clone())
+                    out.push(SynthesizedRoute { framework: "play", method: m.clone(), path: toks[1].clone(), handler_name: h_tail, file_path: rel_path.clone(), line: ln })
                 }
             }
+            continue
         }
-        // Go: Gin/Chi/net-http (`r.GET("/x", h)`, `mux.HandleFunc("/x", h)`) & GoFrame (`g.Meta \`path:"/x" method:"get"\``)
-        if lang == "go" {
-            if t.contains(".GET(") || t.contains(".POST(") || t.contains(".PUT(") || t.contains(".DELETE(") || t.contains(".HandleFunc(") {
-                let rpath = pg_extract_quoted(t)
-                let method = if t.contains(".POST(") { "POST" } else if t.contains(".PUT(") { "PUT" } else if t.contains(".DELETE(") { "DELETE" } else { "GET" }
+
+        // JS/TS: Express + React Router + NestJS
+        if lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx" {
+            // React Router (`<Route ...>` + `createBrowserRouter`)
+            if t.contains("<Route ") || t.contains("<Route\t") || has_react_router_obj {
+                fw_extract_react_routes_on_line(t, rel_path, ln, has_react_router_obj, mut out)
+            }
+            // Express: `app.get('/users', getUsers)` / `router.post('/items', createItem)`
+            if t.contains("app.get(") || t.contains("app.post(") || t.contains("app.put(") || t.contains("app.delete(") || t.contains("app.patch(")
+                || t.contains("router.get(") || t.contains("router.post(") || t.contains("router.put(") || t.contains("router.delete(") || t.contains("router.patch(")
+            {
+                let rpath = (fw_extract_first_quoted(t) ?? "")
+                let method = if t.contains(".post(") { "POST" } else if t.contains(".put(") { "PUT" } else if t.contains(".delete(") { "DELETE" } else if t.contains(".patch(") { "PATCH" } else { "GET" }
                 let h = extract_last_ident_arg(t)
                 if !rpath.is_empty() {
+                    out.push(SynthesizedRoute { framework: "express", method, path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+                }
+            }
+            // NestJS class-level scopes: `@Controller`, `@Resolver`, `@WebSocketGateway`
+            if t.starts_with("@Controller(") {
+                nest_scope_kind = "controller"
+                class_prefix = (fw_extract_first_quoted(t) ?? "")
+                ws_namespace = ""
+            } else if t.starts_with("@Resolver(") || t == "@Resolver" {
+                nest_scope_kind = "resolver"
+                class_prefix = ""
+                ws_namespace = ""
+            } else if t.starts_with("@WebSocketGateway(") || t == "@WebSocketGateway" {
+                nest_scope_kind = "gateway"
+                class_prefix = ""
+                let ns = ""
+                if t.contains("namespace:") {
+                    let nidx = try { t.find("namespace:")? } catch { std.NotFound => 0u64 }
+                    ns = (fw_extract_first_quoted(t[(nidx + 10u64)..t.len()]) ?? "")
+                } else {
+                    ns = (fw_extract_first_quoted(t) ?? "")
+                }
+                ws_namespace = if ns.starts_with("/") { ns[1..ns.len()].clone() } else { ns }
+            }
+            // NestJS method decorators
+            if t.starts_with("@Get(") || t.starts_with("@Post(") || t.starts_with("@Put(") || t.starts_with("@Delete(") || t.starts_with("@Patch(") || t.starts_with("@Head(") || t.starts_with("@Options(") || t.starts_with("@All(") {
+                let sub = (fw_extract_first_quoted(t) ?? "")
+                let full_p = join_route_prefix(class_prefix, sub)
+                let method = if t.starts_with("@Post") { "POST" }
+                    else if t.starts_with("@Put") { "PUT" }
+                    else if t.starts_with("@Delete") { "DELETE" }
+                    else if t.starts_with("@Patch") { "PATCH" }
+                    else if t.starts_with("@Head") { "HEAD" }
+                    else if t.starts_with("@Options") { "OPTIONS" }
+                    else if t.starts_with("@All") { "ALL" }
+                    else { "GET" }
+                let next_h = skip_decorators_for_handler(lines, li + 1u64)
+                out.push(SynthesizedRoute { framework: "nestjs", method, path: full_p, handler_name: next_h, file_path: rel_path.clone(), line: ln })
+            } else if t.starts_with("@Query(") || t.starts_with("@Mutation(") || t.starts_with("@Subscription(") {
+                let lp_gql = try { t.find("(")? } catch { std.NotFound => t.len() }
+                let cp_gql = if lp_gql < t.len() { (fw_match_paren(t, lp_gql) ?? t.len()) } else { t.len() }
+                let trailing_gql = if cp_gql + 1u64 < t.len() { t[(cp_gql + 1u64)..t.len()].trim() } else { "" }
+                let next_h = skip_decorators_for_handler(lines, li + 1u64)
+                if trailing_gql.is_empty() && (nest_scope_kind == "resolver" || !next_h.is_empty()) {
+                    let op_name = ""
+                    if t.contains("name:") {
+                        let nidx = try { t.find("name:")? } catch { std.NotFound => 0u64 }
+                        op_name = (fw_extract_first_quoted(t[(nidx + 5u64)..t.len()]) ?? "")
+                    } else if !t.contains("=>") {
+                        op_name = (fw_extract_first_quoted(t) ?? "")
+                    }
+                    if op_name.is_empty() { op_name = next_h.clone() }
+                    let method = if t.starts_with("@Mutation") { "MUTATION" } else if t.starts_with("@Subscription") { "SUBSCRIPTION" } else { "QUERY" }
+                    out.push(SynthesizedRoute { framework: "nestjs", method, path: op_name, handler_name: next_h, file_path: rel_path.clone(), line: ln })
+                }
+            } else if t.starts_with("@MessagePattern(") || t.starts_with("@EventPattern(") {
+                let next_h = skip_decorators_for_handler(lines, li + 1u64)
+                let pat = (fw_extract_first_quoted(t) ?? "")
+                let final_p = if pat.is_empty() { next_h.clone() } else { pat }
+                let method = if t.starts_with("@EventPattern") { "EVENT" } else { "MESSAGE" }
+                out.push(SynthesizedRoute { framework: "nestjs", method, path: final_p, handler_name: next_h, file_path: rel_path.clone(), line: ln })
+            } else if t.starts_with("@SubscribeMessage(") {
+                let next_h = skip_decorators_for_handler(lines, li + 1u64)
+                let ev = (fw_extract_first_quoted(t) ?? "")
+                let ev_final = if ev.is_empty() { next_h.clone() } else { ev }
+                let full_ws = if !ws_namespace.is_empty() { "$ws_namespace:$ev_final" } else { ev_final }
+                out.push(SynthesizedRoute { framework: "nestjs", method: "WS", path: full_ws, handler_name: next_h, file_path: rel_path.clone(), line: ln })
+            }
+        }
+        // Spring / Java / Kotlin: `@RequestMapping` + `@GetMapping`/`@PostMapping`/`@PutMapping`/`@DeleteMapping`/`@PatchMapping`
+        if (lang == "java" || lang == "kotlin") && t.starts_with("@RequestMapping(") {
+            class_prefix = (fw_extract_first_quoted(t) ?? "")
+        }
+        if (lang == "java" || lang == "kotlin") && (t.starts_with("@GetMapping") || t.starts_with("@PostMapping") || t.starts_with("@PutMapping") || t.starts_with("@DeleteMapping") || t.starts_with("@PatchMapping")) {
+            let sub = (fw_extract_first_quoted(t) ?? "")
+            let full_p = join_route_prefix(class_prefix, sub)
+            let method = if t.starts_with("@Post") { "POST" } else if t.starts_with("@Put") { "PUT" } else if t.starts_with("@Delete") { "DELETE" } else if t.starts_with("@Patch") { "PATCH" } else { "GET" }
+            let next_h = skip_decorators_for_handler(lines, li + 1u64)
+            out.push(SynthesizedRoute { framework: "spring", method, path: full_p, handler_name: next_h, file_path: rel_path.clone(), line: ln })
+        }
+        // Python: Flask (`@app.route`/`@bp.route` + tuple methods + `add_resource`/`add_org_resource`), FastAPI (`@router.get("")` + multi-line), Django (`urls.py` only!)
+        if lang == "python" {
+            if t.starts_with("@") && (t.contains(".route(") || t.contains(".get(") || t.contains(".post(") || t.contains(".put(") || t.contains(".delete(") || t.contains(".patch(")) {
+                // Collect multi-line decorator arguments up to matching `)`
+                let dec_full = t.clone()
+                let dec_end_li = li
+                while !dec_full.contains(")") && dec_end_li + 1u64 < lines.len() && dec_end_li < li + 8u64 {
+                    dec_end_li += 1u64
+                    dec_full = "$dec_full ${lines[dec_end_li].trim()}"
+                }
+                let lp = try { dec_full.find("(")? } catch { std.NotFound => 0u64 }
+                let args_slice = if lp + 1u64 < dec_full.len() { dec_full[(lp + 1u64)..dec_full.len()] } else { "" }
+                let rpath_raw = (fw_extract_first_quoted(args_slice) ?? "")
+                let rpath = if rpath_raw.is_empty() { "/" } else { rpath_raw }
+                let fw = if dec_full.contains(".route(") { "flask" } else { "fastapi" }
+                let method = if dec_full.contains(".post(") { "POST" }
+                    else if dec_full.contains(".put(") { "PUT" }
+                    else if dec_full.contains(".delete(") { "DELETE" }
+                    else if dec_full.contains(".patch(") { "PATCH" }
+                    else if dec_full.contains("methods=") {
+                        let midx = try { dec_full.find("methods=")? } catch { std.NotFound => 0u64 }
+                        let first_m = fw_ascii_upper((fw_extract_first_quoted(dec_full[(midx + 8u64)..dec_full.len()]) ?? ""))
+                        if !first_m.is_empty() { first_m } else { "GET" }
+                    } else { "GET" }
+                let next_h = skip_decorators_for_handler(lines, dec_end_li + 1u64)
+                out.push(SynthesizedRoute { framework: fw, method, path: rpath, handler_name: next_h, file_path: rel_path.clone(), line: ln })
+            } else if t.contains(".add_resource(") || t.contains(".add_org_resource(") {
+                let is_org = t.contains(".add_org_resource(")
+                let pat_k = if is_org { ".add_org_resource(" } else { ".add_resource(" }
+                let lp = try { t.find(pat_k)? } catch { std.NotFound => 0u64 }
+                let (res_cls, _) = pg_read_ident_at(t, lp + pat_k.len())
+                let rpath = (fw_extract_first_quoted(t[(lp + pat_k.len())..t.len()]) ?? "")
+                if !rpath.is_empty() && !res_cls.is_empty() {
+                    out.push(SynthesizedRoute { framework: "flask", method: "ANY", path: rpath, handler_name: res_cls, file_path: rel_path.clone(), line: ln })
+                }
+            } else if is_django_urls && (t.contains("path(") || t.contains("re_path(") || t.contains("url(")) {
+                fw_extract_django_routes_on_line(t, rel_path, ln, mut out)
+            }
+        }
+        // Go: `#1259` require leading `/` or Go 1.22 `"METHOD /..."`; strip `.Methods(...)`; chi lowercase `.Put`/`.Get`; GoFrame `g.Meta`
+        if lang == "go" {
+            if t.contains(".GET(") || t.contains(".POST(") || t.contains(".PUT(") || t.contains(".DELETE(") || t.contains(".PATCH(")
+                || t.contains(".Get(") || t.contains(".Post(") || t.contains(".Put(") || t.contains(".Delete(") || t.contains(".Patch(")
+                || t.contains(".HandleFunc(") || t.contains(".Handle(")
+            {
+                let raw_pat = (fw_extract_first_quoted(t) ?? "")
+                let method = if t.contains(".POST(") || t.contains(".Post(") { "POST" }
+                    else if t.contains(".PUT(") || t.contains(".Put(") { "PUT" }
+                    else if t.contains(".DELETE(") || t.contains(".Delete(") { "DELETE" }
+                    else if t.contains(".PATCH(") || t.contains(".Patch(") { "PATCH" }
+                    else if t.contains(".GET(") || t.contains(".Get(") { "GET" }
+                    else { "ANY" }
+                let rpath = ""
+                if raw_pat.starts_with("/") {
+                    rpath = raw_pat.clone()
+                } else if raw_pat.starts_with("GET /") || raw_pat.starts_with("POST /") || raw_pat.starts_with("PUT /") || raw_pat.starts_with("DELETE /") || raw_pat.starts_with("PATCH /") || raw_pat.starts_with("HEAD /") || raw_pat.starts_with("OPTIONS /") {
+                    let sp = try { raw_pat.find(" ")? } catch { std.NotFound => 0u64 }
+                    if sp > 0u64 {
+                        method = raw_pat[0..sp].clone()
+                        rpath = raw_pat[(sp + 1u64)..raw_pat.len()].trim().clone()
+                    }
+                }
+                if !rpath.is_empty() {
+                    let m_idx = try { t.find(".Methods(")? } catch { std.NotFound => t.len() }
+                    if m_idx < t.len() && method == "ANY" {
+                        let gm = fw_ascii_upper((fw_extract_first_quoted(t[m_idx..t.len()]) ?? ""))
+                        if !gm.is_empty() { method = gm }
+                    }
+                    let call_part = t[0..m_idx]
+                    let h = extract_last_ident_arg(call_part)
                     out.push(SynthesizedRoute { framework: "go-http", method, path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
                 }
             } else if t.contains("g.Meta") && t.contains("path:") {
                 let pidx = try { t.find("path:")? } catch { std.NotFound => 0u64 }
-                let rpath = pg_extract_quoted(t[pidx..t.len()])
+                let rpath = (fw_extract_first_quoted(t[(pidx + 5u64)..t.len()]) ?? "")
+                let gf_method = "ANY"
+                if t.contains("method:") {
+                    let midx = try { t.find("method:")? } catch { std.NotFound => 0u64 }
+                    let mraw = fw_ascii_upper((fw_extract_first_quoted(t[(midx + 7u64)..t.len()]) ?? ""))
+                    if !mraw.is_empty() { gf_method = mraw }
+                }
                 if !rpath.is_empty() {
-                    out.push(SynthesizedRoute { framework: "goframe", method: "ANY", path: rpath, handler_name: "", file_path: rel_path.clone(), line: ln })
+                    out.push(SynthesizedRoute { framework: "goframe", method: gf_method, path: rpath, handler_name: "", file_path: rel_path.clone(), line: ln })
                 }
             }
         }
-        // Rust: Actix/Rocket (`#[get("/x")]`) & Axum (`.route("/x", get(handler))`)
+        // Rust: Actix (`#[get("/x")]`, `web::resource(...)`, `App::new().route(..., web::get().to(...))`), Rocket (`routes![...]`), Axum (`.route("/user", get(a).put(b))`)
         if lang == "rust" {
-            if t.starts_with("#[get(") || t.starts_with("#[post(") || t.starts_with("#[put(") || t.starts_with("#[delete(") {
-                let rpath = pg_extract_quoted(t)
-                let method = if t.starts_with("#[post") { "POST" } else if t.starts_with("#[put") { "PUT" } else if t.starts_with("#[delete") { "DELETE" } else { "GET" }
-                let next_h = if li + 1u64 < lines.len() { extract_decl_name_simple(lines[li + 1u64]) } else { "" }
+            if t.starts_with("#[get(") || t.starts_with("#[post(") || t.starts_with("#[put(") || t.starts_with("#[delete(") || t.starts_with("#[patch(") {
+                let rpath = (fw_extract_first_quoted(t) ?? "")
+                let method = if t.starts_with("#[post") { "POST" } else if t.starts_with("#[put") { "PUT" } else if t.starts_with("#[delete") { "DELETE" } else if t.starts_with("#[patch") { "PATCH" } else { "GET" }
+                let next_h = skip_decorators_for_handler(lines, li + 1u64)
                 out.push(SynthesizedRoute { framework: "rust-web", method, path: rpath, handler_name: next_h, file_path: rel_path.clone(), line: ln })
-            } else if t.contains(".route(") {
-                let rpath = pg_extract_quoted(t)
-                let h = extract_last_ident_arg(t)
-                if !rpath.is_empty() {
-                    out.push(SynthesizedRoute { framework: "axum", method: "ANY", path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+            } else if t.contains("web::resource(") {
+                let r_full = t.clone()
+                let re_li = li
+                while !r_full.contains(".to(") && re_li + 1u64 < lines.len() && re_li < li + 4u64 {
+                    re_li += 1u64
+                    r_full = "$r_full ${lines[re_li].trim()}"
                 }
+                let rpos = try { r_full.find("web::resource(")? } catch { std.NotFound => 0u64 }
+                let rpath = (fw_extract_first_quoted(r_full[(rpos + 14u64)..r_full.len()]) ?? "")
+                if !rpath.is_empty() {
+                    let actix_verbs: Vec<(str, str)> = [
+                        ("web::get().to(", "GET"), ("web::post().to(", "POST"),
+                        ("web::put().to(", "PUT"), ("web::delete().to(", "DELETE"), ("web::patch().to(", "PATCH"),
+                    ]
+                    let emitted = false
+                    for vi in 0..actix_verbs.len() {
+                        let (vp, vm) = actix_verbs[vi]
+                        if r_full.contains(vp) {
+                            let vpos = try { r_full.find(vp)? } catch { std.NotFound => 0u64 }
+                            let (h_ac, _) = pg_read_dotted_at(r_full, vpos + vp.len())
+                            let h_tail = reference_name_tail(h_ac)
+                            if !h_tail.is_empty() {
+                                out.push(SynthesizedRoute { framework: "actix", method: vm.clone(), path: rpath.clone(), handler_name: h_tail, file_path: rel_path.clone(), line: ln })
+                                emitted = true
+                            }
+                        }
+                    }
+                    if !emitted && r_full.contains(".to(") {
+                        let tpos = try { r_full.find(".to(")? } catch { std.NotFound => 0u64 }
+                        let (h_ac, _) = pg_read_dotted_at(r_full, tpos + 4u64)
+                        let h_tail = reference_name_tail(h_ac)
+                        if !h_tail.is_empty() {
+                            out.push(SynthesizedRoute { framework: "actix", method: "ANY", path: rpath, handler_name: h_tail, file_path: rel_path.clone(), line: ln })
+                        }
+                    }
+                }
+            } else if t.contains(".route(") {
+                let r_full = t.clone()
+                let re_li = li
+                while !r_full.contains(")") && re_li + 1u64 < lines.len() && re_li < li + 5u64 {
+                    re_li += 1u64
+                    r_full = "$r_full ${lines[re_li].trim()}"
+                }
+                let rpath = (fw_extract_first_quoted(r_full) ?? "")
+                if !rpath.is_empty() {
+                    let actix_verbs: Vec<(str, str)> = [
+                        ("web::get().to(", "GET"), ("web::post().to(", "POST"),
+                        ("web::put().to(", "PUT"), ("web::delete().to(", "DELETE"), ("web::patch().to(", "PATCH"),
+                    ]
+                    let emitted_any = false
+                    for vi in 0..actix_verbs.len() {
+                        let (vp, vm) = actix_verbs[vi]
+                        if r_full.contains(vp) {
+                            let vpos = try { r_full.find(vp)? } catch { std.NotFound => 0u64 }
+                            let (h_ac, _) = pg_read_dotted_at(r_full, vpos + vp.len())
+                            let h_tail = reference_name_tail(h_ac)
+                            if !h_tail.is_empty() {
+                                out.push(SynthesizedRoute { framework: "actix", method: vm.clone(), path: rpath.clone(), handler_name: h_tail, file_path: rel_path.clone(), line: ln })
+                                emitted_any = true
+                            }
+                        }
+                    }
+                    if !emitted_any {
+                        let verbs: Vec<(str, str)> = [("get(", "GET"), ("post(", "POST"), ("put(", "PUT"), ("delete(", "DELETE"), ("patch(", "PATCH")]
+                        for vi in 0..verbs.len() {
+                            let (vp, vm) = verbs[vi]
+                            if r_full.contains(vp) {
+                                let vpos = try { r_full.find(vp)? } catch { std.NotFound => 0u64 }
+                                let (h_ax, _) = pg_read_dotted_at(r_full, vpos + vp.len())
+                                let h_tail = reference_name_tail(h_ax)
+                                if !h_tail.is_empty() {
+                                    out.push(SynthesizedRoute { framework: "axum", method: vm.clone(), path: rpath.clone(), handler_name: h_tail, file_path: rel_path.clone(), line: ln })
+                                    emitted_any = true
+                                }
+                            }
+                        }
+                    }
+                    if !emitted_any {
+                        let h = extract_last_ident_arg(r_full)
+                        out.push(SynthesizedRoute { framework: "axum", method: "ANY", path: rpath, handler_name: h, file_path: rel_path.clone(), line: ln })
+                    }
+                }
+            }
+            if t.contains("routes![") && !t.contains("rocket::routes![") {
+                let rpos = try { t.find("routes![")? } catch { std.NotFound => 0u64 }
+                let rb = try { t[rpos..t.len()].find("]")? } catch { std.NotFound => 0u64 }
+                if rb > 8u64 {
+                    let inner = t[(rpos + 8u64)..(rpos + rb)].clone()
+                    let items = inner.split(",")
+                    for ii in 0..items.len() {
+                        let h_raw = items[ii].trim()
+                        let h_tail = reference_name_tail(h_raw)
+                        if !h_tail.is_empty() {
+                            out.push(SynthesizedRoute { framework: "rocket", method: "ANY", path: "/$h_tail", handler_name: h_tail, file_path: rel_path.clone(), line: ln })
+                        }
+                    }
+                }
+            }
+        }
+        // Swift Vapor: `.grouped("todos")`, `.group(":todoID") { todo in ... }`, multi-segment `"users", User.parameter, "edit", use: self.handler`
+        if lang == "swift" {
+            if t.contains(".grouped(") && t.contains("=") {
+                let eq = try { t.find("=")? } catch { std.NotFound => 0u64 }
+                let lhs = t[0..eq].trim().replace("let ", "").replace("var ", "").trim().clone()
+                let rhs = t[(eq + 1u64)..t.len()].trim()
+                let rdot = try { rhs.find(".")? } catch { std.NotFound => 0u64 }
+                let base_recv = if rdot > 0u64 { rhs[0..rdot].trim() } else { "" }
+                let base_pfx = (vapor_groups.lookup(base_recv) ?? "")
+                let segs = fw_extract_all_quoted(rhs)
+                let seg = std.text.join(segs, "/")
+                if !lhs.is_empty() && !seg.is_empty() {
+                    vapor_groups.insert(lhs, join_route_prefix(base_pfx, seg))
+                }
+            } else if t.contains(".group(") && t.contains("{") {
+                let gpos = try { t.find(".group(")? } catch { std.NotFound => 0u64 }
+                let recv = t[0..gpos].trim()
+                let base_pfx = (vapor_groups.lookup(recv) ?? "")
+                let lb = try { t.find("{")? } catch { std.NotFound => t.len() }
+                let segs = fw_extract_all_quoted(t[gpos..lb])
+                let seg = std.text.join(segs, "/")
+                let combined = join_route_prefix(base_pfx, seg)
+                if lb + 1u64 < t.len() {
+                    let after_lb = t[(lb + 1u64)..t.len()].trim()
+                    let (param, _) = pg_read_ident_at(after_lb, 0u64)
+                    if !param.is_empty() {
+                        vapor_groups.insert(param, combined)
+                    }
+                }
+            } else if t.contains("use:") && (t.contains(".get(") || t.contains(".post(") || t.contains(".put(") || t.contains(".delete(") || t.contains(".patch(")) {
+                let dot = try { t.find(".")? } catch { std.NotFound => 0u64 }
+                let recv = t[0..dot].trim()
+                let pfx = (vapor_groups.lookup(recv) ?? "")
+                let upos = try { t.find("use:")? } catch { std.NotFound => t.len() }
+                let segs = fw_extract_all_quoted(t[dot..upos])
+                let seg = std.text.join(segs, "/")
+                let full_vp = join_route_prefix(pfx, seg)
+                let method = if t.contains(".post(") { "POST" } else if t.contains(".put(") { "PUT" } else if t.contains(".delete(") { "DELETE" } else if t.contains(".patch(") { "PATCH" } else { "GET" }
+                let urest = if upos + 4u64 < t.len() { t[(upos + 4u64)..t.len()].trim().replace("self.", "") } else { "" }
+                let (h_vp, _) = pg_read_ident_at(urest, 0u64)
+                out.push(SynthesizedRoute { framework: "vapor", method, path: full_vp, handler_name: h_vp, file_path: rel_path.clone(), line: ln })
             }
         }
         // C# ASP.NET: `[HttpGet("...")]` / `.MapGet("...", Handler)`
         if lang == "csharp" {
-            if t.starts_with("[Route(") { class_prefix = pg_extract_quoted(t) }
+            if t.starts_with("[Route(") { class_prefix = (fw_extract_first_quoted(t) ?? "") }
             if t.starts_with("[HttpGet") || t.starts_with("[HttpPost") || t.starts_with("[HttpPut") || t.starts_with("[HttpDelete") {
-                let sub = pg_extract_quoted(t)
+                let sub = (fw_extract_first_quoted(t) ?? "")
                 let method = if t.starts_with("[HttpPost") { "POST" } else if t.starts_with("[HttpPut") { "PUT" } else if t.starts_with("[HttpDelete") { "DELETE" } else { "GET" }
-                let next_h = if li + 1u64 < lines.len() { extract_decl_name_simple(lines[li + 1u64]) } else { "" }
-                out.push(SynthesizedRoute { framework: "aspnet", method, path: "$class_prefix/$sub", handler_name: next_h, file_path: rel_path.clone(), line: ln })
+                let next_h = skip_decorators_for_handler(lines, li + 1u64)
+                out.push(SynthesizedRoute { framework: "aspnet", method, path: join_route_prefix(class_prefix, sub), handler_name: next_h, file_path: rel_path.clone(), line: ln })
             } else if t.contains(".MapGet(") || t.contains(".MapPost(") || t.contains(".MapPut(") || t.contains(".MapDelete(") {
-                let rpath = pg_extract_quoted(t)
+                let rpath = (fw_extract_first_quoted(t) ?? "")
                 let method = if t.contains(".MapPost") { "POST" } else if t.contains(".MapPut") { "PUT" } else if t.contains(".MapDelete") { "DELETE" } else { "GET" }
                 let h = extract_last_ident_arg(t)
                 if !rpath.is_empty() {
@@ -482,18 +1704,54 @@ pub fn extract_framework_routes_from_source(rel_path: str, lang: str, source: st
                 }
             }
         }
-        // Ruby Rails (`get '/x' => 'users#index'`) & PHP Laravel (`Route::get('/x', [Ctrl::class, 'index'])`)
-        if lang == "ruby" && (t.starts_with("get ") || t.starts_with("post ") || t.starts_with("put ") || t.starts_with("delete ") || t.starts_with("resources ")) {
-            let rpath = pg_extract_quoted(t)
-            let method = if t.starts_with("post") { "POST" } else if t.starts_with("put") { "PUT" } else if t.starts_with("delete") { "DELETE" } else { "GET" }
-            if !rpath.is_empty() {
-                out.push(SynthesizedRoute { framework: "rails", method, path: rpath, handler_name: "", file_path: rel_path.clone(), line: ln })
+        // Ruby Rails (`get '/u', to: 'users#index'` / `resources :posts`)
+        if lang == "ruby" && (t.starts_with("get ") || t.starts_with("post ") || t.starts_with("put ") || t.starts_with("delete ") || t.starts_with("patch ") || t.starts_with("resources ") || t.starts_with("resource ")) {
+            if t.starts_with("resources ") || t.starts_with("resource ") {
+                let col = try { t.find(":")? } catch { std.NotFound => 0u64 }
+                if col > 0u64 {
+                    let (rnm, _) = pg_read_ident_at(t, col + 1u64)
+                    if !rnm.is_empty() {
+                        out.push(SynthesizedRoute { framework: "rails", method: "ANY", path: "/$rnm", handler_name: "$rnm#index", file_path: rel_path.clone(), line: ln })
+                    }
+                }
+            } else {
+                let rpath = (fw_extract_first_quoted(t) ?? "")
+                let method = if t.starts_with("post") { "POST" } else if t.starts_with("put") { "PUT" } else if t.starts_with("delete") { "DELETE" } else if t.starts_with("patch") { "PATCH" } else { "GET" }
+                let h_rb = ""
+                if t.contains("to:") {
+                    let to_p = try { t.find("to:")? } catch { std.NotFound => 0u64 }
+                    h_rb = (fw_extract_first_quoted(t[(to_p + 3u64)..t.len()]) ?? "")
+                } else if t.contains("=>") {
+                    let ar_p = try { t.find("=>")? } catch { std.NotFound => 0u64 }
+                    h_rb = (fw_extract_first_quoted(t[(ar_p + 2u64)..t.len()]) ?? "")
+                }
+                if !rpath.is_empty() {
+                    out.push(SynthesizedRoute { framework: "rails", method, path: rpath, handler_name: h_rb, file_path: rel_path.clone(), line: ln })
+                }
             }
         }
+        // PHP Laravel (`Route::get('/u', [UserController::class, 'index'])`, `'UserController@store'`, `Route::resource('users', UserController::class)`)
         if lang == "php" && t.contains("Route::") {
-            let rpath = pg_extract_quoted(t)
+            let rpath = (fw_extract_first_quoted(t) ?? "")
+            let method = if t.contains("Route::post") { "POST" } else if t.contains("Route::put") { "PUT" } else if t.contains("Route::delete") { "DELETE" } else if t.contains("Route::patch") { "PATCH" } else if t.contains("Route::get") { "GET" } else { "ANY" }
+            let h_php = ""
+            if t.contains("[") && t.contains("::class") {
+                let lb = try { t.find("[")? } catch { std.NotFound => 0u64 }
+                let (ctrl, _) = pg_read_ident_at(t, lb + 1u64)
+                let act = (fw_extract_first_quoted(t[lb..t.len()]) ?? "")
+                if !ctrl.is_empty() && !act.is_empty() { h_php = "$ctrl@$act" } else if !ctrl.is_empty() { h_php = ctrl }
+            } else if t.contains(",") {
+                let comma = try { t.find(",")? } catch { std.NotFound => 0u64 }
+                let rhs = t[(comma + 1u64)..t.len()].trim()
+                if fw_extract_first_quoted(rhs) is .Some(q_h) {
+                    h_php = q_h
+                } else if rhs.contains("::class") {
+                    let (ctrl, _) = pg_read_ident_at(rhs, 0u64)
+                    h_php = ctrl
+                }
+            }
             if !rpath.is_empty() {
-                out.push(SynthesizedRoute { framework: "laravel", method: "ANY", path: rpath, handler_name: "", file_path: rel_path.clone(), line: ln })
+                out.push(SynthesizedRoute { framework: "laravel", method, path: rpath, handler_name: h_php, file_path: rel_path.clone(), line: ln })
             }
         }
     }
@@ -504,8 +1762,8 @@ priv fn extract_decl_name_simple(line: str) -> str {
     let t = line.trim()
     let p = try { t.find("(")? } catch { std.NotFound => return "" }
     let pre = t[0..p].trim()
-    let sp = try { pre.rfind(" ")? } catch { std.NotFound => 0u64 }
-    if sp + 1u64 < pre.len() { pre[(sp + 1u64)..pre.len()].clone() } else { pre.clone() }
+    let sp = try { pre.rfind(" ")? } catch { std.NotFound => std.u64.MAX }
+    if sp != std.u64.MAX && sp + 1u64 < pre.len() { pre[(sp + 1u64)..pre.len()].clone() } else { pre.clone() }
 }
 
 priv fn extract_last_ident_arg(line: str) -> str {
@@ -516,7 +1774,7 @@ priv fn extract_last_ident_arg(line: str) -> str {
     reference_name_tail(id)
 }
 
-/// Synthesizes cross-component EventEmitter / Spring `@EventListener` / C-FnPtr / interface-override
+/// Synthesizes whole-graph callback / override / virtual-dispatch / Go-gRPC / Kotlin-expect-actual
 /// heuristic edges across the whole graph (`S077`–`S080`).
 pub fn synthesize_graph_callback_edges(
     nodes: Vec<GraphNode>,
@@ -526,48 +1784,215 @@ pub fn synthesize_graph_callback_edges(
     let seen: Set<(u64, u64)> = Set.with_capacity<(u64, u64)>(existing_edges.len() + 64u64)
     for i in 0..existing_edges.len() { seen.insert(compact_edge_exact_key(existing_edges[i])) }
 
-    // 1. Interface-override synthesis (`callback-synthesizer.ts:1064`):
-    //    When Class implements Interface, link Class.method -> Interface.method (`overrides`, kind 7u8).
-    let iface_methods: Map<str, Vec<u32>> = Map.new()
+    // Build owner map from BOTH `contains` edges (0u8) and `qualified_name` (`Owner.m` or `Owner::m`)
+    let owner_by_node: Map<u32, str> = Map.new()
+    for ei in 0..existing_edges.len() {
+        let e = existing_edges[ei]
+        if e.kind_code == 0u8 {
+            let si = e.src_idx.to_u64()
+            let di = e.dst_idx.to_u64()
+            if si < nodes.len() && di < nodes.len() {
+                let sk = nodes[si].kind
+                if sk == "class" || sk == "struct" || sk == "interface" || sk == "trait" || sk == "protocol" {
+                    owner_by_node.insert(e.dst_idx, nodes[si].name.clone())
+                }
+            }
+        }
+    }
+
+    // 1. Interface-override (`Child.m -> Base.m`, kind 10) AND Virtual/Abstract/Interface/Anon dispatch (`Base.m -> Child.m`, kind 1)
+    let owners_by_file: Map<str, Vec<u32>> = Map.new()
+    for ci in 0..nodes.len() {
+        let cnd = nodes[ci]
+        let ck = cnd.kind
+        if ck == "class" || ck == "struct" || ck == "interface" || ck == "trait" || ck == "protocol" {
+            let v = (owners_by_file.lookup(cnd.file_path) ?? [])
+            v.push(ci.to_u32())
+            owners_by_file.insert(cnd.file_path.clone(), v)
+        }
+    }
+    let methods_by_owner_name: Map<str, Vec<u32>> = Map.new()
+    let methods_by_owner: Map<str, Vec<u32>> = Map.new()
+    let owner_of_idx: Vec<str> = Vec.with_capacity<str>(nodes.len())
     for ni in 0..nodes.len() {
         let nd = nodes[ni]
-        if nd.kind == "method" {
-            let own = extract_owner_part_fw(nd.qualified_name)
-            if !own.is_empty() {
-                let k = "$own.${nd.name}"
-                if iface_methods.lookup(k) is .Some(v) {
-                    v.push(ni.to_u32())
-                    iface_methods.insert(k, v)
-                } else {
-                    iface_methods.insert(k, [ni.to_u32()])
+        let own = if nd.qualified_name.contains("$$anon@") {
+            extract_owner_part_fw(nd.qualified_name)
+        } else {
+            (owner_by_node.lookup(ni.to_u32()) ?? "")
+        }
+        if own.is_empty() { own = extract_owner_part_fw(nd.qualified_name) }
+        if own.is_empty() && nd.kind == "method" {
+            // Fallback for single-line interface/class methods emitted without owner (e.g. `interface UserService { void toLogin(); }`)
+            let best_span: u32 = std.u32.MAX
+            let best_prev_ln: u32 = 0u32
+            let span_own = ""
+            let prev_own = ""
+            if owners_by_file.lookup(nd.file_path) is .Some(cands) {
+                for ki in 0..cands.len() {
+                    let cnd = nodes[cands[ki].to_u64()]
+                    if cnd.end_line >= cnd.start_line && nd.start_line >= cnd.start_line && nd.start_line <= cnd.end_line {
+                        let sp = cnd.end_line - cnd.start_line
+                        if sp <= best_span {
+                            best_span = sp
+                            span_own = cnd.name.clone()
+                        }
+                    } else if cnd.start_line <= nd.start_line && cnd.start_line >= best_prev_ln {
+                        best_prev_ln = cnd.start_line
+                        prev_own = cnd.name.clone()
+                    }
                 }
+            }
+            own = if !span_own.is_empty() { span_own } else { prev_own }
+        }
+        owner_of_idx.push(own.clone())
+        if nd.kind == "method" && !own.is_empty() {
+            let k = "$own.${nd.name}"
+            if methods_by_owner_name.lookup(k) is .Some(v) {
+                v.push(ni.to_u32())
+                methods_by_owner_name.insert(k, v)
+            } else {
+                methods_by_owner_name.insert(k, [ni.to_u32()])
+            }
+            if methods_by_owner.lookup(own) is .Some(vo) {
+                vo.push(ni.to_u32())
+                methods_by_owner.insert(own.clone(), vo)
+            } else {
+                methods_by_owner.insert(own.clone(), [ni.to_u32()])
             }
         }
     }
     for ei in 0..existing_edges.len() {
         let e = existing_edges[ei]
         if e.kind_code != 5u8 && e.kind_code != 4u8 { continue } // implements or extends
-        let child_cls = nodes[e.src_idx.to_u64()].name
-        let base_cls = nodes[e.dst_idx.to_u64()].name
+        let ci = e.src_idx.to_u64()
+        let bi_cls = e.dst_idx.to_u64()
+        if ci >= nodes.len() || bi_cls >= nodes.len() { continue }
+        let child_nd = nodes[ci]
+        let base_nd = nodes[bi_cls]
+        let child_cls = child_nd.name
+        let base_cls = base_nd.name
         if child_cls.is_empty() || base_cls.is_empty() { continue }
-        for ni in 0..nodes.len() {
-            let nd = nodes[ni]
-            if nd.kind == "method" && extract_owner_part_fw(nd.qualified_name) == child_cls {
-                if iface_methods.lookup("$base_cls.${nd.name}") is .Some(bases) {
+        let base_is_iface = base_nd.kind == "interface" || base_nd.kind == "trait" || base_nd.kind == "protocol" || base_nd.is_abstract || base_nd.signature.contains("abstract ")
+        let child_is_anon = child_cls.contains("$$anon@")
+        if methods_by_owner.lookup(child_cls) is .Some(cmeths) {
+            for mi in 0..cmeths.len() {
+                let ni_u32 = cmeths[mi]
+                let nd = nodes[ni_u32.to_u64()]
+                if methods_by_owner_name.lookup("$base_cls.${nd.name}") is .Some(bases) {
                     for bi in 0..bases.len() {
-                        let ce = CompactEdge {
-                            src_idx: ni.to_u32(), dst_idx: bases[bi],
+                        let b_idx = bases[bi]
+                        let b_nd = nodes[b_idx.to_u64()]
+                        // Child.m -> Base.m (`overrides`, kind 10)
+                        let ce_ov = CompactEdge {
+                            src_idx: ni_u32, dst_idx: b_idx,
                             line: nd.start_line.to_i32(), col: 0u16,
-                            kind_code: 10u8, // overrides
-                            prov_code: 2u8, // heuristic
+                            kind_code: 10u8, prov_code: 2u8,
                         }
-                        let ek = compact_edge_exact_key(ce)
-                        if !seen.contains(ek) { seen.insert(ek); out.push(ce) }
+                        let ek_ov = compact_edge_exact_key(ce_ov)
+                        if !seen.contains(ek_ov) { seen.insert(ek_ov); out.push(ce_ov) }
+
+                        // Base.m -> Child.m (`calls`, kind 1) for virtual/abstract/interface/anon dispatch!
+                        let is_virt = base_is_iface || child_is_anon || b_nd.is_abstract
+                            || b_nd.signature.contains("virtual ") || b_nd.signature.contains("abstract ")
+                            || nd.signature.contains("override")
+                        if is_virt && b_idx != ni_u32 {
+                            let ce_disp = CompactEdge {
+                                src_idx: b_idx, dst_idx: ni_u32,
+                                line: b_nd.start_line.to_i32(), col: 0u16,
+                                kind_code: 1u8, prov_code: 2u8,
+                            }
+                            let ek_d = compact_edge_exact_key(ce_disp)
+                            if !seen.contains(ek_d) { seen.insert(ek_d); out.push(ce_disp) }
+                        }
                     }
                 }
             }
         }
     }
+
+    // 2. Go gRPC `Unimplemented*Server` stub -> hand-written impl bridge (excludes generated `*_grpc.pb.go` & `*Client`)
+    let grpc_stubs: Vec<(u32, str)> = []
+    let go_impl_by_name: Map<str, Vec<u32>> = Map.new()
+    for ni in 0..nodes.len() {
+        let nd = nodes[ni]
+        if nd.language != "go" || nd.kind != "method" { continue }
+        let own = owner_of_idx[ni]
+        if own.starts_with("Unimplemented") && own.ends_with("Server")
+            && !nd.name.starts_with("mustEmbedUnimplemented") && nd.name != "testEmbeddedByValue"
+        {
+            grpc_stubs.push((ni.to_u32(), nd.name.clone()))
+        } else if !nd.file_path.ends_with("_grpc.pb.go") && !nd.file_path.ends_with(".pb.go")
+            && !own.starts_with("Unimplemented") && !own.ends_with("Client")
+        {
+            let v = (go_impl_by_name.lookup(nd.name) ?? [])
+            v.push(ni.to_u32())
+            go_impl_by_name.insert(nd.name.clone(), v)
+        }
+    }
+    if !grpc_stubs.is_empty() {
+        for si in 0..grpc_stubs.len() {
+            let (stub_idx, mname) = grpc_stubs[si]
+            if go_impl_by_name.lookup(mname) is .Some(cands) {
+                for ci in 0..cands.len() {
+                    let dst_idx = cands[ci]
+                    if dst_idx == stub_idx { continue }
+                    let ce = CompactEdge {
+                        src_idx: stub_idx, dst_idx,
+                        line: nodes[stub_idx.to_u64()].start_line.to_i32(), col: 0u16,
+                        kind_code: 1u8, prov_code: 2u8,
+                    }
+                    let ek = compact_edge_exact_key(ce)
+                    if !seen.contains(ek) { seen.insert(ek); out.push(ce) }
+                }
+            }
+        }
+    }
+
+    // 3. Kotlin Multiplatform `expect` -> `actual` bridge across files (#1212)
+    let kt_expects: Vec<u32> = []
+    let kt_actuals: Map<str, Vec<u32>> = Map.new()
+    let kt_actuals_by_name: Map<str, Vec<u32>> = Map.new()
+    for ni in 0..nodes.len() {
+        let nd = nodes[ni]
+        if nd.language != "kotlin" { continue }
+        let is_exp = nd.signature.starts_with("expect ") || nd.signature.contains(" expect ") || nd.decorators.contains("expect")
+        let is_act = nd.signature.starts_with("actual ") || nd.signature.contains(" actual ") || nd.decorators.contains("actual")
+        if is_exp { kt_expects.push(ni.to_u32()) }
+        if is_act {
+            let k = "${nd.kind}:${nd.name}"
+            let cur = (kt_actuals.lookup(k) ?? [])
+            cur.push(ni.to_u32())
+            kt_actuals.insert(k, cur)
+            let cur_n = (kt_actuals_by_name.lookup(nd.name) ?? [])
+            cur_n.push(ni.to_u32())
+            kt_actuals_by_name.insert(nd.name.clone(), cur_n)
+        }
+    }
+    for ei in 0..kt_expects.len() {
+        let ex_idx = kt_expects[ei]
+        let ex_nd = nodes[ex_idx.to_u64()]
+        let k = "${ex_nd.kind}:${ex_nd.name}"
+        let acts_opt: Option<Vec<u32>> = if kt_actuals.lookup(k) is .Some(v) {
+            Option.Some(v)
+        } else {
+            kt_actuals_by_name.lookup(ex_nd.name)
+        }
+        if acts_opt is .Some(acts) {
+            for ai in 0..acts.len() {
+                let ac_idx = acts[ai]
+                if nodes[ac_idx.to_u64()].file_path == ex_nd.file_path { continue }
+                let ce = CompactEdge {
+                    src_idx: ex_idx, dst_idx: ac_idx,
+                    line: ex_nd.start_line.to_i32(), col: 0u16,
+                    kind_code: 1u8, prov_code: 2u8,
+                }
+                let ek = compact_edge_exact_key(ce)
+                if !seen.contains(ek) { seen.insert(ek); out.push(ce) }
+            }
+        }
+    }
+
     out
 }
 
@@ -576,5 +2001,1068 @@ priv fn extract_owner_part_fw(qn: str) -> str {
     if sep == 0u64 || sep + 2u64 >= qn.len() { return "" }
     let rhs = qn[(sep + 2u64)..qn.len()]
     let dot = try { rhs.rfind(".")? } catch { std.NotFound => 0u64 }
-    if dot > 0u64 { rhs[0..dot].clone() } else { "" }
+    let own = if dot > 0u64 {
+        rhs[0..dot].clone()
+    } else {
+        // Also handle `file::Owner::method`, `pkg::Owner::method`, or bare `Owner::method`
+        let prefix = qn[0..sep]
+        let prev_sep = try { prefix.rfind("::")? } catch { std.NotFound => std.u64.MAX }
+        if prev_sep != std.u64.MAX && prev_sep + 2u64 < prefix.len() {
+            prefix[(prev_sep + 2u64)..prefix.len()].clone()
+        } else if !prefix.is_empty() && !prefix.contains("/") && !prefix.contains(".") {
+            prefix.clone()
+        } else {
+            ""
+        }
+    }
+    if own.starts_with("<") && own.ends_with(">") && own.len() > 2u64 {
+        return own[1..(own.len() - 1u64)].clone()
+    }
+    own
+}
+
+// ---------------------------------------------------------------------------
+// 5. Complete C/C++ Function-Pointer Dispatch Engine (`c-fnptr-synthesizer.ts`)
+// ---------------------------------------------------------------------------
+
+priv struct CStructField {
+    name: str
+    is_fnptr: bool
+}
+
+priv struct CMacroDef {
+    params: Vec<str>
+    expansion: str
+}
+
+priv fn cfp_is_c_kw(tok: str) -> bool {
+    tok == "void" || tok == "int" || tok == "char" || tok == "short" || tok == "long"
+        || tok == "unsigned" || tok == "signed" || tok == "float" || tok == "double"
+        || tok == "const" || tok == "struct" || tok == "union" || tok == "enum"
+        || tok == "static" || tok == "volatile" || tok == "register" || tok == "inline"
+        || tok == "extern" || tok == "typedef" || tok == "return" || tok == "if"
+        || tok == "else" || tok == "for" || tok == "while" || tok == "switch" || tok == "sizeof"
+}
+
+/// Joins backslash-newline continuations for `#define` parsing.
+priv fn cfp_join_continuations(s: str) -> str {
+    s.replace("\\\r\n", " ").replace("\\\n", " ")
+}
+
+/// Evaluates `#ifdef`/`#ifndef`/`#else`/`#elif`/`#endif` against `defined`, blanking inactive lines.
+priv fn cfp_eval_conditionals(text: str, defined: Set<str>) -> str {
+    if !text.contains("#") { return text.clone() }
+    let lines = text.lines()
+    let stack_parent: Vec<bool> = []
+    let stack_active: Vec<bool> = []
+    let stack_taken: Vec<bool> = []
+    let out_lines: Vec<str> = Vec.with_capacity<str>(lines.len())
+    for li in 0..lines.len() {
+        let t = lines[li].trim()
+        let cur_active = if stack_active.is_empty() { true } else { stack_active[stack_active.len() - 1u64] }
+        if t.starts_with("#") {
+            let after_h = t[1..t.len()].trim()
+            if after_h.starts_with("ifdef ") || after_h.starts_with("ifdef\t") {
+                let (nm, _) = pg_read_ident_at(after_h, 6u64)
+                let cond = defined.contains(nm)
+                stack_parent.push(cur_active)
+                stack_active.push(cur_active && cond)
+                stack_taken.push(cond)
+                out_lines.push("")
+                continue
+            }
+            if after_h.starts_with("ifndef ") || after_h.starts_with("ifndef\t") {
+                let (nm, _) = pg_read_ident_at(after_h, 7u64)
+                let cond = !defined.contains(nm)
+                stack_parent.push(cur_active)
+                stack_active.push(cur_active && cond)
+                stack_taken.push(cond)
+                out_lines.push("")
+                continue
+            }
+            if after_h.starts_with("if ") || after_h.starts_with("if\t") {
+                let expr = after_h[3..after_h.len()].trim()
+                let cond = true
+                if expr.starts_with("defined") {
+                    let rest = expr[7..expr.len()].trim().replace("(", "").replace(")", "").trim().clone()
+                    let (nm, _) = pg_read_ident_at(rest, 0u64)
+                    if !nm.is_empty() { cond = defined.contains(nm) }
+                } else if expr.starts_with("!defined") {
+                    let rest = expr[8..expr.len()].trim().replace("(", "").replace(")", "").trim().clone()
+                    let (nm, _) = pg_read_ident_at(rest, 0u64)
+                    if !nm.is_empty() { cond = !defined.contains(nm) }
+                }
+                stack_parent.push(cur_active)
+                stack_active.push(cur_active && cond)
+                stack_taken.push(cond)
+                out_lines.push("")
+                continue
+            }
+            if after_h == "else" || after_h.starts_with("else ") || after_h.starts_with("elif ") {
+                if !stack_active.is_empty() {
+                    let top = stack_active.len() - 1u64
+                    let pa = stack_parent[top]
+                    let tk = stack_taken[top]
+                    stack_active[top] = pa && !tk
+                    stack_taken[top] = true
+                }
+                out_lines.push("")
+                continue
+            }
+            if after_h == "endif" || after_h.starts_with("endif ") || after_h.starts_with("endif\t") {
+                if !stack_active.is_empty() {
+                    let _ = try { stack_parent.pop()? } catch { NotFound => false }
+                    let _ = try { stack_active.pop()? } catch { NotFound => false }
+                    let _ = try { stack_taken.pop()? } catch { NotFound => false }
+                }
+                out_lines.push("")
+                continue
+            }
+        }
+        if cur_active { out_lines.push(lines[li].clone()) } else { out_lines.push("") }
+    }
+    std.text.join(out_lines, "\n")
+}
+
+/// Parses `#define` directives into `defined`, `obj_macros`, and `fn_macros`.
+priv fn cfp_collect_macros(
+    stripped: str,
+    mut defined: Set<str>,
+    mut obj_macros: Map<str, str>,
+    mut fn_macros: Map<str, CMacroDef>,
+) {
+    if !stripped.contains("#") { return }
+    let joined = cfp_join_continuations(stripped)
+    let lines = joined.lines()
+    for li in 0..lines.len() {
+        let t = lines[li].trim()
+        if !t.starts_with("#") { continue }
+        let after_h = t[1..t.len()].trim()
+        if !(after_h.starts_with("define ") || after_h.starts_with("define\t")) { continue }
+        let rest = after_h[7..after_h.len()].trim()
+        let (nm, np) = pg_read_ident_at(rest, 0u64)
+        if nm.is_empty() { continue }
+        defined.insert(nm.clone())
+        let rb: [u8] = rest
+        if np < rb.len() && rb[np] == '(' {
+            if fw_match_paren(rest, np) is .Some(cp) {
+                let p_raw_s = rest[(np + 1u64)..cp].clone()
+                let p_raw = p_raw_s.split(",")
+                let params: Vec<str> = []
+                let has_varargs = false
+                for pi in 0..p_raw.len() {
+                    let pm = p_raw[pi].trim()
+                    if pm == "..." || pm.ends_with("...") { has_varargs = true }
+                    if !pm.is_empty() { params.push(pm.clone()) }
+                }
+                let exp = if cp + 1u64 < rest.len() { rest[(cp + 1u64)..rest.len()].trim().clone() } else { "" }
+                if !has_varargs && !exp.is_empty() {
+                    fn_macros.insert(nm, CMacroDef { params, expansion: exp })
+                }
+            }
+        } else if np < rb.len() {
+            let val = rest[np..rb.len()].trim().clone()
+            if !val.is_empty() { obj_macros.insert(nm, val) }
+        }
+    }
+}
+
+priv fn cfp_substitute_macro(def: CMacroDef, args: Vec<str>) -> str {
+    let amap: Map<str, str> = Map.new()
+    for i in 0..def.params.len() {
+        let v = if i < args.len() { args[i].clone() } else { "" }
+        amap.insert(def.params[i].clone(), v)
+    }
+    let exp = def.expansion
+    let eb: [u8] = exp
+    let en = eb.len()
+    let out = std.bytes.Bytes.with_capacity(en + 32u64)
+    let i: u64 = 0u64
+    while i < en {
+        if eb[i] == '#' && i + 1u64 < en && pg_is_id_start(eb[i + 1u64]) {
+            let (pnm, np) = pg_read_ident_at(exp, i + 1u64)
+            if amap.lookup(pnm) is .Some(v) {
+                out.push_byte('"')
+                out.push_str(v)
+                out.push_byte('"')
+                i = np
+                continue
+            }
+        }
+        if pg_is_id_start(eb[i]) {
+            let (tok, np) = pg_read_ident_at(exp, i)
+            if amap.lookup(tok) is .Some(v) { out.push_str(v) } else { out.push_str(tok) }
+            i = np
+            continue
+        }
+        out.push_byte(eb[i])
+        i += 1u64
+    }
+    (bytes_into_str_opt(move out) ?? exp.clone())
+}
+
+priv fn cfp_expand_macros(text: str, fn_macros: Map<str, CMacroDef>) -> str {
+    if fn_macros.is_empty() { return text.clone() }
+    let cur = text.clone()
+    for _ in 0..4u32 {
+        let cb: [u8] = cur
+        let cn = cb.len()
+        let out = std.bytes.Bytes.with_capacity(cn + 64u64)
+        let changed = false
+        let at_line_start = true
+        let i: u64 = 0u64
+        while i < cn {
+            // Do not expand macros inside preprocessor directive lines (`# define CMD(...) { ... }`)
+            if at_line_start && cb[i] == '#' {
+                while i < cn && cb[i] != '\n' {
+                    out.push_byte(cb[i])
+                    i += 1u64
+                }
+                continue
+            }
+            if cb[i] == '"' || cb[i] == '\'' {
+                let q = cb[i]
+                out.push_byte(q)
+                i += 1u64
+                while i < cn && cb[i] != q {
+                    if cb[i] == '\\' && i + 1u64 < cn {
+                        out.push_byte(cb[i]); out.push_byte(cb[i + 1u64]); i += 2u64; continue
+                    }
+                    out.push_byte(cb[i]); i += 1u64
+                }
+                if i < cn { out.push_byte(cb[i]); i += 1u64 }
+                at_line_start = false
+                continue
+            }
+            if pg_is_id_start(cb[i]) {
+                let (tok, np) = pg_read_ident_at(cur, i)
+                if fn_macros.lookup(tok) is .Some(def) {
+                    let p = np
+                    while p < cn && (cb[p] == ' ' || cb[p] == '\t') { p += 1u64 }
+                    if p < cn && cb[p] == '(' {
+                        if fw_match_paren(cur, p) is .Some(cp) {
+                            let raw_args = fw_split_top_level(cur[(p + 1u64)..cp], ',')
+                            let args: Vec<str> = []
+                            for ai in 0..raw_args.len() { args.push(raw_args[ai].trim().clone()) }
+                            out.push_str(cfp_substitute_macro(def, args))
+                            i = cp + 1u64
+                            changed = true
+                            at_line_start = false
+                            continue
+                        }
+                    }
+                }
+                out.push_str(tok)
+                i = np
+                at_line_start = false
+                continue
+            }
+            let ch = cb[i]
+            out.push_byte(ch)
+            if ch == '\n' { at_line_start = true }
+            else if ch != ' ' && ch != '\t' && ch != '\r' { at_line_start = false }
+            i += 1u64
+        }
+        cur = (bytes_into_str_opt(move out) ?? cur)
+        if !changed { break }
+    }
+    cur
+}
+
+priv fn cfp_resolve_obj_alias(name: str, obj_macros: Map<str, str>) -> str {
+    let cur = name.clone()
+    for _ in 0..5u32 {
+        let .Some(v) = obj_macros.lookup(cur) else { break }
+        let vt = v.trim()
+        let body = if vt.starts_with("struct ") { vt[7..vt.len()].trim() } else { vt }
+        let (tok, np) = pg_read_ident_at(body, 0u64)
+        if !tok.is_empty() && np == body.len() { cur = tok } else { break }
+    }
+    cur
+}
+
+/// Extracts `(*name)(` or `(CALLCONV *name)(` identifier from a C declaration string.
+priv fn cfp_extract_fnptr_decl_name(stmt: str) -> str {
+    let sb: [u8] = stmt
+    let sn = sb.len()
+    let i: u64 = 0u64
+    while i < sn {
+        if sb[i] == '(' {
+            let j = i + 1u64
+            while j < sn && (sb[j] == ' ' || sb[j] == '\t') { j += 1u64 }
+            // Skip optional calling-convention / attribute macros before `*` (e.g. `FASTCALL *dtor_t`)
+            while j < sn && pg_is_id_start(sb[j]) {
+                let (_, np) = pg_read_ident_at(stmt, j)
+                j = np
+                while j < sn && (sb[j] == ' ' || sb[j] == '\t') { j += 1u64 }
+            }
+            if j < sn && sb[j] == '*' {
+                j += 1u64
+                while j < sn && (sb[j] == ' ' || sb[j] == '\t' || sb[j] == '*') { j += 1u64 }
+                let (nm, np) = pg_read_ident_at(stmt, j)
+                if !nm.is_empty() {
+                    let k = np
+                    while k < sn && (sb[k] == ' ' || sb[k] == '\t') { k += 1u64 }
+                    if k < sn && sb[k] == ')' {
+                        k += 1u64
+                        while k < sn && (sb[k] == ' ' || sb[k] == '\t') { k += 1u64 }
+                        if k < sn && sb[k] == '(' { return nm }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Collects function-pointer typedefs (`typedef void (*hook_func)(void)`, `typedef void (FASTCALL *dtor_t)(...)`)
+/// AND function-type typedefs (`typedef void cmdProc(int x)`).
+priv fn cfp_collect_typedefs(stripped: str, mut fnptr_tds: Set<str>, mut fntype_tds: Set<str>) {
+    if !stripped.contains("typedef") { return }
+    // Drop preprocessor directive lines (`# define CMD(...) { ... }`) so braces in `#define` never hide a subsequent `typedef`!
+    let src_lines = stripped.lines()
+    let non_pp: Vec<str> = Vec.with_capacity<str>(src_lines.len())
+    for li in 0..src_lines.len() {
+        let lt = src_lines[li].trim()
+        if !lt.starts_with("#") { non_pp.push(src_lines[li].clone()) }
+    }
+    let clean_no_pp = std.text.join(non_pp, "\n")
+    let stmts = clean_no_pp.split(";")
+    for si in 0..stmts.len() {
+        let st = stmts[si].trim()
+        if !st.contains("typedef") || st.contains("{") || st.contains("}") { continue }
+        let td_pos = try { st.find("typedef")? } catch { std.NotFound => continue }
+        let body = st[(td_pos + 7u64)..st.len()].trim()
+        let pnm = cfp_extract_fnptr_decl_name(body)
+        if !pnm.is_empty() && !cfp_is_c_kw(pnm) {
+            fnptr_tds.insert(pnm)
+            continue
+        }
+        // Function-TYPE typedef: `typedef RET NAME(params)` (contains `(` without `(*`)
+        if body.contains("(") && body.contains(")") {
+            let lp = try { body.find("(")? } catch { std.NotFound => 0u64 }
+            if lp > 0u64 {
+                let pre = body[0..lp].trim()
+                // Take the last identifier before `(`
+                let pb: [u8] = pre
+                let end = pb.len()
+                while end > 0u64 && !pg_is_id_ch(pb[end - 1u64]) { end -= 1u64 }
+                let lo = end
+                while lo > 0u64 && pg_is_id_ch(pb[lo - 1u64]) { lo -= 1u64 }
+                if end > lo {
+                    let tnm = pre[lo..end].clone()
+                    if !cfp_is_c_kw(tnm) { fntype_tds.insert(tnm) }
+                }
+            }
+        }
+    }
+}
+
+/// Parses fields inside a `struct Name { ... }` body into ordered `CStructField` records.
+priv fn cfp_parse_struct_fields(
+    body: str,
+    fnptr_tds: Set<str>,
+    fntype_tds: Set<str>,
+) -> Vec<CStructField> {
+    let out: Vec<CStructField> = []
+    let decls = fw_split_top_level(body, ';')
+    for di in 0..decls.len() {
+        let d = decls[di].trim()
+        if d.is_empty() || d.starts_with("#") { continue }
+        // Direct fn-pointer syntax `int (*fn)(int)`
+        let fp_nm = cfp_extract_fnptr_decl_name(d)
+        if !fp_nm.is_empty() {
+            out.push(CStructField { name: fp_nm, is_fnptr: true })
+            continue
+        }
+        // Otherwise regular field declaration, possibly multi-declarator `struct command *cmd, *last`
+        let parts = fw_split_top_level(d, ',')
+        let first_ty = ""
+        for pi in 0..parts.len() {
+            let p = parts[pi].trim()
+            if p.is_empty() { continue }
+            // Strip bitfield `: N` or array `[N]`
+            let col = try { p.find(":")? } catch { std.NotFound => p.len() }
+            let lb = try { p.find("[")? } catch { std.NotFound => p.len() }
+            let cut = if col < lb { col } else { lb }
+            let clean = p[0..cut].trim()
+            let has_star = clean.contains("*")
+            let cb: [u8] = clean
+            let end = cb.len()
+            while end > 0u64 && !pg_is_id_ch(cb[end - 1u64]) { end -= 1u64 }
+            let lo = end
+            while lo > 0u64 && pg_is_id_ch(cb[lo - 1u64]) { lo -= 1u64 }
+            if end <= lo { continue }
+            let fnm = clean[lo..end].clone()
+            let fty = first_ty.clone()
+            if pi == 0u64 {
+                // Find the type token before `fnm`
+                let pre = clean[0..lo].trim()
+                let pb: [u8] = pre
+                let te = pb.len()
+                while te > 0u64 && !pg_is_id_ch(pb[te - 1u64]) { te -= 1u64 }
+                let tl = te
+                while tl > 0u64 && pg_is_id_ch(pb[tl - 1u64]) { tl -= 1u64 }
+                if te > tl {
+                    fty = pre[tl..te].clone()
+                    first_ty = fty.clone()
+                }
+            }
+            let is_fp = fnptr_tds.contains(fty) || (has_star && fntype_tds.contains(fty))
+            out.push(CStructField { name: fnm, is_fnptr: is_fp })
+        }
+    }
+    out
+}
+
+/// Peels casts `(dtor_t)` / `(op_t *)` and `&` from an initializer expression to get the function identifier.
+priv fn cfp_extract_fn_ident_from_expr(expr: str) -> str {
+    let cur = expr.trim().clone()
+    for _ in 0..4u32 {
+        if cur.starts_with("(") {
+            if fw_match_paren(cur, 0u64) is .Some(cp) {
+                if cp + 1u64 < cur.len() {
+                    let after = cur[(cp + 1u64)..cur.len()].trim()
+                    if !after.is_empty() {
+                        cur = after.clone()
+                        continue
+                    }
+                }
+                // Parenthesized expression like `(fn)`
+                cur = cur[1..cp].trim().clone()
+                continue
+            }
+        }
+        if cur.starts_with("&") {
+            cur = cur[1..cur.len()].trim().clone()
+            continue
+        }
+        break
+    }
+    let (id, np) = pg_read_ident_at(cur, 0u64)
+    if !id.is_empty() && np == cur.len() { id } else { "" }
+}
+
+priv fn cfp_resolve_fn_targets(
+    fn_nm: str,
+    fpath: str,
+    nodes: Vec<GraphNode>,
+    fn_by_name: Map<str, Vec<u32>>,
+) -> Vec<u32> {
+    let .Some(all) = fn_by_name.lookup(fn_nm) else { return [] }
+    if all.len() <= 1u64 { return all }
+    // Prefer same-file static definition when present
+    let same: Vec<u32> = []
+    for i in 0..all.len() {
+        if nodes[all[i].to_u64()].file_path == fpath { same.push(all[i]) }
+    }
+    if !same.is_empty() { same } else { all }
+}
+
+priv fn cfp_add_field_targets(
+    key: str,
+    targets: Vec<u32>,
+    mut map: Map<str, Vec<u32>>,
+) {
+    if targets.is_empty() { return }
+    let cur = (map.lookup(key) ?? [])
+    for ti in 0..targets.len() {
+        if cur.len() < CFPTR_FANOUT_CAP && !cur.contains(targets[ti]) { cur.push(targets[ti]) }
+    }
+    map.insert(key.clone(), cur)
+}
+
+/// Registers positional & designated entries from a single struct initializer `{ ... }` into `struct_field_handlers`.
+priv fn cfp_register_struct_init(
+    struct_name: str,
+    fields: Vec<CStructField>,
+    init_body: str,
+    fpath: str,
+    nodes: Vec<GraphNode>,
+    fn_by_name: Map<str, Vec<u32>>,
+    mut sf_handlers: Map<str, Vec<u32>>,
+) {
+    let items = fw_split_top_level(init_body, ',')
+    let pos_idx: u64 = 0u64
+    for ii in 0..items.len() {
+        let it = items[ii].trim()
+        if it.is_empty() { continue }
+        if it.starts_with(".") && it.contains("=") {
+            let eq = try { it.find("=")? } catch { std.NotFound => 0u64 }
+            let (fld, _) = pg_read_ident_at(it, 1u64)
+            let rhs = it[(eq + 1u64)..it.len()].trim()
+            let fn_nm = cfp_extract_fn_ident_from_expr(rhs)
+            if !fld.is_empty() && !fn_nm.is_empty() {
+                // Verify field is a fnptr field in `fields`
+                for fi in 0..fields.len() {
+                    if fields[fi].name == fld && fields[fi].is_fnptr {
+                        let tgts = cfp_resolve_fn_targets(fn_nm, fpath, nodes, fn_by_name)
+                        cfp_add_field_targets("$struct_name.$fld", tgts, mut sf_handlers)
+                        pos_idx = fi + 1u64
+                        break
+                    }
+                }
+            }
+        } else {
+            if pos_idx < fields.len() && fields[pos_idx].is_fnptr {
+                let fn_nm = cfp_extract_fn_ident_from_expr(it)
+                if !fn_nm.is_empty() {
+                    let tgts = cfp_resolve_fn_targets(fn_nm, fpath, nodes, fn_by_name)
+                    cfp_add_field_targets("$struct_name.${fields[pos_idx].name}", tgts, mut sf_handlers)
+                }
+            }
+            pos_idx += 1u64
+        }
+    }
+}
+
+/// Scans a (comment-stripped, macro-expanded) C unit for struct layouts (top-level & inline),
+/// struct table initializers, direct `.field = fn` / `->field = fn` assignments, and bare fn-ptr arrays.
+priv fn cfp_scan_unit_registrations(
+    unit_text: str,
+    fpath: str,
+    nodes: Vec<GraphNode>,
+    fn_by_name: Map<str, Vec<u32>>,
+    fnptr_tds: Set<str>,
+    fntype_tds: Set<str>,
+    obj_macros: Map<str, str>,
+    mut structs: Map<str, Vec<CStructField>>,
+    mut sf_handlers: Map<str, Vec<u32>>,
+    mut field_only_handlers: Map<str, Vec<u32>>,
+    mut array_handlers: Map<str, Vec<u32>>,
+) {
+    let ub: [u8] = unit_text
+    let un = ub.len()
+
+    // 1. Scan all `struct Name { ... }` (including inline `struct Name { ... } var[] = { ... }`)
+    let i: u64 = 0u64
+    while i + 7u64 < un {
+        if (i == 0u64 || !pg_is_id_ch(ub[i - 1u64])) && fw_bytes_eq_at(ub, i, b"struct ") {
+            let (sname, np) = pg_read_ident_at(unit_text, i + 7u64)
+            if !sname.is_empty() {
+                let p = np
+                while p < un && (ub[p] == ' ' || ub[p] == '\t' || ub[p] == '\n' || ub[p] == '\r') { p += 1u64 }
+                if p < un && ub[p] == '{' {
+                    if fw_match_brace(unit_text, p) is .Some(cb) {
+                        let flds = cfp_parse_struct_fields(unit_text[(p + 1u64)..cb], fnptr_tds, fntype_tds)
+                        let has_fp = false
+                        for fi in 0..flds.len() { if flds[fi].is_fnptr { has_fp = true; break } }
+                        if has_fp {
+                            structs.insert(sname.clone(), flds.clone())
+                        }
+                        // Check for inline table right after `}`: `var[] = { ... }`
+                        let q = cb + 1u64
+                        while q < un && (ub[q] == ' ' || ub[q] == '\t' || ub[q] == '\n' || ub[q] == '\r') { q += 1u64 }
+                        if has_fp && q < un && pg_is_id_start(ub[q]) {
+                            let (_, vp) = pg_read_ident_at(unit_text, q)
+                            let r = vp
+                            let is_arr = false
+                            while r < un && (ub[r] == ' ' || ub[r] == '\t' || ub[r] == '\n' || ub[r] == '\r') { r += 1u64 }
+                            if r < un && ub[r] == '[' {
+                                is_arr = true
+                                while r < un && ub[r] != ']' { r += 1u64 }
+                                if r < un { r += 1u64 }
+                                while r < un && (ub[r] == ' ' || ub[r] == '\t' || ub[r] == '\n' || ub[r] == '\r') { r += 1u64 }
+                            }
+                            if r < un && ub[r] == '=' {
+                                r += 1u64
+                                while r < un && (ub[r] == ' ' || ub[r] == '\t' || ub[r] == '\n' || ub[r] == '\r') { r += 1u64 }
+                                if r < un && ub[r] == '{' {
+                                    if fw_match_brace(unit_text, r) is .Some(eb) {
+                                        let tbody = unit_text[(r + 1u64)..eb]
+                                        if is_arr {
+                                            let elems = fw_split_top_level(tbody, ',')
+                                            for ei in 0..elems.len() {
+                                                let el = elems[ei].trim()
+                                                if el.starts_with("{") && el.ends_with("}") && el.len() >= 2u64 {
+                                                    cfp_register_struct_init(sname, flds, el[1..(el.len() - 1u64)], fpath, nodes, fn_by_name, mut sf_handlers)
+                                                }
+                                            }
+                                        } else {
+                                            cfp_register_struct_init(sname, flds, tbody, fpath, nodes, fn_by_name, mut sf_handlers)
+                                        }
+                                        i = eb + 1u64
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                        i = cb + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // 2. Scan declarations/initializers: `(static|const)* (struct )?TYPE [*] var [opt] = { ... }`
+    let pos: u64 = 0u64
+    while pos < un {
+        let eq = std.bytes.find_byte(ub, pos, un, '=')
+        if eq >= un { break }
+        let prev_eq = eq > 0u64 && (ub[eq - 1u64] == '=' || ub[eq - 1u64] == '!' || ub[eq - 1u64] == '<' || ub[eq - 1u64] == '>')
+        let next_eq = eq + 1u64 < un && ub[eq + 1u64] == '='
+        pos = eq + 1u64
+        if prev_eq || next_eq { continue }
+        // Check if RHS starts with `{`
+        let r = eq + 1u64
+        while r < un && (ub[r] == ' ' || ub[r] == '\t' || ub[r] == '\n' || ub[r] == '\r') { r += 1u64 }
+        if r < un && ub[r] == '{' {
+            let .Some(eb) = fw_match_brace(unit_text, r) else { continue }
+            // Look backwards from `eq` to find statement boundary (`;`, `{`, `}`, `\n`)
+            let ls = eq
+            while ls > 0u64 && ub[ls - 1u64] != ';' && ub[ls - 1u64] != '{' && ub[ls - 1u64] != '}' {
+                ls -= 1u64
+            }
+            let decl_lhs = unit_text[ls..eq].trim()
+            if decl_lhs.is_empty() || decl_lhs.starts_with(".") { continue }
+            let is_arr = decl_lhs.contains("[") && decl_lhs.contains("]")
+            let pre_br = if is_arr {
+                let lb = try { decl_lhs.find("[")? } catch { std.NotFound => decl_lhs.len() }
+                decl_lhs[0..lb].trim()
+            } else { decl_lhs }
+            // Extract variable name (last ident in `pre_br`) and type token before it
+            let pb: [u8] = pre_br
+            let ve = pb.len()
+            while ve > 0u64 && !pg_is_id_ch(pb[ve - 1u64]) { ve -= 1u64 }
+            let vl = ve
+            while vl > 0u64 && pg_is_id_ch(pb[vl - 1u64]) { vl -= 1u64 }
+            if ve <= vl { continue }
+            let var_name = pre_br[vl..ve].clone()
+            let before_var = pre_br[0..vl].trim()
+            let has_star = before_var.ends_with("*")
+            let te = before_var.len()
+            let bb: [u8] = before_var
+            while te > 0u64 && !pg_is_id_ch(bb[te - 1u64]) { te -= 1u64 }
+            let tl = te
+            while tl > 0u64 && pg_is_id_ch(bb[tl - 1u64]) { tl -= 1u64 }
+            if te <= tl { continue }
+            let raw_ty = before_var[tl..te].clone()
+            let ty = cfp_resolve_obj_alias(raw_ty, obj_macros)
+            let tbody = unit_text[(r + 1u64)..eb]
+
+            // Case A: Known struct with fnptr fields
+            if structs.lookup(ty) is .Some(flds) {
+                if is_arr {
+                    let elems = fw_split_top_level(tbody, ',')
+                    for ei in 0..elems.len() {
+                        let el = elems[ei].trim()
+                        if el.starts_with("{") && el.ends_with("}") && el.len() >= 2u64 {
+                            cfp_register_struct_init(ty, flds, el[1..(el.len() - 1u64)], fpath, nodes, fn_by_name, mut sf_handlers)
+                        }
+                    }
+                } else {
+                    cfp_register_struct_init(ty, flds, tbody, fpath, nodes, fn_by_name, mut sf_handlers)
+                }
+                pos = eb + 1u64
+                continue
+            }
+
+            // Case B: Bare array of function pointers (`op_t *opcodes[256] = { nop, inc }` or `const dtor_t rc_dtor[] = { [0] = (dtor_t)fn }`)
+            if is_arr && (fnptr_tds.contains(ty) || (has_star && fntype_tds.contains(ty))) {
+                let elems = fw_split_top_level(tbody, ',')
+                let file_arr_key = "$fpath::$var_name"
+                for ei in 0..elems.len() {
+                    let el = elems[ei].trim()
+                    if el.is_empty() { continue }
+                    // Strip designated array index `[0] = `
+                    let expr = if el.starts_with("[") && el.contains("=") {
+                        let epos = try { el.find("=")? } catch { std.NotFound => 0u64 }
+                        el[(epos + 1u64)..el.len()].trim()
+                    } else { el }
+                    let fn_nm = cfp_extract_fn_ident_from_expr(expr)
+                    if !fn_nm.is_empty() {
+                        let tgts = cfp_resolve_fn_targets(fn_nm, fpath, nodes, fn_by_name)
+                        cfp_add_field_targets(file_arr_key, tgts.clone(), mut array_handlers)
+                        cfp_add_field_targets("::$var_name", tgts, mut array_handlers)
+                    }
+                }
+                pos = eb + 1u64
+                continue
+            }
+        } else {
+            // Direct assignment `obj->field = fn;` / `obj.field = fn;`
+            let ls = eq
+            while ls > 0u64 && ub[ls - 1u64] != ';' && ub[ls - 1u64] != '{' && ub[ls - 1u64] != '}' && ub[ls - 1u64] != '\n' {
+                ls -= 1u64
+            }
+            let re = eq + 1u64
+            while re < un && ub[re] != ';' && ub[re] != ',' && ub[re] != '}' && ub[re] != '\n' { re += 1u64 }
+            let lhs = unit_text[ls..eq].trim()
+            let rhs = unit_text[(eq + 1u64)..re].trim()
+            let fn_nm = cfp_extract_fn_ident_from_expr(rhs)
+            if !fn_nm.is_empty() && fn_by_name.lookup(fn_nm) is .Some(_) {
+                let fld = ""
+                if lhs.contains("->") {
+                    let apos = try { lhs.rfind("->")? } catch { std.NotFound => 0u64 }
+                    let (f2, _) = pg_read_ident_at(lhs, apos + 2u64)
+                    fld = f2
+                } else if lhs.contains(".") {
+                    let dpos = try { lhs.rfind(".")? } catch { std.NotFound => 0u64 }
+                    let (f2, _) = pg_read_ident_at(lhs, dpos + 1u64)
+                    fld = f2
+                }
+                if !fld.is_empty() {
+                    let tgts = cfp_resolve_fn_targets(fn_nm, fpath, nodes, fn_by_name)
+                    cfp_add_field_targets(fld, tgts, mut field_only_handlers)
+                }
+            }
+        }
+    }
+}
+
+/// Core C/C++ function-pointer dispatch synthesizer shared by `synthesize_c_fnptr_dispatch_edges`
+/// and `synthesize_source_bridges` (which can also preload `#include "*.def"` files from disk).
+priv fn fw_synthesize_c_fnptr_core(
+    nodes: Vec<GraphNode>,
+    sources: Vec<str>,
+    paths: Vec<str>,
+    extra_inc_sources: Map<str, str>,
+    existing_edges: Vec<CompactEdge>,
+) -> Vec<CompactEdge> {
+    let out: Vec<CompactEdge> = []
+    if sources.is_empty() || nodes.is_empty() { return out }
+
+    let seen: Set<(u64, u64)> = Set.with_capacity<(u64, u64)>(existing_edges.len() + 64u64)
+    for i in 0..existing_edges.len() { seen.insert(compact_edge_exact_key(existing_edges[i])) }
+
+    // Map C/C++ function names -> node indices, and file -> function spans
+    let fn_by_name: Map<str, Vec<u32>> = Map.new()
+    let fns_by_file: Map<str, Vec<(u32, u32, u32)>> = Map.new()
+    for ni in 0..nodes.len() {
+        let nd = nodes[ni]
+        if nd.kind != "function" && nd.kind != "method" { continue }
+        if nd.language != "c" && nd.language != "cpp" { continue }
+        let cur_n = (fn_by_name.lookup(nd.name) ?? [])
+        cur_n.push(ni.to_u32())
+        fn_by_name.insert(nd.name.clone(), cur_n)
+        let span = (nd.start_line, if nd.end_line >= nd.start_line { nd.end_line } else { nd.start_line + 120u32 }, ni.to_u32())
+        let cur_f = (fns_by_file.lookup(nd.file_path) ?? [])
+        cur_f.push(span)
+        fns_by_file.insert(nd.file_path.clone(), cur_f)
+    }
+    if fn_by_name.is_empty() { return out }
+
+    // Index all raw & comment-stripped sources by path (and basename fallback for local `#include "foo.h"`)
+    let raw_by_path: Map<str, str> = Map.new()
+    let raw_by_base: Map<str, str> = Map.new()
+    let stripped_list: Vec<str> = Vec.with_capacity<str>(sources.len())
+    for si in 0..sources.len() {
+        let fp = if si < paths.len() { paths[si] } else { "" }
+        let st = strip_comments_for_lang("c", sources[si])
+        stripped_list.push(st)
+        if !fp.is_empty() {
+            raw_by_path.insert(fp.clone(), sources[si].clone())
+            raw_by_base.insert(path_basename(fp), sources[si].clone())
+        }
+    }
+    let ek_inc = extra_inc_sources.keys_view()
+    for ei in 0..ek_inc.len() {
+        let ep = ek_inc[ei]
+        if extra_inc_sources.lookup(ep) is .Some(etxt) {
+            raw_by_path.insert(ep.clone(), etxt.clone())
+            raw_by_base.insert(path_basename(ep), etxt)
+        }
+    }
+
+    // Pass 1: Collect global typedefs & baseline structs from all C/H files
+    let fnptr_tds: Set<str> = Set.new()
+    let fntype_tds: Set<str> = Set.new()
+    for si in 0..stripped_list.len() {
+        cfp_collect_typedefs(stripped_list[si], mut fnptr_tds, mut fntype_tds)
+    }
+    for ei in 0..ek_inc.len() {
+        if extra_inc_sources.lookup(ek_inc[ei]) is .Some(etxt) {
+            cfp_collect_typedefs(strip_comments_for_lang("c", etxt), mut fnptr_tds, mut fntype_tds)
+        }
+    }
+
+    let structs: Map<str, Vec<CStructField>> = Map.new()
+    let sf_handlers: Map<str, Vec<u32>> = Map.new()
+    let field_only_handlers: Map<str, Vec<u32>> = Map.new()
+    let array_handlers: Map<str, Vec<u32>> = Map.new()
+
+    // First collect all unconditional struct definitions across all files so headers are ready before .c units
+    for si in 0..stripped_list.len() {
+        let st = stripped_list[si]
+        let sb: [u8] = st
+        let sn = sb.len()
+        let i: u64 = 0u64
+        while i + 7u64 < sn {
+            if (i == 0u64 || !pg_is_id_ch(sb[i - 1u64])) && fw_bytes_eq_at(sb, i, b"struct ") {
+                let (sname, np) = pg_read_ident_at(st, i + 7u64)
+                if !sname.is_empty() {
+                    let p = np
+                    while p < sn && (sb[p] == ' ' || sb[p] == '\t' || sb[p] == '\n' || sb[p] == '\r') { p += 1u64 }
+                    if p < sn && sb[p] == '{' {
+                        if fw_match_brace(st, p) is .Some(cb) {
+                            let flds = cfp_parse_struct_fields(st[(p + 1u64)..cb], fnptr_tds, fntype_tds)
+                            let has_fp = false
+                            for fi in 0..flds.len() { if flds[fi].is_fnptr { has_fp = true; break } }
+                            if has_fp { structs.insert(sname, flds) }
+                            i = cb + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    // Pass 2: Per-file macro env + `#include` evaluation + registration scan
+    for si in 0..sources.len() {
+        let fp = if si < paths.len() { paths[si] } else { "" }
+        let dir = parent_dir(fp)
+        let own_stripped = stripped_list[si]
+        let defined: Set<str> = Set.new()
+        let obj_macros: Map<str, str> = Map.new()
+        let fn_macros: Map<str, CMacroDef> = Map.new()
+        cfp_collect_macros(own_stripped, mut defined, mut obj_macros, mut fn_macros)
+
+        // Find `#include "..."` directives in source order
+        let inc_names: Vec<str> = []
+        let rlines = sources[si].lines()
+        for li in 0..rlines.len() {
+            let lt = rlines[li].trim()
+            if lt.starts_with("#") && lt.contains("include") && lt.contains("\"") {
+                if fw_extract_first_quoted(lt) is .Some(inc) {
+                    if !inc.is_empty() { inc_names.push(inc) }
+                }
+            }
+        }
+
+        // Evaluate each `#include "..."` in includer's active macro env
+        for ii in 0..inc_names.len() {
+            let inc = inc_names[ii]
+            let rel_inc = if dir.is_empty() { inc.clone() } else { std.path.normalize("$dir/$inc") }
+            let inc_raw_opt: Option<str> = if raw_by_path.lookup(rel_inc) is .Some(v) { Option.Some(v) }
+                else if raw_by_path.lookup(inc) is .Some(v) { Option.Some(v) }
+                else { raw_by_base.lookup(path_basename(inc)) }
+            let .Some(inc_raw) = inc_raw_opt else { continue }
+            let inc_stripped = strip_comments_for_lang("c", inc_raw)
+            let inc_active = cfp_eval_conditionals(inc_stripped, defined)
+            cfp_collect_macros(inc_active, mut defined, mut obj_macros, mut fn_macros)
+            cfp_collect_typedefs(inc_active, mut fnptr_tds, mut fntype_tds)
+            let inc_exp = cfp_expand_macros(inc_active, fn_macros)
+            cfp_scan_unit_registrations(inc_exp, fp, nodes, fn_by_name, fnptr_tds, fntype_tds, obj_macros, mut structs, mut sf_handlers, mut field_only_handlers, mut array_handlers)
+        }
+
+        // Scan the file itself with its full macro env
+        let own_exp = cfp_expand_macros(own_stripped, fn_macros)
+        cfp_scan_unit_registrations(own_exp, fp, nodes, fn_by_name, fnptr_tds, fntype_tds, obj_macros, mut structs, mut sf_handlers, mut field_only_handlers, mut array_handlers)
+    }
+
+    // Merge struct-field handlers into field-name lookup (for unique-field & double-hop dispatch)
+    let all_field_handlers: Map<str, Vec<u32>> = Map.new()
+    let known_fnptr_fields: Set<str> = Set.new()
+    let skeys = structs.keys_view()
+    for ki in 0..skeys.len() {
+        let sn = skeys[ki]
+        if structs.lookup(sn) is .Some(flds) {
+            for fi in 0..flds.len() {
+                if flds[fi].is_fnptr { known_fnptr_fields.insert(flds[fi].name.clone()) }
+            }
+        }
+    }
+    let sf_keys = sf_handlers.keys_view()
+    for ki in 0..sf_keys.len() {
+        let sfk = sf_keys[ki]
+        let dot = try { sfk.rfind(".")? } catch { std.NotFound => 0u64 }
+        if dot > 0u64 && dot + 1u64 < sfk.len() {
+            let fld = sfk[(dot + 1u64)..sfk.len()].clone()
+            known_fnptr_fields.insert(fld.clone())
+            if sf_handlers.lookup(sfk) is .Some(tgts) {
+                cfp_add_field_targets(fld, tgts, mut all_field_handlers)
+            }
+        }
+    }
+    let fo_keys = field_only_handlers.keys_view()
+    for ki in 0..fo_keys.len() {
+        let fld = fo_keys[ki]
+        if field_only_handlers.lookup(fld) is .Some(tgts) {
+            cfp_add_field_targets(fld.clone(), tgts, mut all_field_handlers)
+        }
+    }
+
+    // Pass 3: Field <- field propagation (`h->func = found->fn`, transitive up to 3 hops)
+    let prop_pairs: Vec<(str, str)> = []
+    for si in 0..stripped_list.len() {
+        let lines = stripped_list[si].lines()
+        for li in 0..lines.len() {
+            let t = lines[li].trim()
+            if !t.contains("=") || (!t.contains("->") && !t.contains(".")) { continue }
+            let eq = try { t.find("=")? } catch { std.NotFound => continue }
+            if eq == 0u64 || eq + 1u64 >= t.len() { continue }
+            let tb: [u8] = t
+            if tb[eq - 1u64] == '=' || tb[eq - 1u64] == '!' || tb[eq - 1u64] == '<' || tb[eq - 1u64] == '>' || tb[eq + 1u64] == '=' { continue }
+            let lhs = t[0..eq].trim()
+            let rhs = t[(eq + 1u64)..t.len()].trim()
+            let lfld = ""
+            if lhs.contains("->") {
+                let p = try { lhs.rfind("->")? } catch { std.NotFound => 0u64 }
+                let (f, _) = pg_read_ident_at(lhs, p + 2u64)
+                lfld = f
+            } else if lhs.contains(".") {
+                let p = try { lhs.rfind(".")? } catch { std.NotFound => 0u64 }
+                let (f, _) = pg_read_ident_at(lhs, p + 1u64)
+                lfld = f
+            }
+            let rfld = ""
+            if rhs.contains("->") {
+                let p = try { rhs.rfind("->")? } catch { std.NotFound => 0u64 }
+                let (f, _) = pg_read_ident_at(rhs, p + 2u64)
+                rfld = f
+            } else if rhs.contains(".") {
+                let p = try { rhs.rfind(".")? } catch { std.NotFound => 0u64 }
+                let (f, _) = pg_read_ident_at(rhs, p + 1u64)
+                rfld = f
+            }
+            if !lfld.is_empty() && !rfld.is_empty() && lfld != rfld {
+                prop_pairs.push((lfld, rfld))
+            }
+        }
+    }
+    for _ in 0..3u32 {
+        for pi in 0..prop_pairs.len() {
+            let (lfld, rfld) = prop_pairs[pi]
+            if all_field_handlers.lookup(rfld) is .Some(tgts) {
+                if known_fnptr_fields.is_empty() || known_fnptr_fields.contains(lfld) {
+                    cfp_add_field_targets(lfld.clone(), tgts, mut all_field_handlers)
+                }
+            }
+        }
+    }
+
+    // Pass 4: Dispatch sites inside C/C++ functions
+    // - Struct field dispatch: `->field(`, `.field(`, `(expr.field)(`, `(expr->field)(`
+    // - Bare fn-pointer array dispatch: `arr[...](`, `(*arr[...])(`
+    let af_raw = all_field_handlers.keys_view()
+    let af_keys: Vec<str> = []
+    for ki in 0..af_raw.len() { af_keys.push(af_raw[ki].clone()) }
+    af_keys.sort()
+
+    for si in 0..stripped_list.len() {
+        let fpath = if si < paths.len() { paths[si] } else { "" }
+        let .Some(file_fns) = fns_by_file.lookup(fpath) else { continue }
+        let lines = stripped_list[si].lines()
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li]
+            if !t.contains("(") { continue }
+            // Find enclosing function for line `ln`
+            let caller_idx: u32 = std.u32.MAX
+            let best_span: u32 = std.u32.MAX
+            for fi in 0..file_fns.len() {
+                let (s_ln, e_ln, nidx) = file_fns[fi]
+                if ln >= s_ln && ln <= e_ln && (e_ln - s_ln) <= best_span {
+                    best_span = e_ln - s_ln
+                    caller_idx = nidx
+                }
+            }
+            if caller_idx == std.u32.MAX { continue }
+
+            // 4a. Struct field indirect calls
+            if (t.contains("->") || t.contains(".")) && !af_keys.is_empty() {
+                for ki in 0..af_keys.len() {
+                    let fld = af_keys[ki]
+                    if !known_fnptr_fields.is_empty() && !known_fnptr_fields.contains(fld) { continue }
+                    let hit = t.contains("->$fld(") || t.contains(".$fld(")
+                        || t.contains("->$fld)(") || t.contains(".$fld)(")
+                        || t.contains("->$fld (") || t.contains(".$fld (")
+                    if hit {
+                        if all_field_handlers.lookup(fld) is .Some(targets) {
+                            for ti in 0..targets.len() {
+                                let dst = targets[ti]
+                                if dst == caller_idx { continue }
+                                let ce = CompactEdge {
+                                    src_idx: caller_idx, dst_idx: dst,
+                                    line: ln.to_i32(), col: 0u16,
+                                    kind_code: 1u8, prov_code: 2u8,
+                                }
+                                let ek = compact_edge_exact_key(ce)
+                                if !seen.contains(ek) { seen.insert(ek); out.push(ce) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4b. Bare function-pointer array dispatch: `arr[...](` or `(*arr[...])(`
+            if t.contains("[") && t.contains("]") && !array_handlers.is_empty() {
+                let tb: [u8] = t
+                let tn = tb.len()
+                let p: u64 = 0u64
+                while p < tn {
+                    if pg_is_id_start(tb[p]) {
+                        let (aname, np) = pg_read_ident_at(t, p)
+                        let q = np
+                        while q < tn && (tb[q] == ' ' || tb[q] == '\t') { q += 1u64 }
+                        if q < tn && tb[q] == '[' {
+                            // Match closing `]`
+                            let br_d: i32 = 0i32
+                            let r = q
+                            while r < tn {
+                                if tb[r] == '[' { br_d += 1i32 }
+                                else if tb[r] == ']' {
+                                    br_d -= 1i32
+                                    if br_d == 0i32 { break }
+                                }
+                                r += 1u64
+                            }
+                            if r < tn && tb[r] == ']' {
+                                let s = r + 1u64
+                                while s < tn && (tb[s] == ' ' || tb[s] == '\t') { s += 1u64 }
+                                if s < tn && tb[s] == ')' {
+                                    s += 1u64
+                                    while s < tn && (tb[s] == ' ' || tb[s] == '\t') { s += 1u64 }
+                                }
+                                if s < tn && tb[s] == '(' {
+                                    // Must actually be called as `arr[idx](...)` or `(*arr[idx])(...)`!
+                                    let tgts_opt: Option<Vec<u32>> = if array_handlers.lookup("$fpath::$aname") is .Some(v) {
+                                        Option.Some(v)
+                                    } else {
+                                        array_handlers.lookup("::$aname")
+                                    }
+                                    if tgts_opt is .Some(targets) {
+                                        for ti in 0..targets.len() {
+                                            let dst = targets[ti]
+                                            if dst == caller_idx { continue }
+                                            let ce = CompactEdge {
+                                                src_idx: caller_idx, dst_idx: dst,
+                                                line: ln.to_i32(), col: 0u16,
+                                                kind_code: 1u8, prov_code: 2u8,
+                                            }
+                                            let ek = compact_edge_exact_key(ce)
+                                            if !seen.contains(ek) { seen.insert(ek); out.push(ce) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        p = np
+                        continue
+                    }
+                    p += 1u64
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whole-graph C/C++ function-pointer dispatch synthesizer (`c-fnptr-synthesizer.ts` parity).
+/// Links indirect call sites (`p->handler(x)`, `table[i].handler(x)`, `(cmd_table[i].fn)(x)`, `opcodes[i](x)`)
+/// to functions assigned into matching function-pointer struct fields (positional, designated, macro-built,
+/// `#ifdef` inline structs, double-hop propagation) or bare function-pointer arrays, capped at `CFPTR_FANOUT_CAP`.
+pub fn synthesize_c_fnptr_dispatch_edges(
+    nodes: Vec<GraphNode>,
+    sources: Vec<str>,
+    paths: Vec<str>,
+    existing_edges: Vec<CompactEdge>,
+) -> Vec<CompactEdge> {
+    let empty_inc: Map<str, str> = Map.new()
+    fw_synthesize_c_fnptr_core(nodes, sources, paths, empty_inc, existing_edges)
 }

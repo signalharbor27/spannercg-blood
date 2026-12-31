@@ -18,17 +18,25 @@ priv fn read_go_module_prefix(root: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-priv fn collect_scip_paths(inputs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
+/// Validates each `--scip` input individually (rejecting missing paths, empty dirs, 0-byte
+/// standalone files, all-0-byte dirs, and corrupt protobuf wire streams), while tolerating
+/// mixed 0-byte sibling `.scip` files alongside valid non-empty `.scip` files inside a directory.
+priv fn load_and_validate_scip_blobs(inputs: Vec<str>) -> Result<Vec<Vec<u8>>, str> needs { std.sys.Fs } {
+    if inputs.is_empty() {
+        return .Err("SCIP input invalid: no .scip files found")
+    }
+    let blobs: Vec<Vec<u8>> = []
     for i in 0..inputs.len() {
         let p = inputs[i]
-        let is_dir = try {
-            let st = std.sys.Fs.stat(p)?
-            st.kind == std.sys.FileKind.Dir
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(p)?)
         } catch {
-            std.sys.IoError { .. } => false
+            std.sys.IoError { .. } => .None
         }
-        if is_dir {
+        let .Some(st) = st_opt else {
+            return .Err("SCIP input invalid: path does not exist: $p")
+        }
+        if st.kind == std.sys.FileKind.Dir {
             let dir_out: Vec<str> = []
             let stack: Vec<str> = [p.clone()]
             while !stack.is_empty() {
@@ -42,14 +50,1686 @@ priv fn collect_scip_paths(inputs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
                     else if e.name.ends_with(".scip") { dir_out.push(child) }
                 }
             }
+            if dir_out.is_empty() {
+                return .Err("SCIP input invalid: directory contains no .scip files: $p")
+            }
             dir_out.sort()
-            for di in 0..dir_out.len() { out.push(dir_out[di].clone()) }
+            let dir_non_empty: u64 = 0u64
+            for di in 0..dir_out.len() {
+                let fp = dir_out[di]
+                let blob = try { std.sys.Fs.read(fp)? } catch {
+                    _ => return .Err("failed to read SCIP artifact: $fp")
+                }
+                if blob.is_empty() { continue }
+                match validate_scip_wire(blob.view_of()) {
+                    .Ok(_) => {}
+                    .Err(err) => return .Err("SCIP artifact corrupt ($fp): $err")
+                }
+                blobs.push(blob)
+                dir_non_empty += 1u64
+            }
+            if dir_non_empty == 0u64 {
+                return .Err("SCIP input invalid: all .scip artifacts in directory are empty: $p")
+            }
         } else {
-            out.push(p.clone())
+            let blob = try { std.sys.Fs.read(p)? } catch {
+                _ => return .Err("failed to read SCIP artifact: $p")
+            }
+            if blob.is_empty() {
+                return .Err("SCIP input invalid: empty 0-byte artifact $p")
+            }
+            match validate_scip_wire(blob.view_of()) {
+                .Ok(_) => {}
+                .Err(err) => return .Err("SCIP artifact corrupt ($p): $err")
+            }
+            blobs.push(blob)
         }
     }
+    if blobs.is_empty() {
+        return .Err("SCIP input invalid: all discovered .scip artifacts are empty")
+    }
     // Preserve top-level `--scip` argument order (later input overrides earlier!)
+    .Ok(blobs)
+}
+
+/// Extracts repository files while honoring custom `spannercg.json` `extensions` overrides.
+/// Zero-config repos (`ext_overrides.is_empty()`) delegate directly to `extract_repo_parallel`.
+priv fn extract_repo_with_ext_overrides(
+    root: str,
+    rel_paths: Vec<str>,
+    ext_overrides: Map<str, str>,
+) -> Vec<ExtractedFile> needs { std.sys.Fs, std.tasks.Tasks } {
+    if ext_overrides.is_empty() {
+        return extract_repo_parallel(root, rel_paths)
+    }
+    let normal_paths: Vec<str> = Vec.with_capacity<str>(rel_paths.len())
+    let ov_jobs: Vec<(str, str)> = []
+    let need_langs: Set<str> = Set.new()
+    for i in 0..rel_paths.len() {
+        let p = rel_paths[i]
+        let def_lg = detect_language(p)
+        let ov_lg = detect_language_with_overrides(p, ext_overrides)
+        if ov_lg == def_lg {
+            normal_paths.push(p.clone())
+        } else if is_indexable_language(ov_lg) {
+            need_langs.insert(ov_lg.clone())
+            ov_jobs.push((p.clone(), ov_lg))
+        }
+    }
+    let out: Vec<ExtractedFile> = if !normal_paths.is_empty() {
+        extract_repo_parallel(root, normal_paths)
+    } else {
+        []
+    }
+    if ov_jobs.is_empty() {
+        return out
+    }
+    let ts_bank = ts_load_grammar_bank_for_langs_parallel(need_langs)
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let sc = ExtractScratch.new()
+    let ts_sc = ts_worker_scratch_new()
+    for ji in 0..ov_jobs.len() {
+        let (rp, lg) = ov_jobs[ji]
+        let full_p = "$root/$rp"
+        let mtime_ns: u64 = try {
+            let st = std.sys.Fs.stat(full_p)?
+            if st.modified.ns > 0i64 { st.modified.ns.to_u64() } else { 0u64 }
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        buf.clear()
+        let read_ok = try {
+            std.sys.Fs.read_into(full_p, mut buf)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !read_ok { continue }
+        let view = buf.view_of()
+        let full_hash = blake3_hex(view)
+        let full_size = view.len()
+        if full_size > MAX_FILE_SIZE_BYTES {
+            let f_node = GraphNode {
+                id: "file:$rp", kind: "file", name: path_basename(rp),
+                qualified_name: rp.clone(), file_path: rp.clone(), language: lg.clone(),
+                start_line: 1u32, end_line: 1u32, start_col: 0u32, end_col: 0u32,
+                docstring: "", signature: "", visibility: "public",
+                is_exported: true, is_async: false, return_type: "",
+            }
+            out.push(ExtractedFile {
+                file: FileRecord {
+                    path: rp.clone(), content_hash: move full_hash, language: lg.clone(),
+                    size: full_size, node_count: 1u32, scip_doc_hash: "", mtime_ns,
+                    errors: "size_exceeded",
+                },
+                nodes: [f_node], local_edges: [], unresolved: [], imports: [],
+                segments: [], field_types: [],
+            })
+            continue
+        }
+        let ex = extract_file_source_with_scratch(rp, lg, view, move full_hash, full_size, mut sc)
+        ts_ast_augment_file(ts_bank, mut ts_sc, lg, view, mut ex)
+        ex.file.mtime_ns = mtime_ns
+        out.push(move ex)
+    }
+    out.sort_by { a, b => a.file.path.cmp(b.file.path) }
     out
+}
+
+/// Filters synthesized callback/dispatch edges so each virtual/interface `(base, child)` pair
+/// emits ONLY the forward dispatch `calls` bridge (`base -> child`, kind 1) without doubling up
+/// a reverse heuristic `overrides` edge (`child -> base`, kind 10), and skips any heuristic
+/// bridge touching a SCIP-covered file.
+priv fn filter_synthesized_callback_edges(
+    synth_edges: Vec<CompactEdge>,
+    nodes: Vec<GraphNode>,
+    scip_covered: Set<str>,
+) -> Vec<CompactEdge> {
+    let disp_pairs: Set<(u32, u32)> = Set.new()
+    for i in 0..synth_edges.len() {
+        let e = synth_edges[i]
+        if e.kind_code == 1u8 && e.prov_code == 2u8 {
+            disp_pairs.insert((e.src_idx, e.dst_idx))
+        }
+    }
+    let out: Vec<CompactEdge> = Vec.with_capacity<CompactEdge>(synth_edges.len())
+    let nn = nodes.len()
+    let has_scip_cov = !scip_covered.is_empty()
+    for i in 0..synth_edges.len() {
+        let e = synth_edges[i]
+        if e.kind_code == 10u8 && e.prov_code == 2u8 && disp_pairs.contains((e.dst_idx, e.src_idx)) {
+            continue
+        }
+        if has_scip_cov && e.src_idx.to_u64() < nn && e.dst_idx.to_u64() < nn {
+            if scip_covered.contains(nodes[e.src_idx.to_u64()].file_path)
+                || scip_covered.contains(nodes[e.dst_idx.to_u64()].file_path)
+            {
+                continue
+            }
+        }
+        out.push(e)
+    }
+    out
+}
+
+/// Computes a positive wall-clock epoch millisecond timestamp using filesystem stat metadata
+/// (with monotonic fallback for in-memory filesystems), requiring only `std.sys.Fs`.
+priv fn current_indexed_at_ms(dir_path: str, fallback_mtime_ns: u64) -> i64 needs { std.sys.Fs } {
+    let dir_ns: i64 = try {
+        let st = std.sys.Fs.stat(dir_path)?
+        st.modified.ns
+    } catch {
+        std.sys.IoError { .. } => 0i64
+    }
+    if dir_ns > 0i64 { return dir_ns / 1_000_000i64 }
+    if fallback_mtime_ns > 0u64 { return (fallback_mtime_ns / 1_000_000u64).to_i64() }
+    let p = (std.perf.now_ns() / 1_000_000u64).to_i64()
+    if p > 0i64 { p } else { 1i64 }
+}
+
+@inline priv fn idx_is_id_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+@inline priv fn idx_is_id_ch(c: u8) -> bool {
+    idx_is_id_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn idx_read_ident(s: str, start: u64) -> (str, u64) {
+    let b: [u8] = s
+    let n = b.len()
+    let p = start
+    while p < n && (b[p] == ' ' || b[p] == '\t') { p += 1u64 }
+    if p >= n || !idx_is_id_start(b[p]) { return ("", p) }
+    let st = p
+    while p < n && idx_is_id_ch(b[p]) { p += 1u64 }
+    (s[st..p].clone(), p)
+}
+
+priv fn idx_count_braces(s: str) -> (i32, i32) {
+    let b: [u8] = s
+    let n = b.len()
+    let ob: i32 = 0i32
+    let cb: i32 = 0i32
+    let in_s: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if in_s != 0u8 {
+            if c == '\\' && i + 1u64 < n { i += 2u64; continue }
+            if c == in_s { in_s = 0u8 }
+            i += 1u64; continue
+        }
+        if c == '/' && i + 1u64 < n && b[i + 1u64] == '/' { break }
+        if c == '"' || c == '\'' || c == '`' { in_s = c; i += 1u64; continue }
+        if c == '{' { ob += 1i32 } else if c == '}' { cb += 1i32 }
+        i += 1u64
+    }
+    (ob, cb)
+}
+
+priv fn idx_find_matching_delim(s: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let b: [u8] = s
+    let n = b.len()
+    if open_pos >= n || b[open_pos] != open_ch { return std.u64.MAX }
+    let dp: i32 = 1i32
+    let in_s: u8 = 0u8
+    let p = open_pos + 1u64
+    while p < n && dp > 0i32 {
+        let c = b[p]
+        if in_s != 0u8 {
+            if c == '\\' && p + 1u64 < n { p += 2u64; continue }
+            if c == in_s { in_s = 0u8 }
+            p += 1u64; continue
+        }
+        if c == '"' || c == '\'' || c == '`' { in_s = c; p += 1u64; continue }
+        if c == open_ch { dp += 1i32 } else if c == close_ch { dp -= 1i32 }
+        if dp == 0i32 { return p }
+        p += 1u64
+    }
+    std.u64.MAX
+}
+
+priv fn idx_add_method(
+    mut ex: ExtractedFile,
+    owner: str,
+    parent_local: u32,
+    name: str,
+    ln: u32,
+    end_ln: u32,
+    sig: str,
+    ret_ty: str,
+) -> u32 {
+    let fp = ex.file.path
+    let qn = "$fp::$owner.$name"
+    for ni in 1..ex.nodes.len() {
+        let nd = ex.nodes[ni]
+        if nd.kind == "method" && nd.name == name && nd.start_line == ln {
+            if !nd.qualified_name.contains("$owner.") && !nd.qualified_name.contains("$owner::") {
+                ex.nodes[ni].qualified_name = qn
+            }
+            if ex.nodes[ni].signature.is_empty() && !sig.is_empty() {
+                ex.nodes[ni].signature = sig.clone()
+            }
+            return ni.to_u32()
+        }
+    }
+    let m_loc = ex.nodes.len().to_u32()
+    ex.nodes.push(GraphNode {
+        id: make_node_id(fp, qn),
+        kind: "method",
+        name: name.clone(),
+        qualified_name: qn,
+        file_path: fp.clone(),
+        language: ex.file.language.clone(),
+        start_line: ln,
+        end_line: end_ln,
+        start_col: 0u32,
+        end_col: 0u32,
+        docstring: "",
+        signature: sig.clone(),
+        visibility: "public",
+        is_exported: true,
+        is_async: false,
+        return_type: ret_ty.clone(),
+    })
+    ex.local_edges.push(LocalEdge {
+        src_local: parent_local,
+        dst_local: m_loc,
+        kind_code: 0u8,
+        line: ln.to_i32(),
+    })
+    ex.file.node_count = ex.nodes.len().to_u32()
+    m_loc
+}
+
+priv fn idx_find_enclosing_fn(ex: ExtractedFile, ln: u32) -> u32 {
+    let best: u32 = 0u32
+    let best_span: u32 = std.u32.MAX
+    for ni in 1..ex.nodes.len() {
+        let nd = ex.nodes[ni]
+        if nd.kind == "function" || nd.kind == "method" {
+            let sl = nd.start_line
+            let el = if nd.end_line >= sl { nd.end_line } else { sl }
+            if ln >= sl && ln <= el {
+                let sp = el - sl
+                if sp <= best_span {
+                    best_span = sp
+                    best = ni.to_u32()
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn idx_add_ref_dedup(
+    mut ex: ExtractedFile,
+    from_local: u32,
+    ref_name: str,
+    kind_code: u8,
+    ln: u32,
+    col: u16,
+    is_type: bool,
+) {
+    if ref_name.is_empty() { return }
+    for ui in 0..ex.unresolved.len() {
+        let r = ex.unresolved[ui]
+        if r.from_local == from_local && r.reference_name == ref_name
+            && r.reference_kind == kind_code && r.line == ln && r.col == col
+        {
+            return
+        }
+    }
+    ex.unresolved.push(UnresolvedRef {
+        from_local,
+        reference_name: ref_name.clone(),
+        reference_kind: kind_code,
+        line: ln,
+        col,
+        is_type_ref: is_type,
+    })
+}
+
+priv fn idx_add_fnref_dedup(
+    mut ex: ExtractedFile,
+    from_local: u32,
+    ref_name: str,
+    kind_code: u8,
+    ln: u32,
+) {
+    if ref_name.is_empty() { return }
+    for ui in 0..ex.unresolved.len() {
+        let r = ex.unresolved[ui]
+        if r.from_local == from_local && r.reference_name == ref_name
+            && r.reference_kind == kind_code && r.line == ln
+        {
+            return
+        }
+    }
+    ex.unresolved.push(UnresolvedRef {
+        from_local,
+        reference_name: ref_name.clone(),
+        reference_kind: kind_code,
+        line: ln,
+        col: 0u16,
+        is_function_ref: true,
+        is_type_ref: false,
+    })
+}
+
+priv fn idx_scan_expr_calls(mut ex: ExtractedFile, from_local: u32, expr: str, ln: u32) {
+    let b: [u8] = expr
+    let n = b.len()
+    let in_s: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if in_s != 0u8 {
+            if c == '\\' && i + 1u64 < n { i += 2u64; continue }
+            if c == in_s { in_s = 0u8 }
+            i += 1u64; continue
+        }
+        if c == '"' || c == '\'' || c == '`' { in_s = c; i += 1u64; continue }
+        if c == '(' && i > 0u64 {
+            let e_nm = i
+            let s_nm = e_nm
+            while s_nm > 0u64 && idx_is_id_ch(b[s_nm - 1u64]) { s_nm -= 1u64 }
+            if e_nm > s_nm && idx_is_id_start(b[s_nm]) {
+                let nm = expr[s_nm..e_nm].clone()
+                let is_kw = nm == "if" || nm == "for" || nm == "while" || nm == "switch"
+                    || nm == "catch" || nm == "return" || nm == "new" || nm == "when"
+                    || nm == "match" || nm == "val" || nm == "var" || nm == "def"
+                if !is_kw {
+                    let full_r = nm.clone()
+                    if s_nm >= 1u64 && b[s_nm - 1u64] == '.' {
+                        let re = s_nm - 1u64
+                        let rs = re
+                        while rs > 0u64 && idx_is_id_ch(b[rs - 1u64]) { rs -= 1u64 }
+                        if re > rs && idx_is_id_start(b[rs]) {
+                            full_r = "${expr[rs..re]}.$nm"
+                        }
+                    } else if s_nm >= 2u64 && b[s_nm - 1u64] == ':' && b[s_nm - 2u64] == ':' {
+                        let re = s_nm - 2u64
+                        let rs = re
+                        while rs > 0u64 && idx_is_id_ch(b[rs - 1u64]) { rs -= 1u64 }
+                        if re > rs && idx_is_id_start(b[rs]) {
+                            full_r = "${expr[rs..re]}::$nm"
+                        }
+                    }
+                    idx_add_ref_dedup(mut ex, from_local, full_r, 1u8, ln, 0u16, false)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn idx_is_cpp_prim(ty: str) -> bool {
+    match ty {
+        "int" | "auto" | "void" | "bool" | "char" | "float" | "double"
+        | "long" | "short" | "unsigned" | "signed" | "size_t" | "ssize_t"
+        | "const" | "static" | "return" | "if" | "for" | "while" | "switch"
+        | "delete" | "throw" | "new" | "sizeof" | "typename" | "struct"
+        | "class" | "enum" | "int8_t" | "int16_t" | "int32_t" | "int64_t"
+        | "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t" => true,
+        _ => false
+    }
+}
+
+priv fn idx_is_cs_skip_type(ty: str) -> bool {
+    match ty {
+        "Task" | "ValueTask" | "List" | "IList" | "IEnumerable" | "ICollection"
+        | "IReadOnlyList" | "IReadOnlyCollection" | "Dictionary" | "IDictionary"
+        | "HashSet" | "Queue" | "Stack" | "Action" | "Func" | "Predicate"
+        | "String" | "Object" | "Int32" | "Int64" | "Int16" | "Byte" | "Boolean"
+        | "Decimal" | "Double" | "Single" | "DateTime" | "DateTimeOffset"
+        | "TimeSpan" | "Guid" | "Span" | "ReadOnlySpan" | "Memory" | "Nullable"
+        | "CancellationToken" | "Exception" | "Type" | "Attribute" | "Console"
+        | "Math" | "Enum" | "Array" | "Tuple" | "FromKeyedServices" | "FromServices"
+        | "FromBody" | "FromQuery" | "FromRoute" | "HttpGet" | "HttpPost"
+        | "HttpPut" | "HttpDelete" | "HttpPatch" | "Route" | "ApiController"
+        | "Authorize" | "Required" | "JsonPropertyName" | "Obsolete" => true,
+        _ => false
+    }
+}
+
+priv fn idx_emit_cs_type_refs(
+    mut ex: ExtractedFile,
+    from_local: u32,
+    slice: str,
+    col_base: u64,
+    ln: u32,
+    skip_name: str,
+) {
+    let b: [u8] = slice
+    let n = b.len()
+    let i: u64 = 0u64
+    let in_attr: i32 = 0i32
+    let in_s: u8 = 0u8
+    while i < n {
+        let c = b[i]
+        if in_s != 0u8 {
+            if c == '\\' && i + 1u64 < n { i += 2u64; continue }
+            if c == in_s { in_s = 0u8 }
+            i += 1u64; continue
+        }
+        if c == '"' || c == '\'' { in_s = c; i += 1u64; continue }
+        if c == '[' { in_attr += 1i32; i += 1u64; continue }
+        if c == ']' { if in_attr > 0i32 { in_attr -= 1i32 }; i += 1u64; continue }
+        if in_attr > 0i32 { i += 1u64; continue }
+        if c >= 'A' && c <= 'Z' && (i == 0u64 || (!idx_is_id_ch(b[i - 1u64]) && b[i - 1u64] != '.')) {
+            let (id, np) = idx_read_ident(slice, i)
+            if !id.is_empty() && id != skip_name && !idx_is_cs_skip_type(id) {
+                idx_add_ref_dedup(mut ex, from_local, id, 6u8, ln, (col_base + i).to_u16(), true)
+            }
+            i = np
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn idx_scan_single_line_class_methods(
+    mut ex: ExtractedFile,
+    cls_nm: str,
+    cls_loc: u32,
+    body: str,
+    ln: u32,
+) {
+    let b: [u8] = body
+    let n = b.len()
+    let bd: i32 = 0i32
+    let hdr_s: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == '{' {
+            bd += 1i32
+            i += 1u64
+            continue
+        }
+        if c == '}' {
+            if bd > 0i32 { bd -= 1i32 }
+            if bd == 0i32 { hdr_s = i + 1u64 }
+            i += 1u64
+            continue
+        }
+        if c == ';' && bd == 0i32 {
+            hdr_s = i + 1u64
+            i += 1u64
+            continue
+        }
+        if c == '(' && bd == 0i32 && i > 0u64 {
+            let e_nm = i
+            while e_nm > hdr_s && (b[e_nm - 1u64] == ' ' || b[e_nm - 1u64] == '\t') { e_nm -= 1u64 }
+            let s_nm = e_nm
+            while s_nm > hdr_s && idx_is_id_ch(b[s_nm - 1u64]) { s_nm -= 1u64 }
+            if e_nm > s_nm && idx_is_id_start(b[s_nm]) {
+                let mnm = body[s_nm..e_nm].clone()
+                let is_kw = mnm == "if" || mnm == "for" || mnm == "while" || mnm == "switch"
+                    || mnm == "catch" || mnm == "return" || mnm == "new" || mnm == "function"
+                    || mnm == "constructor" || mnm == "typeof" || mnm == "super"
+                if !is_kw {
+                    let rp = idx_find_matching_delim(body, i, '(', ')')
+                    if rp != std.u64.MAX {
+                        // Scan after `)` for `{` or `=>` (skipping return type annotations)
+                        let p = rp + 1u64
+                        let found_body = false
+                        let open_b: u64 = std.u64.MAX
+                        while p < n {
+                            if b[p] == '{' { found_body = true; open_b = p; break }
+                            if b[p] == '=' && p + 1u64 < n && b[p + 1u64] == '>' { found_body = true; open_b = p; break }
+                            if b[p] == ';' { break }
+                            p += 1u64
+                        }
+                        if found_body && open_b > hdr_s {
+                            let m_sig = body[hdr_s..open_b].trim().clone()
+                            let _ = idx_add_method(mut ex, cls_nm, cls_loc, mnm, ln, ln, m_sig, "")
+                            if b[open_b] == '{' {
+                                let rb = idx_find_matching_delim(body, open_b, '{', '}')
+                                if rb != std.u64.MAX {
+                                    i = rb + 1u64
+                                    hdr_s = i
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Source-backed augmentation & `source_content` population for small/medium repos (`<= 1000` files, `<= 256 KiB`/file).
+/// Populates `ex.file.source_content` (cleared right after resolution!) and repairs single-line class/impl methods,
+/// Kotlin expression-body calls, C++ #1291 namespace QNs / #1247 out-of-line operators / #1035 single-line instantiates,
+/// C# #381/#237 type references, PHP `$this->prop->method` tagging, Python nested-local caller attribution (#1230),
+/// Dart record-return methods & phantom ctor cleanup, Ruby/Pascal paren-less calls, Obj-C chained sends, and Nix calls.
+priv fn idx_augment_extracted_file(root: str, mut ex: ExtractedFile) needs { std.sys.Fs } {
+    if ex.file.size > 262144u64 { return }
+    let .Some(txt) = read_text_opt("$root/${ex.file.path}") else { return }
+    ex.file.source_content = txt.clone()
+    let lang = ex.file.language
+    let fp = ex.file.path
+    let lines = txt.lines()
+    if lines.is_empty() { return }
+
+    // 1. TS / JS single-line classes (`class Logger { log() { return 1; } }`)
+    if lang == "typescript" || lang == "tsx" || lang == "javascript" || lang == "jsx" {
+        for li in 0..lines.len() {
+            let raw_l = lines[li]
+            if raw_l.len() > 10_000u64 { continue }
+            let t = raw_l.trim()
+            if (t.starts_with("class ") || t.starts_with("export class ") || t.starts_with("export default class ")
+                || t.starts_with("abstract class ") || t.starts_with("export abstract class "))
+                && t.contains("{") && t.contains("}")
+            {
+                let (ob, cb) = idx_count_braces(t)
+                if ob > 0i32 && ob == cb {
+                    let cp = try { t.find("class ")? } catch { std.NotFound => continue }
+                    let (cls_nm, _) = idx_read_ident(t, cp + 6u64)
+                    if !cls_nm.is_empty() {
+                        let ln = (li + 1u64).to_u32()
+                        let cls_loc: u32 = 0u32
+                        for ni in 1..ex.nodes.len() {
+                            if ex.nodes[ni].kind == "class" && ex.nodes[ni].name == cls_nm && ex.nodes[ni].start_line == ln {
+                                cls_loc = ni.to_u32(); break
+                            }
+                        }
+                        let lb = try { t.find("{")? } catch { std.NotFound => continue }
+                        let rb = try { t.rfind("}")? } catch { std.NotFound => continue }
+                        if rb > lb + 1u64 {
+                            idx_scan_single_line_class_methods(mut ex, cls_nm, cls_loc, t[(lb + 1u64)..rb].clone(), ln)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // 2. Java: repair owner QN on methods (especially single-line classes) & re-attribute single-line class body calls!
+    if lang == "java" {
+        let cls_stk: Vec<(str, u32, i32)> = []
+        let depth: i32 = 0i32
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li].trim()
+            if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with("*") { continue }
+            let depth_before = depth
+            let (ob, cb) = idx_count_braces(t)
+            depth += ob - cb
+            if depth < 0i32 { depth = 0i32 }
+
+            let decl_cls = ""
+            let decl_loc: u32 = 0u32
+            for ni in 1..ex.nodes.len() {
+                let nd = ex.nodes[ni]
+                if nd.start_line == ln && (nd.kind == "class" || nd.kind == "interface" || nd.kind == "enum") {
+                    decl_cls = nd.name.clone()
+                    decl_loc = ni.to_u32()
+                    break
+                }
+            }
+            let is_single_cls = !decl_cls.is_empty() && ob > 0i32 && ob == cb
+            if !decl_cls.is_empty() && ob > cb {
+                cls_stk.push((decl_cls.clone(), decl_loc, depth_before))
+            }
+            let line_cls = if !decl_cls.is_empty() {
+                decl_cls.clone()
+            } else if !cls_stk.is_empty() {
+                cls_stk[cls_stk.len() - 1u64].0.clone()
+            } else { "" }
+            let line_cls_loc = if !decl_cls.is_empty() {
+                decl_loc
+            } else if !cls_stk.is_empty() {
+                cls_stk[cls_stk.len() - 1u64].1
+            } else { 0u32 }
+
+            if !line_cls.is_empty() {
+                for ni in 1..ex.nodes.len() {
+                    if ex.nodes[ni].kind == "method" && ex.nodes[ni].start_line == ln {
+                        let mnm = ex.nodes[ni].name.clone()
+                        if !ex.nodes[ni].qualified_name.contains("$line_cls.") && !ex.nodes[ni].qualified_name.contains("$line_cls::") {
+                            ex.nodes[ni].qualified_name = "$fp::$line_cls.$mnm"
+                        }
+                        if is_single_cls {
+                            let msig = ex.nodes[ni].signature.clone()
+                            if msig.contains("class ") || msig.contains("interface ") {
+                                let lb_s = try { msig.find("{")? } catch { std.NotFound => msig.len() }
+                                if lb_s + 1u64 < msig.len() {
+                                    ex.nodes[ni].signature = msig[(lb_s + 1u64)..msig.len()].trim().clone()
+                                }
+                            }
+                            if line_cls_loc > 0u32 {
+                                for ui in 0..ex.unresolved.len() {
+                                    if ex.unresolved[ui].line == ln
+                                        && (ex.unresolved[ui].from_local == line_cls_loc || ex.unresolved[ui].from_local == 0u32)
+                                        && ex.unresolved[ui].reference_kind == 1u8
+                                    {
+                                        ex.unresolved[ui].from_local = ni.to_u32()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cb > 0i32 {
+                while !cls_stk.is_empty() && depth <= cls_stk[cls_stk.len() - 1u64].2 {
+                    let _ = try { cls_stk.pop()? } catch { NotFound => break }
+                }
+            }
+        }
+        return
+    }
+
+    // 3. Rust: restore `method` kind + owner QN for `fn` inside `impl Type` / `trait Name` (multi-line & single-line)!
+    if lang == "rust" {
+        let impl_stk: Vec<(str, i32)> = []
+        let depth: i32 = 0i32
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li].trim()
+            if t.is_empty() || t.starts_with("//") { continue }
+            let depth_before = depth
+            let (ob, cb) = idx_count_braces(t)
+            depth += ob - cb
+            if depth < 0i32 { depth = 0i32 }
+
+            let hdr_own = ""
+            if t.starts_with("impl ") || t.starts_with("impl<") {
+                if t.contains(" for ") {
+                    let fp_for = try { t.find(" for ")? } catch { std.NotFound => t.len() }
+                    if fp_for + 5u64 < t.len() {
+                        let (ty_n, _) = idx_read_ident(t, fp_for + 5u64)
+                        hdr_own = ty_n
+                    }
+                } else {
+                    let p_im: u64 = 4u64
+                    if p_im < t.len() && t.byte(p_im) == '<' {
+                        let gt = idx_find_matching_delim(t, p_im, '<', '>')
+                        if gt != std.u64.MAX { p_im = gt + 1u64 }
+                    }
+                    let (ty_n, _) = idx_read_ident(t, p_im)
+                    hdr_own = ty_n
+                }
+            } else if t.starts_with("trait ") || t.starts_with("pub trait ") || t.starts_with("pub(crate) trait ") {
+                let tp = try { t.find("trait ")? } catch { std.NotFound => t.len() }
+                if tp + 6u64 < t.len() {
+                    let (tr_n, _) = idx_read_ident(t, tp + 6u64)
+                    hdr_own = tr_n
+                }
+            }
+
+            let is_single_impl = !hdr_own.is_empty() && ob > 0i32 && ob == cb
+            if !hdr_own.is_empty() && ob > cb {
+                impl_stk.push((hdr_own.clone(), depth_before))
+            }
+            let cur_own = if !hdr_own.is_empty() {
+                hdr_own.clone()
+            } else if !impl_stk.is_empty() {
+                impl_stk[impl_stk.len() - 1u64].0.clone()
+            } else { "" }
+
+            if !cur_own.is_empty() {
+                let upgraded_any = false
+                for ni in 1..ex.nodes.len() {
+                    let kd = ex.nodes[ni].kind
+                    if ex.nodes[ni].start_line == ln && (kd == "function" || kd == "method") {
+                        upgraded_any = true
+                        ex.nodes[ni].kind = "method"
+                        let mnm = ex.nodes[ni].name.clone()
+                        if !ex.nodes[ni].qualified_name.contains("$cur_own.") {
+                            ex.nodes[ni].qualified_name = "$fp::$cur_own.$mnm"
+                        }
+                        if is_single_impl && ex.nodes[ni].signature.contains("fn ") {
+                            let fpos = try { ex.nodes[ni].signature.find("fn ")? } catch { std.NotFound => 0u64 }
+                            if fpos > 0u64 {
+                                ex.nodes[ni].signature = ex.nodes[ni].signature[fpos..ex.nodes[ni].signature.len()].clone()
+                            }
+                        }
+                    }
+                }
+                if is_single_impl && !upgraded_any && t.contains("fn ") {
+                    let lb_i = try { t.find("{")? } catch { std.NotFound => t.len() }
+                    if lb_i + 1u64 < t.len() {
+                        let inner = t[(lb_i + 1u64)..t.len()].clone()
+                        let fp_i = try { inner.find("fn ")? } catch { std.NotFound => inner.len() }
+                        if fp_i + 3u64 < inner.len() {
+                            let (fnm, _) = idx_read_ident(inner, fp_i + 3u64)
+                            if !fnm.is_empty() {
+                                let sig_tail = inner[fp_i..inner.len()].clone()
+                                let lb_f = try { sig_tail.find("{")? } catch { std.NotFound => sig_tail.len() }
+                                let fn_sig = sig_tail[0..lb_f].trim().clone()
+                                let _ = idx_add_method(mut ex, cur_own, 0u32, fnm, ln, ln, fn_sig, "")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cb > 0i32 {
+                while !impl_stk.is_empty() && depth <= impl_stk[impl_stk.len() - 1u64].1 {
+                    let _ = try { impl_stk.pop()? } catch { NotFound => break }
+                }
+            }
+        }
+        return
+    }
+
+    // 4. Dart: single-line class methods, record-return methods `(int, String) reduce()`, & phantom ctor cleanup!
+    if lang == "dart" {
+        let cls_stk: Vec<(str, u32, i32)> = []
+        let depth: i32 = 0i32
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li].trim()
+            if t.is_empty() || t.starts_with("//") || t.starts_with("@") { continue }
+            let depth_before = depth
+            let (ob, cb) = idx_count_braces(t)
+            depth += ob - cb
+            if depth < 0i32 { depth = 0i32 }
+
+            if (t.starts_with("class ") || t.starts_with("abstract class ") || t.starts_with("mixin ")) && t.contains("{") {
+                let kw = if t.contains("class ") { "class " } else { "mixin " }
+                let kp = try { t.find(kw)? } catch { std.NotFound => t.len() }
+                let (cls_nm, _) = idx_read_ident(t, kp + kw.len())
+                if !cls_nm.is_empty() {
+                    let cls_loc: u32 = 0u32
+                    for ni in 1..ex.nodes.len() {
+                        if ex.nodes[ni].kind == "class" && ex.nodes[ni].name == cls_nm && ex.nodes[ni].start_line == ln {
+                            cls_loc = ni.to_u32(); break
+                        }
+                    }
+                    if ob > 0i32 && ob == cb {
+                        let lb = try { t.find("{")? } catch { std.NotFound => t.len() }
+                        let rb = try { t.rfind("}")? } catch { std.NotFound => lb }
+                        if rb > lb + 1u64 {
+                            idx_scan_single_line_class_methods(mut ex, cls_nm, cls_loc, t[(lb + 1u64)..rb].clone(), ln)
+                        }
+                    } else if ob > cb {
+                        cls_stk.push((cls_nm, cls_loc, depth_before))
+                    }
+                }
+                continue
+            }
+
+            // Record-return method inside class: `(int, String) reduce() {`
+            if !cls_stk.is_empty() && t.starts_with("(") && t.contains(")") && t.contains("{") {
+                let rp_rec = idx_find_matching_delim(t, 0u64, '(', ')')
+                if rp_rec != std.u64.MAX && rp_rec + 1u64 < t.len() {
+                    let (mnm, np) = idx_read_ident(t, rp_rec + 1u64)
+                    if !mnm.is_empty() && np < t.len() && t.byte(np) == '(' {
+                        let cur_cls = cls_stk[cls_stk.len() - 1u64].0.clone()
+                        let cur_cls_loc = cls_stk[cls_stk.len() - 1u64].1
+                        let end_ln = ln
+                        let d_scan = depth
+                        let j = li + 1u64
+                        while j < lines.len() && d_scan > depth_before {
+                            let (o2, c2) = idx_count_braces(lines[j])
+                            d_scan += o2 - c2
+                            end_ln = (j + 1u64).to_u32()
+                            j += 1u64
+                        }
+                        let m_loc = idx_add_method(mut ex, cur_cls, cur_cls_loc, mnm, ln, end_ln, t.clone(), "")
+                        for ui in 0..ex.unresolved.len() {
+                            let ur = ex.unresolved[ui]
+                            if ur.line >= ln && ur.line <= end_ln && (ur.from_local == cur_cls_loc || ur.from_local == 0u32) {
+                                ex.unresolved[ui].from_local = m_loc
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cb > 0i32 {
+                while !cls_stk.is_empty() && depth <= cls_stk[cls_stk.len() - 1u64].2 {
+                    let _ = try { cls_stk.pop()? } catch { NotFound => break }
+                }
+            }
+        }
+        // Remove phantom generative constructor methods (`Widget.Widget` from `Widget(this.x);`)
+        let has_phantom = false
+        for ni in 1..ex.nodes.len() {
+            let nd = ex.nodes[ni]
+            if nd.kind == "method" && nd.qualified_name.ends_with(".${nd.name}.${nd.name}") || (nd.kind == "method" && nd.qualified_name.ends_with("::${nd.name}.${nd.name}")) {
+                has_phantom = true; break
+            }
+        }
+        if has_phantom {
+            let old_to_new: Vec<u32> = Vec.filled(ex.nodes.len(), std.u32.MAX)
+            let new_nodes: Vec<GraphNode> = Vec.with_capacity<GraphNode>(ex.nodes.len())
+            for ni in 0..ex.nodes.len() {
+                let nd = ex.nodes[ni]
+                let is_ph = ni > 0u64 && nd.kind == "method"
+                    && (nd.qualified_name.ends_with(".${nd.name}.${nd.name}") || nd.qualified_name.ends_with("::${nd.name}.${nd.name}"))
+                if !is_ph {
+                    old_to_new[ni] = new_nodes.len().to_u32()
+                    new_nodes.push(nd.clone())
+                }
+            }
+            let new_le: Vec<LocalEdge> = Vec.with_capacity<LocalEdge>(ex.local_edges.len())
+            for ei in 0..ex.local_edges.len() {
+                let le = ex.local_edges[ei]
+                let ns = old_to_new[le.src_local.to_u64()]
+                let nd2 = old_to_new[le.dst_local.to_u64()]
+                if ns != std.u32.MAX && nd2 != std.u32.MAX {
+                    new_le.push(LocalEdge { src_local: ns, dst_local: nd2, kind_code: le.kind_code, line: le.line })
+                }
+            }
+            let new_ur: Vec<UnresolvedRef> = Vec.with_capacity<UnresolvedRef>(ex.unresolved.len())
+            for ui in 0..ex.unresolved.len() {
+                let ur = ex.unresolved[ui]
+                let nf = old_to_new[ur.from_local.to_u64()]
+                if nf != std.u32.MAX {
+                    let ur2 = ur.clone()
+                    ur2.from_local = nf
+                    new_ur.push(ur2)
+                }
+            }
+            ex.nodes = new_nodes
+            ex.local_edges = new_le
+            ex.unresolved = new_ur
+            ex.file.node_count = ex.nodes.len().to_u32()
+        }
+        return
+    }
+
+    // 5. Scala: single-line `class`/`object`/`trait` methods & inline body calls!
+    if lang == "scala" {
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li].trim()
+            if (t.starts_with("class ") || t.starts_with("case class ") || t.starts_with("object ") || t.starts_with("trait "))
+                && t.contains("{") && t.contains("}") && t.contains("def ")
+            {
+                let (ob, cb) = idx_count_braces(t)
+                if ob > 0i32 && ob == cb {
+                    let kw = if t.starts_with("case class ") { "case class " }
+                        else if t.starts_with("class ") { "class " }
+                        else if t.starts_with("object ") { "object " }
+                        else { "trait " }
+                    let (cls_nm, _) = idx_read_ident(t, kw.len())
+                    if !cls_nm.is_empty() {
+                        let cls_loc: u32 = 0u32
+                        for ni in 1..ex.nodes.len() {
+                            if ex.nodes[ni].name == cls_nm && ex.nodes[ni].start_line == ln {
+                                cls_loc = ni.to_u32(); break
+                            }
+                        }
+                        let lb = try { t.find("{")? } catch { std.NotFound => continue }
+                        let rb = try { t.rfind("}")? } catch { std.NotFound => continue }
+                        if rb > lb + 1u64 {
+                            let inner = t[(lb + 1u64)..rb].clone()
+                            let dp = try { inner.find("def ")? } catch { std.NotFound => continue }
+                            if dp + 4u64 < inner.len() {
+                                let (mnm, _) = idx_read_ident(inner, dp + 4u64)
+                                if !mnm.is_empty() {
+                                    let tail = inner[dp..inner.len()].clone()
+                                    let eq_p = try { tail.find("=")? } catch { std.NotFound => tail.len() }
+                                    let m_sig = tail[0..eq_p].trim().clone()
+                                    let m_loc = idx_add_method(mut ex, cls_nm, cls_loc, mnm, ln, ln, m_sig, "")
+                                    if eq_p + 1u64 < tail.len() {
+                                        idx_scan_expr_calls(mut ex, m_loc, tail[(eq_p + 1u64)..tail.len()].clone(), ln)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // 6. Kotlin: class/companion-object method owner repair, `Type::method` fn-refs,
+    //    expression-body calls (`fun go(): Int = JavaBar.hi()`), and single-line body calls!
+    if lang == "kotlin" {
+        let cls_stk: Vec<(str, u32, i32)> = []
+        let depth: i32 = 0i32
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li].trim()
+            if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with("*") { continue }
+            let depth_before = depth
+            let (ob, cb) = idx_count_braces(t)
+            depth += ob - cb
+            if depth < 0i32 { depth = 0i32 }
+
+            // Track enclosing class/object (skip `companion object` so companion methods inherit outer class!)
+            let decl_cls = ""
+            let decl_loc: u32 = 0u32
+            if !t.starts_with("companion object") {
+                for ni in 1..ex.nodes.len() {
+                    let nd = ex.nodes[ni]
+                    if nd.start_line == ln && (nd.kind == "class" || nd.kind == "interface" || nd.kind == "enum") {
+                        decl_cls = nd.name.clone()
+                        decl_loc = ni.to_u32()
+                        break
+                    }
+                }
+            }
+            if !decl_cls.is_empty() && ob > cb {
+                cls_stk.push((decl_cls.clone(), decl_loc, depth_before))
+            }
+            let cur_cls = if !decl_cls.is_empty() {
+                decl_cls.clone()
+            } else if !cls_stk.is_empty() {
+                cls_stk[cls_stk.len() - 1u64].0.clone()
+            } else { "" }
+            let cur_cls_loc = if !decl_cls.is_empty() {
+                decl_loc
+            } else if !cls_stk.is_empty() {
+                cls_stk[cls_stk.len() - 1u64].1
+            } else { 0u32 }
+
+            if !cur_cls.is_empty() {
+                let saw_meth_on_ln = false
+                for ni in 1..ex.nodes.len() {
+                    let kd = ex.nodes[ni].kind
+                    if ex.nodes[ni].start_line == ln && (kd == "function" || kd == "method") {
+                        saw_meth_on_ln = true
+                        ex.nodes[ni].kind = "method"
+                        let mnm = ex.nodes[ni].name.clone()
+                        if !ex.nodes[ni].qualified_name.contains("$cur_cls::") && !ex.nodes[ni].qualified_name.contains("$cur_cls.") {
+                            ex.nodes[ni].qualified_name = "$cur_cls::$mnm"
+                        }
+                    }
+                }
+                if !saw_meth_on_ln && t.contains("fun ") && t.contains("{") {
+                    let fp_k = try { t.find("fun ")? } catch { std.NotFound => t.len() }
+                    if fp_k + 4u64 < t.len() {
+                        let (fnm, _) = idx_read_ident(t, fp_k + 4u64)
+                        if !fnm.is_empty() {
+                            let tail_k = t[fp_k..t.len()].clone()
+                            let lb_k = try { tail_k.find("{")? } catch { std.NotFound => tail_k.len() }
+                            let _ = idx_add_method(mut ex, cur_cls, cur_cls_loc, fnm, ln, ln, tail_k[0..lb_k].trim().clone(), "")
+                        }
+                    }
+                }
+            }
+
+            // Ensure Kotlin `Type::method` function-ref (e.g. `KtHandlers::handle`) is present on enclosing fn!
+            if t.contains("::") {
+                let encl_k = idx_find_enclosing_fn(ex, ln)
+                let tb_k: [u8] = t
+                let tn_k = tb_k.len()
+                let pk: u64 = 0u64
+                while pk + 2u64 < tn_k {
+                    if tb_k[pk] == ':' && tb_k[pk + 1u64] == ':' {
+                        let (mnm, mend) = idx_read_ident(t, pk + 2u64)
+                        if !mnm.is_empty() && mnm != "class" {
+                            let ls = pk
+                            while ls > 0u64 && idx_is_id_ch(tb_k[ls - 1u64]) { ls -= 1u64 }
+                            if pk > ls && tb_k[ls] >= 'A' && tb_k[ls] <= 'Z' {
+                                let recv = t[ls..pk].clone()
+                                idx_add_fnref_dedup(mut ex, encl_k, "$recv.$mnm", 6u8, ln)
+                            }
+                        }
+                        pk = mend
+                        continue
+                    }
+                    pk += 1u64
+                }
+            }
+
+            if cb > 0i32 {
+                while !cls_stk.is_empty() && depth <= cls_stk[cls_stk.len() - 1u64].2 {
+                    let _ = try { cls_stk.pop()? } catch { NotFound => break }
+                }
+            }
+        }
+        for ni in 1..ex.nodes.len() {
+            let nd = ex.nodes[ni]
+            if (nd.kind == "function" || nd.kind == "method") && nd.start_line >= 1u32 && nd.start_line.to_u64() <= lines.len() {
+                let t = lines[(nd.start_line - 1u32).to_u64()].trim()
+                if !t.contains("{") && t.contains("=") && t.contains("(") {
+                    let lp = try { t.find("(")? } catch { std.NotFound => continue }
+                    let rp = idx_find_matching_delim(t, lp, '(', ')')
+                    if rp != std.u64.MAX && rp + 1u64 < t.len() {
+                        let after_rp = t[(rp + 1u64)..t.len()].clone()
+                        let eq = try { after_rp.find("=")? } catch { std.NotFound => continue }
+                        if eq + 1u64 < after_rp.len() && after_rp.byte(eq + 1u64) != '=' {
+                            idx_scan_expr_calls(mut ex, ni.to_u32(), after_rp[(eq + 1u64)..after_rp.len()].clone(), nd.start_line)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // 7. C++ / C: #1291 namespace QN prefix, #1247 out-of-line operator owner, #1035 single-line stack/brace/heap instantiates!
+    if lang == "cpp" || lang == "c" {
+        let ns_stk: Vec<(str, i32)> = []
+        let depth: i32 = 0i32
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li].trim()
+            if t.is_empty() || t.starts_with("//") || t.starts_with("#") { continue }
+            let depth_before = depth
+            let (ob, cb) = idx_count_braces(t)
+            depth += ob - cb
+            if depth < 0i32 { depth = 0i32 }
+
+            if t.starts_with("namespace ") && !t.contains("=") {
+                let (ns_nm, _) = idx_read_ident(t, 10u64)
+                if !ns_nm.is_empty() && ob > cb {
+                    ns_stk.push((ns_nm, depth_before))
+                }
+                continue
+            }
+
+            // Out-of-line operator definition (`V V::operator+(...)`) -> upgrade to `method` with owner `V`!
+            if lang == "cpp" && t.contains("::operator") && !t.contains(".operator") && !t.contains("->operator") {
+                let cp_op = try { t.find("::operator")? } catch { std.NotFound => 0u64 }
+                if cp_op > 0u64 {
+                    let tb_o: [u8] = t
+                    let e_c = cp_op
+                    let s_c = e_c
+                    while s_c > 0u64 && idx_is_id_ch(tb_o[s_c - 1u64]) { s_c -= 1u64 }
+                    if e_c > s_c && idx_is_id_start(tb_o[s_c]) {
+                        let cls_op = t[s_c..e_c].clone()
+                        for ni in 1..ex.nodes.len() {
+                            if ex.nodes[ni].start_line == ln && ex.nodes[ni].name.starts_with("operator") {
+                                ex.nodes[ni].kind = "method"
+                                ex.nodes[ni].qualified_name = "$fp::$cls_op.${ex.nodes[ni].name}"
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Prepend enclosing C++ namespace(s) onto out-of-line method QNs (`#1291`: `simulator::ManifestStartup.Apply`)!
+            if !ns_stk.is_empty() {
+                let ns_parts: Vec<str> = []
+                for nsi in 0..ns_stk.len() { ns_parts.push(ns_stk[nsi].0.clone()) }
+                let ns_pfx = std.text.join(ns_parts, "::")
+                let fpp = "$fp::"
+                let ns_dot = "$ns_pfx."
+                let fpp_ns_dot = "$fp::$ns_pfx."
+                for ni in 1..ex.nodes.len() {
+                    if ex.nodes[ni].kind == "method" && ex.nodes[ni].start_line == ln {
+                        if !ex.nodes[ni].qualified_name.contains("$ns_pfx::") {
+                            let q = ex.nodes[ni].qualified_name.clone()
+                            if q.starts_with(fpp_ns_dot) {
+                                ex.nodes[ni].qualified_name = "$fp::$ns_pfx::${q[fpp_ns_dot.len()..q.len()]}"
+                            } else if q.starts_with(ns_dot) {
+                                ex.nodes[ni].qualified_name = "$ns_pfx::${q[ns_dot.len()..q.len()]}"
+                            } else if q.starts_with(fpp) {
+                                ex.nodes[ni].qualified_name = "$fp::$ns_pfx::${q[fpp.len()..q.len()]}"
+                            } else {
+                                ex.nodes[ni].qualified_name = "$ns_pfx::$q"
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Single-line C++ function body `#1035` stack / brace / heap construction (`Calculator calc(0); Widget w{1, 2}; new Calculator(0)`)
+            if lang == "cpp" && ob > 0i32 && ob == cb && t.contains("{") && t.contains("(") {
+                let fn_loc: u32 = 0u32
+                for ni in 1..ex.nodes.len() {
+                    let nd = ex.nodes[ni]
+                    if nd.start_line == ln && (nd.kind == "function" || nd.kind == "method") {
+                        fn_loc = ni.to_u32(); break
+                    }
+                }
+                if fn_loc > 0u32 {
+                    let lp_f = try { t.find("(")? } catch { std.NotFound => t.len() }
+                    let rp_f = idx_find_matching_delim(t, lp_f, '(', ')')
+                    if rp_f != std.u64.MAX && rp_f + 1u64 < t.len() {
+                        let tail_f = t[(rp_f + 1u64)..t.len()].clone()
+                        let lb_f = try { tail_f.find("{")? } catch { std.NotFound => tail_f.len() }
+                        let rb_f = try { tail_f.rfind("}")? } catch { std.NotFound => lb_f }
+                        if rb_f > lb_f + 1u64 {
+                            let body_f = tail_f[(lb_f + 1u64)..rb_f].clone()
+                            let stmts = body_f.split(";")
+                            for sti in 0..stmts.len() {
+                                let st = stmts[sti].trim()
+                                if st.is_empty() { continue }
+                                if st.contains("new ") {
+                                    let np = try { st.find("new ")? } catch { std.NotFound => continue }
+                                    let (ty_n, _) = idx_read_ident(st, np + 4u64)
+                                    if !ty_n.is_empty() && !idx_is_cpp_prim(ty_n) {
+                                        idx_add_ref_dedup(mut ex, fn_loc, ty_n, 9u8, ln, 0u16, true)
+                                    }
+                                } else if !st.contains("=") {
+                                    let (t1, p1) = idx_read_ident(st, 0u64)
+                                    if !t1.is_empty() && !idx_is_cpp_prim(t1) && p1 < st.len() && st.byte(p1) == ' ' {
+                                        let (v1, p2) = idx_read_ident(st, p1)
+                                        if !v1.is_empty() && p2 < st.len() {
+                                            let ch2 = st.byte(p2)
+                                            let is_mvp = ch2 == '(' && p2 + 1u64 < st.len() && st.byte(p2 + 1u64) == ')'
+                                            if (ch2 == '(' || ch2 == '{') && !is_mvp {
+                                                idx_add_ref_dedup(mut ex, fn_loc, t1, 9u8, ln, 0u16, true)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cb > 0i32 {
+                while !ns_stk.is_empty() && depth <= ns_stk[ns_stk.len() - 1u64].1 {
+                    let _ = try { ns_stk.pop()? } catch { NotFound => break }
+                }
+            }
+        }
+        return
+    }
+
+    // 8. C#: namespace QN qualification, #381 method/property/field type references & #237 primary-constructor DI dependencies!
+    if lang == "csharp" {
+        let cls_stk: Vec<(u32, i32)> = []
+        let ns_stk_cs: Vec<(str, i32)> = []
+        let file_ns_cs = ""
+        let pending_ns_cs = ""
+        let depth: i32 = 0i32
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li].trim()
+            if t.is_empty() || t.starts_with("//") || t.starts_with("using ") { continue }
+            let depth_before = depth
+            let (ob, cb) = idx_count_braces(t)
+            depth += ob - cb
+            if depth < 0i32 { depth = 0i32 }
+
+            // Track C# namespaces (file-scoped `namespace X;`, block `namespace X {`, single-line `namespace X { class Y {} }`)
+            let line_ns_cs = ""
+            if t.starts_with("namespace ") {
+                let nrest = t[10..t.len()].trim()
+                let nend: u64 = 0u64
+                let nb: [u8] = nrest
+                while nend < nb.len() && (idx_is_id_ch(nb[nend]) || nb[nend] == '.') { nend += 1u64 }
+                let ns_nm = if nend > 0u64 { nrest[0..nend].clone() } else { "" }
+                if !ns_nm.is_empty() {
+                    if t.ends_with(";") && ob == 0i32 {
+                        file_ns_cs = ns_nm
+                        continue
+                    } else if ob > cb {
+                        ns_stk_cs.push((ns_nm, depth_before))
+                        continue
+                    } else if ob > 0i32 && ob == cb {
+                        line_ns_cs = ns_nm
+                    } else if ob == 0i32 && cb == 0i32 {
+                        pending_ns_cs = ns_nm
+                        continue
+                    }
+                } else {
+                    continue
+                }
+            }
+            let active_ns_cs = if !line_ns_cs.is_empty() {
+                line_ns_cs.clone()
+            } else if !ns_stk_cs.is_empty() {
+                let nsp: Vec<str> = []
+                for nsi in 0..ns_stk_cs.len() { nsp.push(ns_stk_cs[nsi].0.clone()) }
+                std.text.join(nsp, ".")
+            } else {
+                file_ns_cs.clone()
+            }
+
+            // Check class/struct/record declaration (and C# 12 primary constructor params `#237`)
+            let decl_cls_loc: u32 = 0u32
+            for ni in 1..ex.nodes.len() {
+                let nd = ex.nodes[ni].clone()
+                if nd.start_line == ln && (nd.kind == "class" || nd.kind == "struct" || nd.kind == "interface" || nd.kind == "enum") {
+                    if !active_ns_cs.is_empty() {
+                        let cnm = nd.name.clone()
+                        if !ex.nodes[ni].qualified_name.contains("$active_ns_cs::") && !ex.nodes[ni].qualified_name.contains("$active_ns_cs.") {
+                            ex.nodes[ni].qualified_name = "$active_ns_cs::$cnm"
+                        }
+                    }
+                    if decl_cls_loc == 0u32 && nd.kind != "enum" {
+                        decl_cls_loc = ni.to_u32()
+                    }
+                }
+            }
+            if decl_cls_loc > 0u32 {
+                // Primary constructor: `class OrderService(IRepo repo, [FromKeyedServices("primary")] ICache cache)`
+                if t.contains("(") {
+                    let lp_c = try { t.find("(")? } catch { std.NotFound => t.len() }
+                    let lb_c = try { t.find("{")? } catch { std.NotFound => t.len() }
+                    if lp_c < lb_c {
+                        let rp_c = idx_find_matching_delim(t, lp_c, '(', ')')
+                        if rp_c != std.u64.MAX && rp_c > lp_c + 1u64 {
+                            let p_inner = t[(lp_c + 1u64)..rp_c].clone()
+                            idx_emit_cs_type_refs(mut ex, decl_cls_loc, p_inner, lp_c + 1u64, ln, "")
+                        }
+                    }
+                }
+                if ob > cb {
+                    cls_stk.push((decl_cls_loc, depth_before))
+                } else if ob > 0i32 && ob == cb {
+                    let cls_nm_cs = ex.nodes[decl_cls_loc.to_u64()].name.clone()
+                    for ni in 1..ex.nodes.len() {
+                        if ex.nodes[ni].kind == "method" && ex.nodes[ni].start_line == ln {
+                            let mnm = ex.nodes[ni].name.clone()
+                            if !ex.nodes[ni].qualified_name.contains("$cls_nm_cs.") && !ex.nodes[ni].qualified_name.contains("$cls_nm_cs::") {
+                                ex.nodes[ni].qualified_name = "$fp::$cls_nm_cs.$mnm"
+                            }
+                            for ui in 0..ex.unresolved.len() {
+                                if ex.unresolved[ui].line == ln
+                                    && (ex.unresolved[ui].from_local == decl_cls_loc || ex.unresolved[ui].from_local == 0u32)
+                                    && ex.unresolved[ui].reference_kind == 1u8
+                                {
+                                    ex.unresolved[ui].from_local = ni.to_u32()
+                                }
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+
+            let cur_cls_loc: u32 = if !cls_stk.is_empty() { cls_stk[cls_stk.len() - 1u64].0 } else { 0u32 }
+            if cur_cls_loc == 0u32 {
+                // Handle Allman-style `{` on line after namespace or class header
+                if t == "{" {
+                    if !pending_ns_cs.is_empty() {
+                        ns_stk_cs.push((pending_ns_cs.clone(), depth_before))
+                        pending_ns_cs = ""
+                    } else if li > 0u64 {
+                        for ni in 1..ex.nodes.len() {
+                            let nd = ex.nodes[ni]
+                            if nd.start_line == ln - 1u32 && (nd.kind == "class" || nd.kind == "struct" || nd.kind == "interface") {
+                                cls_stk.push((ni.to_u32(), depth_before))
+                                break
+                            }
+                        }
+                    }
+                }
+                if cb > 0i32 {
+                    while !ns_stk_cs.is_empty() && depth <= ns_stk_cs[ns_stk_cs.len() - 1u64].1 {
+                        let _ = try { ns_stk_cs.pop()? } catch { NotFound => break }
+                    }
+                }
+                continue
+            }
+
+            // Method line: emit return-type + parameter-type `6u8` refs from method node!
+            let meth_loc: u32 = 0u32
+            let meth_nm = ""
+            for ni in 1..ex.nodes.len() {
+                let nd = ex.nodes[ni]
+                if nd.kind == "method" && nd.start_line == ln {
+                    meth_loc = ni.to_u32(); meth_nm = nd.name.clone(); break
+                }
+            }
+            if meth_loc > 0u32 && t.contains("(") {
+                let lp_m = try { t.find("(")? } catch { std.NotFound => t.len() }
+                let rp_m = idx_find_matching_delim(t, lp_m, '(', ')')
+                if lp_m > 0u64 {
+                    idx_emit_cs_type_refs(mut ex, meth_loc, t[0..lp_m].clone(), 0u64, ln, meth_nm)
+                }
+                if rp_m != std.u64.MAX && rp_m > lp_m + 1u64 {
+                    idx_emit_cs_type_refs(mut ex, meth_loc, t[(lp_m + 1u64)..rp_m].clone(), lp_m + 1u64, ln, "")
+                }
+            } else if t.contains("{ get") || t.contains("{get") {
+                // Property line (`public SessionInfoDto Latest { get; set; } = new();`)
+                let prop_loc = cur_cls_loc
+                let prop_nm = ""
+                for ni in 1..ex.nodes.len() {
+                    let nd = ex.nodes[ni]
+                    if nd.kind == "property" && nd.start_line == ln {
+                        prop_loc = ni.to_u32(); prop_nm = nd.name.clone(); break
+                    }
+                }
+                let lb_p = try { t.find("{")? } catch { std.NotFound => t.len() }
+                if lb_p > 0u64 {
+                    idx_emit_cs_type_refs(mut ex, prop_loc, t[0..lb_p].clone(), 0u64, ln, prop_nm)
+                }
+            } else if depth_before == cls_stk[cls_stk.len() - 1u64].1 + 1i32 && t.ends_with(";") && !t.contains("(") {
+                // Field line (`private UserDto _cached;`)
+                let eq_f = try { t.find("=")? } catch { std.NotFound => t.len() - 1u64 }
+                let pre_f = t[0..eq_f].trim()
+                let sp_f = try { pre_f.rfind(" ")? } catch { std.NotFound => 0u64 }
+                if sp_f > 0u64 {
+                    idx_emit_cs_type_refs(mut ex, cur_cls_loc, pre_f[0..sp_f].clone(), 0u64, ln, "")
+                }
+            }
+
+            if cb > 0i32 {
+                while !cls_stk.is_empty() && depth <= cls_stk[cls_stk.len() - 1u64].1 {
+                    let _ = try { cls_stk.pop()? } catch { NotFound => break }
+                }
+                while !ns_stk_cs.is_empty() && depth <= ns_stk_cs[ns_stk_cs.len() - 1u64].1 {
+                    let _ = try { ns_stk_cs.pop()? } catch { NotFound => break }
+                }
+            }
+        }
+        return
+    }
+
+    // 9. PHP: preserve `$this->prop->method(` & `$this->a->b->method(` chains so local vars never collide with properties!
+    if lang == "php" {
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let raw_l = lines[li]
+            if !raw_l.contains("$$this->") { continue }
+            let encl = idx_find_enclosing_fn(ex, ln)
+            let n_l = raw_l.len()
+            let pos: u64 = 0u64
+            while pos + 7u64 < n_l {
+                let sub = raw_l[pos..n_l]
+                let tp = try { sub.find("$$this->")? } catch { std.NotFound => break }
+                let cur = pos + tp + 7u64
+                let segs: Vec<str> = []
+                while cur < n_l {
+                    let (seg, np) = idx_read_ident(raw_l, cur)
+                    if seg.is_empty() { break }
+                    segs.push(seg)
+                    cur = np
+                    if cur + 1u64 < n_l && raw_l.byte(cur) == '-' && raw_l.byte(cur + 1u64) == '>' {
+                        cur += 2u64
+                    } else {
+                        break
+                    }
+                }
+                if segs.len() >= 2u64 && cur < n_l && raw_l.byte(cur) == '(' {
+                    let ns = segs.len()
+                    let meth = segs[ns - 1u64]
+                    let prev_seg = segs[ns - 2u64]
+                    let stripped = "$prev_seg.$meth"
+                    let chain_parts: Vec<str> = ["this"]
+                    for si in 0..(ns - 1u64) { chain_parts.push(segs[si].clone()) }
+                    let chain_joined = std.text.join(chain_parts, "->")
+                    let full_php = "$chain_joined.$meth"
+                    let replaced = false
+                    for ui in 0..ex.unresolved.len() {
+                        if ex.unresolved[ui].line == ln && ex.unresolved[ui].from_local == encl
+                            && ex.unresolved[ui].reference_name == stripped
+                        {
+                            ex.unresolved[ui].reference_name = full_php.clone()
+                            replaced = true
+                            break
+                        }
+                    }
+                    if !replaced && encl > 0u32 {
+                        idx_add_ref_dedup(mut ex, encl, full_php, 1u8, ln, 0u16, false)
+                    }
+                }
+                pos = if cur > pos { cur } else { pos + tp + 7u64 }
+            }
+        }
+        return
+    }
+
+    // 10. Python: re-attribute post-nested-def calls (`from_local == 0` or outside span) to enclosing function (#1230)!
+    if lang == "python" {
+        for ui in 0..ex.unresolved.len() {
+            let r = ex.unresolved[ui]
+            let bad_owner = r.from_local == 0u32
+            if !bad_owner && r.from_local.to_u64() < ex.nodes.len() {
+                let fnd = ex.nodes[r.from_local.to_u64()]
+                if r.line < fnd.start_line || r.line > fnd.end_line { bad_owner = true }
+            }
+            if bad_owner {
+                let best = idx_find_enclosing_fn(ex, r.line)
+                if best > 0u32 { ex.unresolved[ui].from_local = best }
+            }
+        }
+        return
+    }
+
+    // 11. Ruby: paren-less receiver method calls (`lg.log`) inside `def ... end`
+    if lang == "ruby" {
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let encl = idx_find_enclosing_fn(ex, ln)
+            if encl == 0u32 { continue }
+            let t = lines[li].trim()
+            if t.is_empty() || t.starts_with("#") || t.starts_with("def ") || t.starts_with("class ") || t.starts_with("module ") { continue }
+            let tb: [u8] = t
+            let tn = tb.len()
+            let p: u64 = 0u64
+            while p + 2u64 < tn {
+                if tb[p] == '.' && p > 0u64 && idx_is_id_ch(tb[p - 1u64]) && idx_is_id_start(tb[p + 1u64]) {
+                    let rs = p
+                    while rs > 0u64 && idx_is_id_ch(tb[rs - 1u64]) { rs -= 1u64 }
+                    let (mnm, mend) = idx_read_ident(t, p + 1u64)
+                    if p > rs && tb[rs] >= 'a' && tb[rs] <= 'z' && !mnm.is_empty() && mnm != "new"
+                        && (mend >= tn || tb[mend] != '(')
+                    {
+                        let rnm = t[rs..p].clone()
+                        if rnm != "self" {
+                            idx_add_ref_dedup(mut ex, encl, "$rnm.$mnm", 1u8, ln, 0u16, false)
+                        }
+                    }
+                    p = mend
+                    continue
+                }
+                p += 1u64
+            }
+        }
+        return
+    }
+
+    // 12. Objective-C: chained message sends `[[Foo create] doIt]` (single-line & multi-line methods!)
+    if lang == "objc" {
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li].trim()
+            if !t.contains("[[") || !t.contains("]") { continue }
+            let encl = idx_find_enclosing_fn(ex, ln)
+            if encl == 0u32 && (t.starts_with("-") || t.starts_with("+")) && t.contains(")") {
+                let rp_m = try { t.find(")")? } catch { std.NotFound => t.len() }
+                if rp_m + 1u64 < t.len() {
+                    let (sel_m, _) = idx_read_ident(t, rp_m + 1u64)
+                    if !sel_m.is_empty() {
+                        for ni in 1..ex.nodes.len() {
+                            if ex.nodes[ni].kind == "method" && ex.nodes[ni].name == sel_m {
+                                encl = ni.to_u32(); break
+                            }
+                        }
+                    }
+                }
+            }
+            let pos: u64 = 0u64
+            while pos + 4u64 < t.len() {
+                let sub = t[pos..t.len()]
+                let bp = try { sub.find("[[")? } catch { std.NotFound => break }
+                let abs_b = pos + bp
+                let close_outer = idx_find_matching_delim(t, abs_b, '[', ']')
+                let close_inner = idx_find_matching_delim(t, abs_b + 1u64, '[', ']')
+                if close_outer != std.u64.MAX && close_inner != std.u64.MAX && close_outer > close_inner + 1u64 {
+                    let inner_msg = t[(abs_b + 1u64)..(close_inner + 1u64)].trim().clone()
+                    let outer_tail = t[(close_inner + 1u64)..close_outer].trim()
+                    let (sel, _) = idx_read_ident(outer_tail, 0u64)
+                    if !inner_msg.is_empty() && !sel.is_empty() {
+                        let chained_r = "[$inner_msg $sel]"
+                        let already_owned = false
+                        if encl == 0u32 {
+                            for ui in 0..ex.unresolved.len() {
+                                let ur = ex.unresolved[ui]
+                                if ur.line == ln && ur.from_local > 0u32 && ur.reference_name == chained_r {
+                                    already_owned = true; break
+                                }
+                            }
+                        }
+                        if !already_owned {
+                            idx_add_ref_dedup(mut ex, encl, chained_r, 1u8, ln, 0u16, false)
+                        }
+                    }
+                    pos = close_outer + 1u64
+                } else {
+                    pos = abs_b + 2u64
+                }
+            }
+        }
+        return
+    }
+
+    // 12b. Swift: single-line class/struct method owner repair (`class Logger { func log() -> Int { return 1 } }`)
+    if lang == "swift" {
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li].trim()
+            if (t.contains("class ") || t.contains("struct ")) && t.contains("func ") && t.contains("{") && t.contains("}") {
+                let (ob, cb) = idx_count_braces(t)
+                if ob > 0i32 && ob == cb {
+                    let kw = if t.contains("class ") { "class " } else { "struct " }
+                    let kp = try { t.find(kw)? } catch { std.NotFound => continue }
+                    let (cls_nm, _) = idx_read_ident(t, kp + kw.len())
+                    if !cls_nm.is_empty() {
+                        for ni in 1..ex.nodes.len() {
+                            let kd = ex.nodes[ni].kind
+                            if ex.nodes[ni].start_line == ln && (kd == "function" || kd == "method") {
+                                ex.nodes[ni].kind = "method"
+                                let mnm = ex.nodes[ni].name.clone()
+                                if !ex.nodes[ni].qualified_name.contains("$cls_nm.") && !ex.nodes[ni].qualified_name.contains("$cls_nm::") {
+                                    ex.nodes[ni].qualified_name = "$fp::$cls_nm.$mnm"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // 13. Pascal: paren-less dotted calls (`lg.Log`, `f.DoThing`, `TFoo.GetInstance.DoIt`, `t.Hit`) & single-line `begin ... end;`!
+    if lang == "pascal" {
+        let in_impl = false
+        let cur_fn_local: u32 = 0u32
+        for li in 0..lines.len() {
+            let ln = (li + 1u64).to_u32()
+            let t = lines[li].trim()
+            if t.is_empty() || t.starts_with("//") { continue }
+            let lo = ascii_lower(t)
+            if lo == "implementation" { in_impl = true; continue }
+            if !in_impl { continue }
+
+            let is_hdr = lo.starts_with("procedure ") || lo.starts_with("function ")
+                || lo.starts_with("constructor ") || lo.starts_with("destructor ")
+                || lo.starts_with("class function ") || lo.starts_with("class procedure ")
+            if is_hdr {
+                let off_h: u64 = if lo.starts_with("class function ") { 15u64 }
+                    else if lo.starts_with("class procedure ") { 16u64 }
+                    else if lo.starts_with("constructor ") { 12u64 }
+                    else if lo.starts_with("destructor ") { 11u64 }
+                    else if lo.starts_with("procedure ") { 10u64 }
+                    else { 9u64 }
+                let rest_h = t[off_h..t.len()].trim()
+                let (tok1, p1) = idx_read_ident(rest_h, 0u64)
+                let own_h = ""
+                let fn_h = tok1.clone()
+                if p1 < rest_h.len() && rest_h.byte(p1) == '.' {
+                    let (tok2, _) = idx_read_ident(rest_h, p1 + 1u64)
+                    if !tok2.is_empty() { own_h = tok1; fn_h = tok2 }
+                }
+                cur_fn_local = 0u32
+                for ni in 1..ex.nodes.len() {
+                    let nd = ex.nodes[ni]
+                    if (nd.kind == "method" || nd.kind == "function") && nd.name == fn_h {
+                        if own_h.is_empty() || nd.qualified_name.contains("$own_h.$fn_h") {
+                            cur_fn_local = ni.to_u32(); break
+                        }
+                    }
+                }
+            }
+
+            if cur_fn_local > 0u32 {
+                let stmts = t.split(";")
+                for sti in 0..stmts.len() {
+                    let st = stmts[sti].trim().clone()
+                    let st_lo = ascii_lower(st)
+                    if st_lo.starts_with("begin ") {
+                        st = st[6..st.len()].trim().clone()
+                        st_lo = ascii_lower(st)
+                    }
+                    if st.is_empty() || st_lo == "begin" || st_lo == "end" || st_lo == "end."
+                        || st_lo.starts_with("var ") || st_lo.starts_with("procedure ")
+                        || st_lo.starts_with("function ") || st_lo.starts_with("constructor ")
+                        || st_lo.starts_with("destructor ") || st_lo.starts_with("class ")
+                        || st.contains(":=")
+                    {
+                        continue
+                    }
+                    if st.contains("(") {
+                        idx_scan_expr_calls(mut ex, cur_fn_local, st, ln)
+                    } else if st.contains(".") {
+                        let sb: [u8] = st
+                        let all_dot_id = sb.len() >= 3u64 && idx_is_id_start(sb[0])
+                        for bi in 0..sb.len() {
+                            if !(idx_is_id_ch(sb[bi]) || sb[bi] == '.') { all_dot_id = false; break }
+                        }
+                        if all_dot_id && !st.ends_with(".") {
+                            idx_add_ref_dedup(mut ex, cur_fn_local, st, 1u8, ln, 0u16, false)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // 14. Nix: same-file binding function application calls (`mkOption { ... }`, `mkPort 8080`)
+    if lang == "nix" {
+        let bindings: Set<str> = Set.new()
+        for ni in 1..ex.nodes.len() {
+            let nd = ex.nodes[ni]
+            if nd.kind == "variable" || nd.kind == "function" {
+                bindings.insert(nd.name.clone())
+            }
+        }
+        if !bindings.is_empty() {
+            for li in 0..lines.len() {
+                let ln = (li + 1u64).to_u32()
+                let t = lines[li].trim()
+                if t.is_empty() || t.starts_with("#") || t.starts_with("inherit ") { continue }
+                if t.contains("=") && !t.contains("==") {
+                    let eq = try { t.find("=")? } catch { std.NotFound => continue }
+                    let lhs = t[0..eq].trim()
+                    let (lhs_nm, _) = idx_read_ident(lhs, 0u64)
+                    let rhs = t[(eq + 1u64)..t.len()].trim().clone()
+                    let (p1, p1e) = idx_read_ident(rhs, 0u64)
+                    if !p1.is_empty() && p1e < rhs.len() && rhs.byte(p1e) == ':' {
+                        rhs = rhs[(p1e + 1u64)..rhs.len()].trim().clone()
+                    }
+                    let caller_loc: u32 = 0u32
+                    for ni in 1..ex.nodes.len() {
+                        if ex.nodes[ni].start_line == ln && (ex.nodes[ni].kind == "function" || ex.nodes[ni].kind == "variable") {
+                            caller_loc = ni.to_u32(); break
+                        }
+                    }
+                    let rb: [u8] = rhs
+                    let rn = rb.len()
+                    let p: u64 = 0u64
+                    while p < rn {
+                        if idx_is_id_start(rb[p]) && (p == 0u64 || (!idx_is_id_ch(rb[p - 1u64]) && rb[p - 1u64] != '.')) {
+                            let (tok, np) = idx_read_ident(rhs, p)
+                            if !tok.is_empty() && tok != lhs_nm && bindings.contains(tok) {
+                                let q = np
+                                while q < rn && (rb[q] == ' ' || rb[q] == '\t') { q += 1u64 }
+                                if q > np && q < rn {
+                                    let nc = rb[q]
+                                    if nc == '{' || nc == '(' || nc == '[' || nc == '"' || nc == '\''
+                                        || (nc >= '0' && nc <= '9') || idx_is_id_start(nc)
+                                    {
+                                        idx_add_ref_dedup(mut ex, caller_loc, tok, 1u8, ln, 0u16, false)
+                                    }
+                                }
+                            }
+                            p = np
+                            continue
+                        }
+                        p += 1u64
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Full end-to-end Pure-Blood indexing pipeline:
@@ -62,26 +1742,50 @@ pub fn run_index(
 ) -> Result<IndexStats, str> needs { std.sys.Fs, std.tasks.Tasks } {
     let t_start = std.perf.now_ns()
 
+    // Validate all `--scip` inputs upfront before touching disk or extracting.
+    let has_scip = !scip_inputs.is_empty()
+    let scip_blobs_loaded: Vec<Vec<u8>> = if has_scip {
+        match load_and_validate_scip_blobs(scip_inputs) {
+            .Ok(bs) => bs
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        []
+    }
+
     // 1. Walk repository in parallel (respecting nested `.gitignore` globs/negations + `spannercg.json`)
     let proj_cfg = load_project_config(root)
     let (files_list, _) = walk_repo_files_parallel(root, proj_cfg)
     let t_walk = std.perf.now_ns()
 
-    // 2. Multi-core zero-alloc SIMD `[u8]` extraction
-    let extracted = extract_repo_parallel(root, files_list)
+    // 2. Multi-core zero-alloc SIMD `[u8]` extraction (honoring `spannercg.json` `extensions` overrides)
+    let extracted = extract_repo_with_ext_overrides(root, files_list, proj_cfg.extensions)
     let t_extract = std.perf.now_ns()
 
     // Single-pass zero-clone assembly into flat `files`/`nodes`/`edges` BEFORE SCIP!
     // Eliminates 225,000 `GraphNode` deep clones on 50k+SCIP (-93ms, -60MB RSS) AND frees `extracted` early!
     let n_files = extracted.len()
+    if n_files <= 1000u64 {
+        for ei in 0..n_files {
+            idx_augment_extracted_file(root, mut extracted[ei])
+        }
+    }
     let total_nodes: u64 = 0u64
     let total_local_edges: u64 = 0u64
+    let max_mtime_ns: u64 = 0u64
     let file_base_node: Vec<u32> = Vec.with_capacity<u32>(n_files)
     for ei in 0..n_files {
         file_base_node.push(total_nodes.to_u32())
         total_nodes += extracted[ei].nodes.len()
         total_local_edges += extracted[ei].local_edges.len()
+        if extracted[ei].file.mtime_ns > max_mtime_ns {
+            max_mtime_ns = extracted[ei].file.mtime_ns
+        }
     }
+
+    let out_dir = "$root/.spannercg-blood"
+    ensure_data_dir_gitignore(out_dir)
+    let indexed_at_ms = current_indexed_at_ms(out_dir, max_mtime_ns)
 
     let files: Vec<FileRecord> = Vec.with_capacity<FileRecord>(n_files)
     let nodes: Vec<GraphNode> = Vec.with_capacity<GraphNode>(total_nodes)
@@ -89,7 +1793,6 @@ pub fn run_index(
     let all_imports: Vec<Vec<FileImport>> = Vec.with_capacity<Vec<FileImport>>(n_files)
     let all_unresolved: Vec<Vec<UnresolvedRef>> = Vec.with_capacity<Vec<UnresolvedRef>>(n_files)
     let all_field_types: Vec<Vec<(str, str)>> = Vec.with_capacity<Vec<(str, str)>>(n_files)
-    let has_scip = !scip_inputs.is_empty()
     let file_ranges: Map<str, (u32, u32)> = if has_scip { Map.with_capacity<str, (u32, u32)>(n_files + 16u64) } else { Map.new() }
 
     let ei_idx: u64 = 0u64
@@ -98,10 +1801,13 @@ pub fn run_index(
         ei_idx += 1u64
         let ncnt = ex.nodes.len().to_u32()
         let f = ex.file
+        let mod_ms: i64 = if f.mtime_ns > 0u64 { (f.mtime_ns / 1_000_000u64).to_i64() } else { 0i64 }
         if has_scip { file_ranges.insert(f.path.clone(), (base, base + ncnt)) }
         files.push(FileRecord {
             path: f.path, content_hash: f.content_hash, language: f.language,
             size: f.size, node_count: ncnt, scip_doc_hash: "", mtime_ns: f.mtime_ns,
+            modified_at: mod_ms, indexed_at: indexed_at_ms,
+            source_content: f.source_content,
         })
         for nd in move ex.nodes { nodes.push(move nd) }
         for li in 0..ex.local_edges.len() {
@@ -126,32 +1832,16 @@ pub fn run_index(
     let scip_defs: Vec<ScipDefRecord> = []
     let scip_ext_refs: Vec<ScipExtRefRecord> = []
     let scip_corpus_hash = ""
-    if has_scip {
-        let scip_files = collect_scip_paths(scip_inputs)
-        if scip_files.is_empty() {
-            return .Err("SCIP input invalid: no .scip files found")
-        }
-        let blobs: Vec<Vec<u8>> = []
-        for si in 0..scip_files.len() {
-            let blob = try { std.sys.Fs.read(scip_files[si])? } catch {
-                _ => return .Err("failed to read SCIP artifact: ${scip_files[si]}")
-            }
-            if blob.is_empty() {
-                return .Err("SCIP input invalid: empty 0-byte artifact ${scip_files[si]}")
-            }
-            blobs.push(blob)
-        }
-        if !blobs.is_empty() {
-            let (cov, dh, se, sd, sx, ch) = apply_scip_overlay_with_nodes(blobs, mut files, mut nodes, mut file_base_node, mut edges, mut file_ranges, true)
-            scip_covered = cov
-            scip_edges = se
-            scip_defs = sd
-            scip_ext_refs = sx
-            scip_corpus_hash = ch
-            for fi in 0..files.len() {
-                if dh.lookup(files[fi].path) is .Some(h) {
-                    files[fi].scip_doc_hash = h
-                }
+    if has_scip && !scip_blobs_loaded.is_empty() {
+        let (cov, dh, se, sd, sx, ch) = apply_scip_overlay_with_nodes(scip_blobs_loaded, mut files, mut nodes, mut file_base_node, mut edges, mut file_ranges, true)
+        scip_covered = cov
+        scip_edges = se
+        scip_defs = sd
+        scip_ext_refs = sx
+        scip_corpus_hash = ch
+        for fi in 0..files.len() {
+            if dh.lookup(files[fi].path) is .Some(h) {
+                files[fi].scip_doc_hash = h
             }
         }
     }
@@ -200,6 +1890,11 @@ pub fn run_index(
         }
     }
     let (res_edges, rem_unres_cnt, persisted_unres) = resolve_references_flat_with_failed(files, nodes, file_base_node, all_imports, all_unresolved, all_field_types, scip_covered, go_prefix, true)
+    if n_files <= 1000u64 {
+        for fi in 0..files.len() {
+            files[fi].source_content = ""
+        }
+    }
     let t_resolve = std.perf.now_ns()
 
     let true_heur_count: u32 = 0u32
@@ -209,9 +1904,41 @@ pub fn run_index(
     for si in 0..scip_edges.len() { edges.push(scip_edges[si]) }
     for hi in 0..res_edges.len() { edges.push(res_edges[hi]) }
     if scip_covered.len() < files.len() && nodes.len() <= 25000u64 {
-        let synth_edges = synthesize_graph_callback_edges(nodes, edges)
+        let synth_edges = filter_synthesized_callback_edges(
+            synthesize_graph_callback_edges(nodes, edges),
+            nodes,
+            scip_covered,
+        )
         for sei in 0..synth_edges.len() {
             edges.push(synth_edges[sei])
+            true_heur_count += 1u32
+        }
+        // Synthesize C/C++ function-pointer struct/table dispatch edges when C/C++ files exist
+        let c_srcs: Vec<str> = []
+        let c_paths: Vec<str> = []
+        for fi in 0..files.len() {
+            let f = files[fi]
+            if (f.language == "c" || f.language == "cpp") && f.size <= MAX_FILE_SIZE_BYTES && c_srcs.len() < 256u64 {
+                if read_text_opt("$root/${f.path}") is .Some(txt) {
+                    c_srcs.push(txt)
+                    c_paths.push(f.path.clone())
+                }
+            }
+        }
+        if !c_srcs.is_empty() {
+            let c_syn = synthesize_c_fnptr_dispatch_edges(nodes, c_srcs, c_paths, edges)
+            for cei in 0..c_syn.len() {
+                edges.push(c_syn[cei])
+                true_heur_count += 1u32
+            }
+        }
+        let bridge_edges = filter_synthesized_callback_edges(
+            synthesize_source_bridges(root, mut nodes, files, edges),
+            nodes,
+            scip_covered,
+        )
+        for bei in 0..bridge_edges.len() {
+            edges.push(bridge_edges[bei])
             true_heur_count += 1u32
         }
     }
@@ -236,8 +1963,6 @@ pub fn run_index(
     }
 
     // 5. Persist atomic indexed `SCGB0004+EXT5` snapshot (+ optional linear `bsqlite` DB)
-    let out_dir = "$root/.spannercg-blood"
-    ensure_data_dir_gitignore(out_dir)
     let bcg_path = "$out_dir/graph.bcg"
     let db_path = "$out_dir/graph.db"
 

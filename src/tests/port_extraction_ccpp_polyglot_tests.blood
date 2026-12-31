@@ -1,0 +1,2552 @@
+/// Phase 1 TDD Port — Shard S02: C/C++, Polyglot Languages, MyBatis, Lombok, ArkTS,
+/// CFML, Vue Store, and Unparseable File Tracking.
+///
+/// Faithfully ports 1:1 upstream behavioral assertions from all 9 assigned files:
+///   1. `spannercg-orig/__tests__/extraction.test.ts` (lines 2101–11473)
+///   2. `spannercg-orig/__tests__/cpp-preparse-defusal.test.ts`
+///   3. `spannercg-orig/__tests__/mybatis-extractor-robustness.test.ts`
+///   4. `spannercg-orig/__tests__/lombok.test.ts`
+///   5. `spannercg-orig/__tests__/arkts-resolution.test.ts`
+///   6. `spannercg-orig/__tests__/cfml-inheritance-resolution.test.ts`
+///   7. `spannercg-orig/__tests__/cfml-receiver-inference.test.ts`
+///   8. `spannercg-orig/__tests__/vue-store-extraction.test.ts`
+///   9. `spannercg-orig/__tests__/unparseable-file-tracking.test.ts`
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// Shard S02 Shared Helpers (`priv fn s02_*`)
+// ---------------------------------------------------------------------------
+
+priv fn s02_extract(rel_path: str, code: str) -> ExtractedFile {
+    let lang = detect_language_with_content(rel_path, code)
+    extract_file_source(rel_path, lang, code)
+}
+
+priv fn s02_has_node(ex: ExtractedFile, kind: str, name: str) -> bool {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.name == name { return true }
+    }
+    false
+}
+
+priv fn s02_has_node_any_kind(ex: ExtractedFile, name: str) -> bool {
+    for i in 0..ex.nodes.len() {
+        if ex.nodes[i].name == name { return true }
+    }
+    false
+}
+
+priv fn s02_find_node(ex: ExtractedFile, kind: str, name: str) -> Option<GraphNode> {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.name == name { return .Some(nd.clone()) }
+    }
+    .None
+}
+
+priv fn s02_find_node_any(ex: ExtractedFile, name: str) -> Option<GraphNode> {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.name == name { return .Some(nd.clone()) }
+    }
+    .None
+}
+
+priv fn s02_find_callable(ex: ExtractedFile, name: str) -> Option<GraphNode> {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if (nd.kind == "function" || nd.kind == "method") && nd.name == name {
+            return .Some(nd.clone())
+        }
+    }
+    .None
+}
+
+priv fn s02_count_nodes(ex: ExtractedFile, kind: str, name: str) -> u64 {
+    let cnt: u64 = 0u64
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && (name.is_empty() || nd.name == name) {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+priv fn s02_qname_matches(actual: str, expected: str) -> bool {
+    if actual == expected { return true }
+    let suffix_c = "::$expected"
+    if actual.ends_with(suffix_c) { return true }
+    let dotted = expected.replace("::", ".")
+    if actual == dotted || actual.ends_with("::$dotted") { return true }
+    false
+}
+
+priv fn s02_has_qname(ex: ExtractedFile, kind: str, expected_qn: str) -> bool {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if (kind.is_empty() || nd.kind == kind) && s02_qname_matches(nd.qualified_name, expected_qn) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s02_find_import_node(ex: ExtractedFile, spec: str) -> Option<GraphNode> {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == "import" && nd.name == spec { return .Some(nd.clone()) }
+    }
+    .None
+}
+
+priv fn s02_count_import_nodes(ex: ExtractedFile) -> u64 {
+    s02_count_nodes(ex, "import", "")
+}
+
+priv fn s02_has_ref(ex: ExtractedFile, ref_name: str, ref_kind: u8) -> bool {
+    for i in 0..ex.unresolved.len() {
+        let u = ex.unresolved[i]
+        if u.reference_name == ref_name && (ref_kind == 255u8 || u.reference_kind == ref_kind) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s02_count_ref(ex: ExtractedFile, ref_name: str, ref_kind: u8) -> u64 {
+    let cnt: u64 = 0u64
+    for i in 0..ex.unresolved.len() {
+        let u = ex.unresolved[i]
+        if (ref_name.is_empty() || u.reference_name == ref_name) && (ref_kind == 255u8 || u.reference_kind == ref_kind) {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+priv fn s02_has_ref_from(ex: ExtractedFile, from_kind: str, from_name: str, ref_name: str, ref_kind: u8) -> bool {
+    for i in 0..ex.unresolved.len() {
+        let u = ex.unresolved[i]
+        if u.reference_name != ref_name { continue }
+        if ref_kind != 255u8 && u.reference_kind != ref_kind { continue }
+        let idx = u.from_local.to_u64()
+        if idx >= ex.nodes.len() { continue }
+        let src = ex.nodes[idx]
+        if (from_kind.is_empty() || src.kind == from_kind) && (from_name.is_empty() || src.name == from_name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s02_has_local_contains(ex: ExtractedFile, parent_kind: str, parent_name: str, child_kind: str, child_name: str) -> bool {
+    for i in 0..ex.local_edges.len() {
+        let le = ex.local_edges[i]
+        if le.kind_code != 0u8 { continue }
+        let si = le.src_local.to_u64()
+        let di = le.dst_local.to_u64()
+        if si >= ex.nodes.len() || di >= ex.nodes.len() { continue }
+        let pn = ex.nodes[si]
+        let cn = ex.nodes[di]
+        if (parent_kind.is_empty() || pn.kind == parent_kind)
+            && (parent_name.is_empty() || pn.name == parent_name)
+            && (child_kind.is_empty() || cn.kind == child_kind)
+            && cn.name == child_name
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s02_has_decorator(nd: GraphNode, dec: str) -> bool {
+    for i in 0..nd.decorators.len() {
+        if nd.decorators[i] == dec || nd.decorators[i].contains(dec) { return true }
+    }
+    false
+}
+
+priv fn s02_index_and_build(tmp: str) -> Option<IndexedGraph> needs { std.sys.Fs, std.tasks.Tasks } {
+    if !(run_index(tmp, [], false) is .Ok(_)) { return .None }
+    match load_binary_graph("$tmp/.spannercg-blood/graph.bcg") {
+        .Ok(g) => .Some(build_indexed_graph(move g))
+        .Err(_) => .None
+    }
+}
+
+priv fn s02_ig_find_idx(ig: IndexedGraph, kind: str, name: str, file_suffix: str) -> Option<u64> {
+    for i in 0..ig.data.nodes.len() {
+        let nd = ig.data.nodes[i]
+        if !kind.is_empty() && nd.kind != kind { continue }
+        if !name.is_empty() && nd.name != name { continue }
+        if !file_suffix.is_empty() && !nd.file_path.ends_with(file_suffix) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn s02_ig_find_idx_by_qn(ig: IndexedGraph, kind: str, expected_qn: str) -> Option<u64> {
+    for i in 0..ig.data.nodes.len() {
+        let nd = ig.data.nodes[i]
+        if !kind.is_empty() && nd.kind != kind { continue }
+        if s02_qname_matches(nd.qualified_name, expected_qn) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn s02_ig_has_edge(ig: IndexedGraph, src_idx: u64, dst_idx: u64, kind_code: u8) -> bool {
+    if src_idx >= ig.out_adj.len() { return false }
+    let e_idxs = ig.out_adj[src_idx]
+    for i in 0..e_idxs.len() {
+        let e = ig.data.edges[e_idxs[i]]
+        if e.dst_idx.to_u64() == dst_idx && (kind_code == 255u8 || e.kind_code == kind_code) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s02_ig_has_edge_by_names(ig: IndexedGraph, src_name: str, dst_name: str, dst_file_suffix: str, kind_code: u8) -> bool {
+    for ei in 0..ig.data.edges.len() {
+        let e = ig.data.edges[ei]
+        if kind_code != 255u8 && e.kind_code != kind_code { continue }
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si >= ig.data.nodes.len() || di >= ig.data.nodes.len() { continue }
+        let sn = ig.data.nodes[si]
+        let dn = ig.data.nodes[di]
+        if sn.name == src_name && dn.name == dst_name
+            && (dst_file_suffix.is_empty() || dn.file_path.ends_with(dst_file_suffix))
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s02_ig_has_call_to_qn(ig: IndexedGraph, src_name: str, dst_qn: str) -> bool {
+    for ei in 0..ig.data.edges.len() {
+        let e = ig.data.edges[ei]
+        if e.kind_code != 1u8 { continue }
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si >= ig.data.nodes.len() || di >= ig.data.nodes.len() { continue }
+        let sn = ig.data.nodes[si]
+        let dn = ig.data.nodes[di]
+        if sn.name == src_name && dn.kind == "method" && s02_qname_matches(dn.qualified_name, dst_qn) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s02_ig_impact_has_name(ig: IndexedGraph, target_idx: u64, max_depth: u32, want_name: str) -> bool {
+    let hops = traverse_bfs(ig, target_idx, "incoming", max_depth, true, 500u64)
+    for i in 0..hops.len() {
+        if hops[i].name == want_name { return true }
+    }
+    false
+}
+
+priv fn s02_ig_impact_has_file(ig: IndexedGraph, target_idx: u64, max_depth: u32, file_suffix: str) -> bool {
+    let hops = traverse_bfs(ig, target_idx, "incoming", max_depth, true, 500u64)
+    for i in 0..hops.len() {
+        if hops[i].file_path.ends_with(file_suffix) { return true }
+    }
+    false
+}
+
+priv fn s02_ig_file_dependents_has(ig: IndexedGraph, target_file_suffix: str, dep_file_suffix: str) -> bool {
+    for ei in 0..ig.data.edges.len() {
+        let e = ig.data.edges[ei]
+        if e.kind_code == 0u8 { continue }
+        let si = e.src_idx.to_u64()
+        let di = e.dst_idx.to_u64()
+        if si >= ig.data.nodes.len() || di >= ig.data.nodes.len() { continue }
+        let sn = ig.data.nodes[si]
+        let dn = ig.data.nodes[di]
+        if dn.file_path.ends_with(target_file_suffix) && sn.file_path.ends_with(dep_file_suffix) && sn.file_path != dn.file_path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s02_git_run(dir: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command("git")
+        cmd.args.push("-C")
+        cmd.args.push(dir.clone())
+        for i in 0..args.len() {
+            cmd.args.push(args[i].clone())
+        }
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn s02_make_git_repo(dir: str, base: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    p_mkdir_p(dir)
+    if !s02_git_run(dir, ["init", "-q"]) { return false }
+    let _ = s02_git_run(dir, ["config", "user.email", "test@test.com"])
+    let _ = s02_git_run(dir, ["config", "user.name", "Test"])
+    p_write("$dir/$base.ts", "export const $base = 1;\n")
+    let _ = s02_git_run(dir, ["add", "-A"])
+    s02_git_run(dir, ["commit", "-q", "-m", "$base init"])
+}
+
+priv fn s02_with_bom(body: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    b.push_byte(0xEFu8)
+    b.push_byte(0xBBu8)
+    b.push_byte(0xBFu8)
+    b.push_str(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ===========================================================================
+// 1. `extraction.test.ts` (lines 2101–11473): Imports across all 13 languages
+// ===========================================================================
+
+test "port/s02: extraction/imports TS, Python, Rust, Go (all import forms and signatures)" {
+    // TypeScript imports
+    let ts_named = s02_extract("icons.tsx", "import { Bug, Database } from '@phosphor-icons/react';")
+    let .Some(in1) = s02_find_import_node(ts_named, "@phosphor-icons/react") else { assert(false); return }
+    assert(in1.signature.contains("Bug") && in1.signature.contains("Database"))
+
+    let ts_ns = s02_extract("icons.tsx", "import * as Icons from '@phosphor-icons/react';")
+    let .Some(in2) = s02_find_import_node(ts_ns, "@phosphor-icons/react") else { assert(false); return }
+    assert(in2.signature.contains("* as Icons"))
+
+    let ts_se = s02_extract("app.tsx", "import './styles.css';")
+    assert(s02_find_import_node(ts_se, "./styles.css") is .Some(_))
+
+    let ts_mix = s02_extract("app.tsx", "import React, { useState, useEffect } from 'react';")
+    let .Some(in3) = s02_find_import_node(ts_mix, "react") else { assert(false); return }
+    assert(in3.signature.contains("React") && in3.signature.contains("useState") && in3.signature.contains("useEffect"))
+
+    let ts_multi = s02_extract("app.tsx", "\nimport React from 'react';\nimport { Button } from './components';\nimport './styles.css';\n")
+    assert(s02_count_import_nodes(ts_multi) == 3u64)
+    assert(s02_find_import_node(ts_multi, "react") is .Some(_))
+    assert(s02_find_import_node(ts_multi, "./components") is .Some(_))
+    assert(s02_find_import_node(ts_multi, "./styles.css") is .Some(_))
+
+    let ts_type = s02_extract("types.ts", "import type { FC, ReactNode } from 'react';")
+    let .Some(in4) = s02_find_import_node(ts_type, "react") else { assert(false); return }
+    assert(in4.signature.contains("type") && in4.signature.contains("FC"))
+
+    let ts_alias = s02_extract("hooks.ts", "import { useState as useStateAlias } from 'react';")
+    let .Some(in5) = s02_find_import_node(ts_alias, "react") else { assert(false); return }
+    assert(in5.signature.contains("useState") && in5.signature.contains("useStateAlias"))
+
+    let ts_rel = s02_extract("components/Button.tsx", "import { helper } from '../utils/helper';")
+    let .Some(in6) = s02_find_import_node(ts_rel, "../utils/helper") else { assert(false); return }
+    assert(in6.signature.contains("helper"))
+
+    // Python imports
+    let py1 = s02_extract("utils.py", "import json")
+    assert(s02_find_import_node(py1, "json") is .Some(_))
+
+    let py2 = s02_extract("utils.py", "from os import path")
+    let .Some(pi2) = s02_find_import_node(py2, "os") else { assert(false); return }
+    assert(pi2.signature.contains("path"))
+
+    let py3 = s02_extract("types.py", "from typing import List, Dict, Optional")
+    let .Some(pi3) = s02_find_import_node(py3, "typing") else { assert(false); return }
+    assert(pi3.signature.contains("List") && pi3.signature.contains("Dict"))
+
+    let py4 = s02_extract("main.py", "\nimport os\nimport sys\n")
+    assert(s02_count_import_nodes(py4) == 2u64)
+    assert(s02_find_import_node(py4, "os") is .Some(_))
+    assert(s02_find_import_node(py4, "sys") is .Some(_))
+
+    let py5 = s02_extract("data.py", "import numpy as np")
+    let .Some(pi5) = s02_find_import_node(py5, "numpy") else { assert(false); return }
+    assert(pi5.signature.contains("as np"))
+
+    let py6 = s02_extract("module.py", "from .utils import helper")
+    let .Some(pi6) = s02_find_import_node(py6, ".utils") else { assert(false); return }
+    assert(pi6.signature.contains("helper"))
+
+    let py7 = s02_extract("types.py", "from typing import *")
+    let .Some(pi7) = s02_find_import_node(py7, "typing") else { assert(false); return }
+    assert(pi7.signature.contains("*"))
+
+    // Rust imports
+    let rs1 = s02_extract("main.rs", "use std::io;")
+    let .Some(ri1) = s02_find_import_node(rs1, "std") else { assert(false); return }
+    assert(ri1.signature == "use std::io;")
+
+    let rs2 = s02_extract("main.rs", "use std::{ffi::OsStr, io, path::Path};")
+    let .Some(ri2) = s02_find_import_node(rs2, "std") else { assert(false); return }
+    assert(ri2.signature.contains("ffi::OsStr") && ri2.signature.contains("path::Path"))
+
+    let rs3 = s02_extract("lib.rs", "use crate::error::Error;")
+    assert(s02_find_import_node(rs3, "crate") is .Some(_))
+
+    let rs4 = s02_extract("submod.rs", "use super::utils;")
+    assert(s02_find_import_node(rs4, "super") is .Some(_))
+
+    let rs5 = s02_extract("types.rs", "use serde::{Serialize, Deserialize};")
+    let .Some(ri5) = s02_find_import_node(rs5, "serde") else { assert(false); return }
+    assert(ri5.signature.contains("Serialize") && ri5.signature.contains("Deserialize"))
+
+    // Go imports
+    let go1 = s02_extract("main.go", "\npackage main\n\nimport \"fmt\"\n")
+    assert(s02_find_import_node(go1, "fmt") is .Some(_))
+
+    let go2 = s02_extract("main.go", "\npackage main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"encoding/json\"\n)\n")
+    assert(s02_count_import_nodes(go2) == 3u64)
+    assert(s02_find_import_node(go2, "fmt") is .Some(_))
+    assert(s02_find_import_node(go2, "os") is .Some(_))
+    assert(s02_find_import_node(go2, "encoding/json") is .Some(_))
+
+    let go3 = s02_extract("main.go", "\npackage main\n\nimport f \"fmt\"\n")
+    let .Some(gi3) = s02_find_import_node(go3, "fmt") else { assert(false); return }
+    assert(gi3.signature.contains("f"))
+
+    let go4 = s02_extract("main.go", "\npackage main\n\nimport . \"math\"\n")
+    let .Some(gi4) = s02_find_import_node(go4, "math") else { assert(false); return }
+    assert(gi4.signature.contains("."))
+
+    let go5 = s02_extract("main.go", "\npackage main\n\nimport _ \"github.com/go-sql-driver/mysql\"\n")
+    let .Some(gi5) = s02_find_import_node(go5, "github.com/go-sql-driver/mysql") else { assert(false); return }
+    assert(gi5.signature.contains("_"))
+}
+
+test "port/s02: extraction/imports Swift, Kotlin, Java, C# (all import forms and signatures)" {
+    // Swift imports
+    let sw1 = s02_extract("main.swift", "import Foundation")
+    let .Some(si1) = s02_find_import_node(sw1, "Foundation") else { assert(false); return }
+    assert(si1.signature == "import Foundation")
+
+    let sw2 = s02_extract("Tests.swift", "@testable import Alamofire")
+    let .Some(si2) = s02_find_import_node(sw2, "Alamofire") else { assert(false); return }
+    assert(si2.signature.contains("@testable"))
+
+    let sw3 = s02_extract("Auth.swift", "@preconcurrency import Security")
+    assert(s02_find_import_node(sw3, "Security") is .Some(_))
+
+    let sw4 = s02_extract("App.swift", "\nimport Foundation\nimport UIKit\nimport Alamofire\n")
+    assert(s02_count_import_nodes(sw4) == 3u64)
+    assert(s02_find_import_node(sw4, "Foundation") is .Some(_))
+    assert(s02_find_import_node(sw4, "UIKit") is .Some(_))
+    assert(s02_find_import_node(sw4, "Alamofire") is .Some(_))
+
+    // Kotlin imports
+    let kt1 = s02_extract("Main.kt", "import java.io.IOException")
+    let .Some(ki1) = s02_find_import_node(kt1, "java.io.IOException") else { assert(false); return }
+    assert(ki1.signature == "import java.io.IOException")
+
+    let kt2 = s02_extract("Utils.kt", "import okhttp3.Request.Builder as RequestBuilder")
+    let .Some(ki2) = s02_find_import_node(kt2, "okhttp3.Request.Builder") else { assert(false); return }
+    assert(ki2.signature.contains("as RequestBuilder"))
+
+    let kt3 = s02_extract("Time.kt", "import java.util.concurrent.TimeUnit.*")
+    let .Some(ki3) = s02_find_import_node(kt3, "java.util.concurrent.TimeUnit") else { assert(false); return }
+    assert(ki3.signature.contains(".*"))
+
+    let kt4 = s02_extract("Test.kt", "\nimport java.io.IOException\nimport kotlin.test.assertFailsWith\nimport okhttp3.OkHttpClient\n")
+    assert(s02_count_import_nodes(kt4) == 3u64)
+    assert(s02_find_import_node(kt4, "java.io.IOException") is .Some(_))
+    assert(s02_find_import_node(kt4, "kotlin.test.assertFailsWith") is .Some(_))
+    assert(s02_find_import_node(kt4, "okhttp3.OkHttpClient") is .Some(_))
+
+    // Java imports
+    let jv1 = s02_extract("Main.java", "import java.util.List;")
+    let .Some(ji1) = s02_find_import_node(jv1, "java.util.List") else { assert(false); return }
+    assert(ji1.signature == "import java.util.List;")
+
+    let jv2 = s02_extract("Utils.java", "import static java.util.Collections.emptyList;")
+    let .Some(ji2) = s02_find_import_node(jv2, "java.util.Collections.emptyList") else { assert(false); return }
+    assert(ji2.signature.contains("static"))
+
+    let jv3 = s02_extract("App.java", "import java.util.*;")
+    let .Some(ji3) = s02_find_import_node(jv3, "java.util") else { assert(false); return }
+    assert(ji3.signature.contains(".*"))
+
+    let jv4 = s02_extract("MapUtil.java", "import java.util.Map.Entry;")
+    assert(s02_find_import_node(jv4, "java.util.Map.Entry") is .Some(_))
+
+    let jv5 = s02_extract("Service.java", "\nimport java.util.List;\nimport java.util.Map;\nimport java.io.IOException;\n")
+    assert(s02_count_import_nodes(jv5) == 3u64)
+    assert(s02_find_import_node(jv5, "java.util.List") is .Some(_))
+    assert(s02_find_import_node(jv5, "java.util.Map") is .Some(_))
+    assert(s02_find_import_node(jv5, "java.io.IOException") is .Some(_))
+
+    // C# imports
+    let cs1 = s02_extract("Program.cs", "using System;")
+    let .Some(ci1) = s02_find_import_node(cs1, "System") else { assert(false); return }
+    assert(ci1.signature == "using System;")
+
+    let cs2 = s02_extract("Utils.cs", "using System.Collections.Generic;")
+    assert(s02_find_import_node(cs2, "System.Collections.Generic") is .Some(_))
+
+    let cs3 = s02_extract("App.cs", "using static System.Console;")
+    let .Some(ci3) = s02_find_import_node(cs3, "System.Console") else { assert(false); return }
+    assert(ci3.signature.contains("static"))
+
+    let cs4 = s02_extract("Types.cs", "using MyList = System.Collections.Generic.List<int>;")
+    let .Some(ci4) = s02_find_import_node(cs4, "System.Collections.Generic.List<int>") else { assert(false); return }
+    assert(ci4.signature.contains("MyList ="))
+
+    let cs5 = s02_extract("Service.cs", "\nusing System;\nusing System.Threading.Tasks;\nusing Microsoft.Extensions.DependencyInjection;\n")
+    assert(s02_count_import_nodes(cs5) == 3u64)
+    assert(s02_find_import_node(cs5, "System") is .Some(_))
+    assert(s02_find_import_node(cs5, "System.Threading.Tasks") is .Some(_))
+    assert(s02_find_import_node(cs5, "Microsoft.Extensions.DependencyInjection") is .Some(_))
+}
+
+test "port/s02: extraction/imports PHP (#660), Ruby + modules, C/C++, Dart, Liquid" {
+    // PHP imports
+    let p1 = s02_extract("Test.php", "<?php use PHPUnit\\Framework\\TestCase;")
+    assert(s02_find_import_node(p1, "PHPUnit\\Framework\\TestCase") is .Some(_))
+
+    let p2 = s02_extract("Test.php", "<?php use Mockery as m;")
+    let .Some(pi2) = s02_find_import_node(p2, "Mockery") else { assert(false); return }
+    assert(pi2.signature.contains("as m"))
+
+    let p3 = s02_extract("helpers.php", "<?php use function Illuminate\\Support\\env;")
+    let .Some(pi3) = s02_find_import_node(p3, "Illuminate\\Support\\env") else { assert(false); return }
+    assert(pi3.signature.contains("function"))
+
+    let p4 = s02_extract("Models.php", "<?php use Illuminate\\Database\\{Model, Builder};")
+    assert(s02_count_import_nodes(p4) == 2u64)
+    assert(s02_find_import_node(p4, "Illuminate\\Database\\Model") is .Some(_))
+    assert(s02_find_import_node(p4, "Illuminate\\Database\\Builder") is .Some(_))
+
+    let p5 = s02_extract("Service.php", "<?php\nuse Illuminate\\Support\\Collection;\nuse Illuminate\\Support\\Str;\nuse Closure;\n")
+    assert(s02_count_import_nodes(p5) == 3u64)
+    assert(s02_find_import_node(p5, "Illuminate\\Support\\Collection") is .Some(_))
+    assert(s02_find_import_node(p5, "Illuminate\\Support\\Str") is .Some(_))
+    assert(s02_find_import_node(p5, "Closure") is .Some(_))
+
+    // #660 static include/require (+_once)
+    let p6 = s02_extract("page.php", "<?php\nrequire_once(\"lib.php\");\ninclude 'other.php';\nrequire 'r.php';\ninclude_once(\"io.php\");\n")
+    assert(s02_find_import_node(p6, "lib.php") is .Some(_))
+    assert(s02_find_import_node(p6, "other.php") is .Some(_))
+    assert(s02_find_import_node(p6, "r.php") is .Some(_))
+    assert(s02_find_import_node(p6, "io.php") is .Some(_))
+
+    // #660 dynamic include/require skipped
+    let p7 = s02_extract("page.php", "<?php\nrequire_once(__DIR__ . '/dyn.php');\ninclude $$file;\ninclude \"tpl/{$$name}.php\";\n")
+    assert(s02_count_import_nodes(p7) == 0u64)
+
+    // #660 mixed use + require_once
+    let p8 = s02_extract("page.php", "<?php\nuse App\\Service\\Mailer;\nrequire_once(\"bootstrap.php\");\n")
+    assert(s02_find_import_node(p8, "App\\Service\\Mailer") is .Some(_))
+    assert(s02_find_import_node(p8, "bootstrap.php") is .Some(_))
+
+    // Ruby imports & modules
+    let r1 = s02_extract("app.rb", "require 'json'")
+    let .Some(ri1) = s02_find_import_node(r1, "json") else { assert(false); return }
+    assert(ri1.signature == "require 'json'")
+
+    let r2 = s02_extract("config.rb", "require 'active_support/core_ext/string'")
+    assert(s02_find_import_node(r2, "active_support/core_ext/string") is .Some(_))
+
+    let r3 = s02_extract("test/my_test.rb", "require_relative '../test_helper'")
+    let .Some(ri3) = s02_find_import_node(r3, "../test_helper") else { assert(false); return }
+    assert(ri3.signature.contains("require_relative"))
+
+    let r4 = s02_extract("app.rb", "puts 'hello'")
+    assert(s02_count_import_nodes(r4) == 0u64)
+
+    let r5 = s02_extract("lib.rb", "\nrequire 'json'\nrequire 'yaml'\nrequire_relative 'helper'\n")
+    assert(s02_count_import_nodes(r5) == 3u64)
+    assert(s02_find_import_node(r5, "json") is .Some(_))
+    assert(s02_find_import_node(r5, "yaml") is .Some(_))
+    assert(s02_find_import_node(r5, "helper") is .Some(_))
+
+    let r_mod = s02_extract("concerns/cached_counting.rb", "\nmodule CachedCounting\n  def self.disable\n    @enabled = false\n  end\n\n  def perform_increment!(key, count)\n    write_cache!(key, count)\n  end\nend\n")
+    assert(s02_has_node(r_mod, "module", "CachedCounting"))
+    assert(s02_has_qname(r_mod, "method", "CachedCounting::disable"))
+    assert(s02_has_qname(r_mod, "method", "CachedCounting::perform_increment!"))
+    assert(s02_has_local_contains(r_mod, "module", "CachedCounting", "method", "disable"))
+    assert(s02_has_local_contains(r_mod, "module", "CachedCounting", "method", "perform_increment!"))
+
+    let r_nest = s02_extract("lib/auth.rb", "\nmodule Discourse\n  module Auth\n    class AuthProvider\n      def authenticate(params)\n        validate(params)\n      end\n    end\n  end\nend\n")
+    assert(s02_has_node(r_nest, "module", "Discourse"))
+    assert(s02_has_qname(r_nest, "module", "Discourse::Auth"))
+    assert(s02_has_qname(r_nest, "class", "Discourse::Auth::AuthProvider"))
+    assert(s02_has_qname(r_nest, "method", "Discourse::Auth::AuthProvider::authenticate"))
+
+    // C/C++ imports + unresolved refs
+    let c1 = s02_extract("main.cpp", "#include <iostream>")
+    let .Some(ci1) = s02_find_import_node(c1, "iostream") else { assert(false); return }
+    assert(ci1.signature == "#include <iostream>")
+    assert(s02_has_ref(c1, "iostream", 2u8))
+
+    let c2 = s02_extract("app.cpp", "#include <nlohmann/json.hpp>")
+    assert(s02_find_import_node(c2, "nlohmann/json.hpp") is .Some(_))
+
+    let c3 = s02_extract("main.cpp", "#include \"myheader.h\"")
+    assert(s02_find_import_node(c3, "myheader.h") is .Some(_))
+    assert(s02_has_ref(c3, "myheader.h", 2u8))
+
+    let c4 = s02_extract("main.c", "#include <stdio.h>")
+    assert(s02_find_import_node(c4, "stdio.h") is .Some(_))
+
+    let c5 = s02_extract("app.cpp", "\n#include <iostream>\n#include <vector>\n#include \"config.h\"\n")
+    assert(s02_count_import_nodes(c5) == 3u64)
+    assert(s02_find_import_node(c5, "iostream") is .Some(_))
+    assert(s02_find_import_node(c5, "vector") is .Some(_))
+    assert(s02_find_import_node(c5, "config.h") is .Some(_))
+
+    // Dart imports
+    let d1 = s02_extract("main.dart", "import 'dart:async';")
+    let .Some(di1) = s02_find_import_node(d1, "dart:async") else { assert(false); return }
+    assert(di1.signature == "import 'dart:async';")
+
+    let d2 = s02_extract("app.dart", "import 'package:flutter/material.dart';")
+    assert(s02_find_import_node(d2, "package:flutter/material.dart") is .Some(_))
+
+    let d3 = s02_extract("api.dart", "import 'package:http/http.dart' as http;")
+    let .Some(di3) = s02_find_import_node(d3, "package:http/http.dart") else { assert(false); return }
+    assert(di3.signature.contains("as http"))
+
+    let d4 = s02_extract("main.dart", "\nimport 'dart:async';\nimport 'dart:convert';\nimport 'package:flutter/material.dart';\n")
+    assert(s02_count_import_nodes(d4) == 3u64)
+
+    let d5 = s02_extract("lib/main.dart", "import '../utils/helpers.dart';")
+    assert(s02_find_import_node(d5, "../utils/helpers.dart") is .Some(_))
+
+    // Liquid imports
+    let l1 = s02_extract("template.liquid", "{% render 'loading-spinner' %}")
+    let .Some(li1) = s02_find_import_node(l1, "loading-spinner") else { assert(false); return }
+    assert(li1.signature.contains("render"))
+
+    let l2 = s02_extract("layout/theme.liquid", "{% section 'header' %}")
+    let .Some(li2) = s02_find_import_node(l2, "header") else { assert(false); return }
+    assert(li2.signature.contains("section"))
+
+    let l3 = s02_extract("snippets/header.liquid", "{% include 'icon-cart' %}")
+    let .Some(li3) = s02_find_import_node(l3, "icon-cart") else { assert(false); return }
+    assert(li3.signature.contains("include"))
+
+    let l4 = s02_extract("snippets/product.liquid", "{%- render 'price' -%}")
+    assert(s02_find_import_node(l4, "price") is .Some(_))
+
+    let l5 = s02_extract("layout/theme.liquid", "\n{% section 'header' %}\n{% render 'loading-spinner' %}\n{% render 'cart-drawer' %}\n")
+    assert(s02_count_import_nodes(l5) == 3u64)
+    assert(s02_find_import_node(l5, "header") is .Some(_))
+    assert(s02_find_import_node(l5, "loading-spinner") is .Some(_))
+    assert(s02_find_import_node(l5, "cart-drawer") is .Some(_))
+}
+
+test "port/s02: extraction/return-types PHP (#608) and C/C++ (#645)" {
+    let php_api = s02_extract("ApiClient.php", "<?php\nclass ApiClient {\n    public static function for(string $$c): self { return new self; }\n    public static function make(): static { return new static; }\n    public function send(array $$p): array { return []; }\n}")
+    let .Some(pf) = s02_find_node(php_api, "method", "for") else { assert(false); return }
+    assert(pf.return_type == "self")
+    let .Some(pm) = s02_find_node(php_api, "method", "make") else { assert(false); return }
+    assert(pm.return_type == "self")
+    let .Some(ps) = s02_find_node(php_api, "method", "send") else { assert(false); return }
+    assert(ps.return_type.is_empty())
+
+    let php_fac = s02_extract("WidgetFactory.php", "<?php\nnamespace App;\nclass WidgetFactory { public static function make(): Widget { return new Widget(); } }")
+    let .Some(pw) = s02_find_node(php_fac, "method", "make") else { assert(false); return }
+    assert(pw.return_type == "Widget")
+
+    let cpp1 = s02_extract("f.cpp", "\nstruct Widget { void draw(); };\nclass Factory { public: static Widget create(); };\nWidget Factory::create() { return Widget(); }\nvoid doNothing() {}\n")
+    let .Some(cc) = s02_find_callable(cpp1, "create") else { assert(false); return }
+    assert(cc.return_type == "Widget")
+    let .Some(cn) = s02_find_node_any(cpp1, "doNothing") else { assert(false); return }
+    assert(cn.return_type.is_empty())
+
+    let cpp2 = s02_extract("f.cpp", "\n#include <memory>\nstruct Widget {};\nstd::unique_ptr<Widget> makeWidget() { return nullptr; }\n")
+    let .Some(cm) = s02_find_node_any(cpp2, "makeWidget") else { assert(false); return }
+    assert(cm.return_type == "Widget")
+}
+
+test "port/s02: extraction/cpp export-macro class recovery (#946/#1061) and Metal shaders (#1121)" {
+    // #946 + #1061: MAPCORE_EXPORT in .h detected as cpp -> class recovered, no phantom fn
+    let hdr = "#pragma once\n#define MAPCORE_EXPORT __attribute__((visibility(\"default\")))\n\nclass DataProvider {\npublic:\n    virtual bool Request(void* param) = 0;\n};\n\nclass MAPCORE_EXPORT LocalDataProvider : public DataProvider\n{\npublic:\n    LocalDataProvider(int dataType);\n    virtual bool Request(void* param) override;\n};\n"
+    assert(detect_language_with_content("provider.h", hdr) == "cpp")
+    let ex_h = s02_extract("provider.h", hdr)
+    assert(!s02_has_node(ex_h, "function", "LocalDataProvider"))
+    assert(s02_has_node(ex_h, "class", "LocalDataProvider"))
+    assert(s02_has_node(ex_h, "class", "DataProvider"))
+    assert(s02_has_ref(ex_h, "DataProvider", 4u8))
+
+    // Struct variant + plain sibling
+    let ex_w = s02_extract("widget.cpp", "\n#define API __declspec(dllexport)\nstruct API Widget : public Base { int x; };\nclass Plain : public Base { public: int y; };\n")
+    assert(!s02_has_node(ex_w, "function", "Widget"))
+    assert(s02_has_node(ex_w, "struct", "Widget"))
+    assert(s02_has_node(ex_w, "class", "Plain"))
+    assert(s02_count_ref(ex_w, "Base", 4u8) == 2u64)
+
+    // Unreal *_API classes (with and without base)
+    let ex_ue = s02_extract("ue.cpp", "class ENGINE_API UActorComponent { };\nclass MYGAME_API UMyComponent : public UActorComponent { };\n")
+    assert(s02_has_node(ex_ue, "class", "UActorComponent"))
+    assert(s02_has_node(ex_ue, "class", "UMyComponent"))
+    assert(s02_count_nodes(ex_ue, "function", "") == 0u64)
+    assert(s02_has_ref(ex_ue, "UActorComponent", 4u8))
+
+    // All-caps class name NOT blanked
+    let ex_caps = s02_extract("ctrl.cpp", "class FOO : public Base { int x; };")
+    assert(s02_has_node(ex_caps, "class", "FOO"))
+    assert(s02_has_ref(ex_caps, "Base", 4u8))
+
+    // Metal shader (#1121)
+    let metal = "#include <metal_stdlib>\nusing namespace metal;\n\nstruct VertexIn {\n    float3 position [[attribute(0)]];\n    float2 texCoord [[attribute(1)]];\n};\n\nstruct VertexOut {\n    float4 position [[position]];\n    float2 texCoord;\n};\n\nstruct Uniforms {\n    float4x4 modelViewProjection;\n};\n\nstatic float4 applyGamma(float4 color) {\n    return pow(color, float4(1.0 / 2.2));\n}\n\nvertex VertexOut vertexShader(VertexIn in [[stage_in]],\n                              constant Uniforms &uniforms [[buffer(0)]]) {\n    VertexOut out;\n    out.position = uniforms.modelViewProjection * float4(in.position, 1.0);\n    out.texCoord = in.texCoord;\n    return out;\n}\n\nfragment float4 fragmentShader(VertexOut in [[stage_in]],\n                               texture2d<float> colorTexture [[texture(0)]],\n                               sampler textureSampler [[sampler(0)]]) {\n    float4 color = colorTexture.sample(textureSampler, in.texCoord);\n    return applyGamma(color);\n}\n\nkernel void computeBlur(texture2d<float, access::read> inTexture [[texture(0)]],\n                        texture2d<float, access::write> outTexture [[texture(1)]],\n                        uint2 gid [[thread_position_in_grid]]) {\n    float4 color = inTexture.read(gid);\n    outTexture.write(color, gid);\n}\n"
+    let ex_m = s02_extract("Shaders.metal", metal)
+    assert(ex_m.file.errors.is_empty())
+    assert(s02_has_node(ex_m, "function", "applyGamma"))
+    assert(s02_has_node(ex_m, "function", "vertexShader"))
+    assert(s02_has_node(ex_m, "function", "fragmentShader"))
+    assert(s02_has_node(ex_m, "function", "computeBlur"))
+    assert(s02_has_node(ex_m, "struct", "VertexIn"))
+    assert(s02_has_node(ex_m, "struct", "VertexOut"))
+    assert(s02_has_node(ex_m, "struct", "Uniforms"))
+    assert(s02_find_import_node(ex_m, "metal_stdlib") is .Some(_))
+    let .Some(vs) = s02_find_node(ex_m, "function", "vertexShader") else { assert(false); return }
+    assert(vs.start_line == 22u32)
+    assert(s02_has_ref(ex_m, "applyGamma", 1u8))
+    // Zero spurious extends from `[[attribute(0)]]`
+    assert(s02_count_ref(ex_m, "", 4u8) == 0u64)
+}
+
+test "port/s02: extraction/cpp Unreal reflection macros, member *_API, mid-line UMETA/UE_DEPRECATED, dense 240-macro header (#1160/#1158)" {
+    // Heavily-reflected UE class with multiple inheritance + members
+    let move_src = "UCLASS(MinimalAPI)\nclass UMyMovement : public UPawnMovementComponent, public IRVOAvoidanceInterface, public INetworkPredictionInterface\n{\n\tGENERATED_BODY()\npublic:\n\tUE_DEPRECATED_FORGAME(5.0, \"Deprecated; note the commas, and (parens) inside the string\")\n\tUPROPERTY(Category=\"Move\", EditAnywhere, BlueprintReadWrite, meta=(ClampMin=\"0\", UIMin=\"0\"))\n\tfloat MaxWalkSpeed;\n\n\tUFUNCTION(BlueprintCallable, Category=\"Move\")\n\tfloat ComputeSpeed() const { return MaxWalkSpeed * 2.0f; }\n};\n"
+    let ex_mv = s02_extract("movement.cpp", move_src)
+    assert(s02_has_node(ex_mv, "class", "UMyMovement"))
+    assert(s02_has_node_any_kind(ex_mv, "ComputeSpeed"))
+    assert(s02_has_ref(ex_mv, "UPawnMovementComponent", 4u8))
+
+    // Member-level ENGINE_API prefixes
+    let actor_src = "class ENGINE_API AActor : public UObject\n{\n\tGENERATED_BODY()\npublic:\n\tENGINE_API virtual void Tick(float DeltaSeconds);\n\tstatic ENGINE_API void AddReferencedObjects(int32 Count);\n\tENGINE_API float GetLifeSpan() const { return LifeSpan; }\n};\n"
+    let ex_ac = s02_extract("actor.cpp", actor_src)
+    assert(s02_has_node(ex_ac, "class", "AActor"))
+    assert(s02_has_node_any_kind(ex_ac, "GetLifeSpan"))
+    assert(s02_has_ref(ex_ac, "UObject", 4u8))
+
+    // Mid-line UE_DEPRECATED on class-scope `using`
+    let world_src = "class ENGINE_API UWorld : public UObject\n{\n\tGENERATED_BODY()\npublic:\n\tusing FOnNetTickEvent UE_DEPRECATED(5.5, \"use TMulticastDelegate<void(float)>\") = TMulticastDelegate<void(float)>;\n\tENGINE_API float GetTimeSeconds() const { return TimeSeconds; }\n};\n"
+    let ex_w = s02_extract("world.cpp", world_src)
+    assert(s02_has_node(ex_w, "class", "UWorld"))
+    assert(s02_has_node_any_kind(ex_w, "GetTimeSeconds"))
+    assert(s02_has_ref(ex_w, "UObject", 4u8))
+
+    // Dense 240-macro header (#1160/#1158)
+    let buf = std.bytes.Bytes.with_capacity(32768u64)
+    buf.push_str("UCLASS(MinimalAPI, Blueprintable)\nclass ENGINE_API UDenseMovement : public UPawnMovementComponent, public IRVOAvoidanceInterface, public INetworkPredictionInterface\n{\n\tGENERATED_BODY()\npublic:\n\tDECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnMoved, float, Speed, FVector, Loc);\n\tusing FLegacyTick UE_DEPRECATED(5.5, \"use TDelegate<void(float)>\") = TMulticastDelegate<void(float)>;\n")
+    for i in 0..120u64 {
+        buf.push_str("\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category=\"Move\", meta=(ClampMin=\"0.0\", EditCondition=\"bOn")
+        buf.push_u64(i)
+        buf.push_str("\", AllowedClasses=\"/Script/Engine.Texture\"))\n\tTSubclassOf<AActor> Prop")
+        buf.push_u64(i)
+        buf.push_str(";\n\tUFUNCTION(BlueprintCallable, Category=\"Move\", meta=(DisplayName=\"Compute ")
+        buf.push_u64(i)
+        buf.push_str("\"))\n\tENGINE_API float Compute")
+        buf.push_u64(i)
+        buf.push_str("(UPARAM(ref) float& In) const { return In * ")
+        buf.push_u64(i)
+        buf.push_str(".0f; }\n")
+    }
+    buf.push_str("};\n\nUENUM(BlueprintType)\nenum class EDenseMode : uint8\n{\n\tWalking UMETA(DisplayName=\"Walk (fast), safe\"),\n\tFlying  UMETA(DisplayName=\"Fly\"),\n\tCustom  UMETA(Hidden),\n};\n")
+    let dense_src = std.text.from_utf8_lossy(buf.view_of())
+    let ex_dense = s02_extract("DenseMovement.h", dense_src)
+    assert(s02_has_node(ex_dense, "class", "UDenseMovement"))
+    assert(s02_has_ref(ex_dense, "UPawnMovementComponent", 4u8))
+    assert(s02_has_ref(ex_dense, "IRVOAvoidanceInterface", 4u8))
+    assert(s02_has_ref(ex_dense, "INetworkPredictionInterface", 4u8))
+    assert(s02_has_node_any_kind(ex_dense, "Compute0"))
+    assert(s02_has_node_any_kind(ex_dense, "Compute60"))
+    assert(s02_has_node_any_kind(ex_dense, "Compute119"))
+    assert(s02_has_node(ex_dense, "enum", "EDenseMode"))
+}
+
+test "port/s02: extraction/cpp CUDA (#387), macro-defined kernels, fn-ptr kernel launch, .h content-gating" {
+    let cuda_src = "#include <cuda_runtime.h>\n#include \"kernels.cuh\"\n\n__constant__ float d_scale[16];\n\n__device__ __forceinline__ float warp_reduce_sum(float val) {\n    for (int offset = 16; offset > 0; offset /= 2) {\n        val += __shfl_down_sync(0xffffffff, val, offset);\n    }\n    return val;\n}\n\n__global__ void scale_kernel(float* out, const float* __restrict__ in, int n) {\n    int i = blockIdx.x * blockDim.x + threadIdx.x;\n    __shared__ float tile[256];\n    if (i < n) {\n        tile[threadIdx.x] = in[i];\n        __syncthreads();\n        out[i] = warp_reduce_sum(tile[threadIdx.x]) * d_scale[0];\n    }\n}\n\n__global__ void __launch_bounds__(256, 4) bounded_kernel(float* data, int n) {\n    if (blockIdx.x * blockDim.x + threadIdx.x < n) data[0] *= 2.0f;\n}\n\ntemplate <typename T, int BLOCK>\n__global__ void templated_kernel(T* data, int n) {\n    if (blockIdx.x * BLOCK + threadIdx.x < n) data[0] += T(1);\n}\n\nclass GpuBuffer {\npublic:\n    explicit GpuBuffer(size_t n) { cudaMalloc(&ptr_, n * sizeof(float)); }\n    ~GpuBuffer() { cudaFree(ptr_); }\nprivate:\n    float* ptr_ = nullptr;\n};\n\nvoid launch_scale(float* out, const float* in, int n, cudaStream_t stream) {\n    dim3 block(256);\n    dim3 grid((n + block.x - 1) / block.x);\n    scale_kernel<<<grid, block, 0, stream>>>(out, in, n);\n    bounded_kernel<<<grid,\n                     block>>>(out, n);\n    templated_kernel<float, 256><<<grid, block>>>(out, n);\n}\n"
+    let ex_cu = s02_extract("kernels/scan.cu", cuda_src)
+    assert(ex_cu.file.errors.is_empty())
+    assert(s02_has_node(ex_cu, "function", "warp_reduce_sum"))
+    assert(s02_has_node(ex_cu, "function", "scale_kernel"))
+    assert(s02_has_node(ex_cu, "function", "bounded_kernel"))
+    assert(s02_has_node(ex_cu, "function", "templated_kernel"))
+    assert(s02_has_node(ex_cu, "function", "launch_scale"))
+    assert(s02_has_node(ex_cu, "class", "GpuBuffer"))
+    assert(s02_find_import_node(ex_cu, "cuda_runtime.h") is .Some(_))
+    assert(!s02_has_node_any_kind(ex_cu, "float"))
+    let .Some(sk) = s02_find_node(ex_cu, "function", "scale_kernel") else { assert(false); return }
+    assert(sk.start_line == 13u32)
+    assert(s02_has_ref(ex_cu, "scale_kernel", 1u8))
+    assert(s02_has_ref(ex_cu, "bounded_kernel", 1u8))
+    assert(s02_has_ref(ex_cu, "templated_kernel", 1u8))
+    assert(s02_has_ref(ex_cu, "warp_reduce_sum", 1u8))
+
+    // Brace-initialized launch configs `dim3{...}`
+    let ex_dim3 = s02_extract("kernels/dim3.cu", "void go(float* data, int n, cudaStream_t stream) {\n  run_it<<<dim3{1, 2, 1}, dim3{256, 1, 1}, 0, stream>>>(data, n);\n}\n")
+    assert(s02_has_ref(ex_dim3, "run_it", 1u8))
+
+    // Macro-defined kernel vs gtest TEST_F
+    let ex_mac = s02_extract("kernels/impl.cu", "#define DEFINE_MY_FWD_KERNEL(kernelName, ...) \\\ntemplate<typename Traits, __VA_ARGS__> \\\n__global__ void kernelName(const Params params)\n\nDEFINE_MY_FWD_KERNEL(fwd_kernel, bool Is_causal, int kBlockM) {\n    do_work(params);\n}\n\nTEST_F(MyFixture, HandlesEmptyInput) {\n    check(1);\n}\n")
+    assert(s02_has_node(ex_mac, "function", "fwd_kernel"))
+    assert(!s02_has_node(ex_mac, "function", "DEFINE_MY_FWD_KERNEL"))
+    assert(s02_has_node(ex_mac, "function", "TEST_F"))
+    assert(!s02_has_node(ex_mac, "function", "MyFixture"))
+
+    // Launch through local function pointer with branch reassignment
+    let ex_fp = s02_extract("kernels/launch.cu", "template <typename T, bool Flag>\n__global__ void fwd_kernel(T* data, int n) {\n    if (blockIdx.x * blockDim.x + threadIdx.x < n) data[0] += T(1);\n}\n\ntemplate <typename T>\n__global__ void fwd_splitkv_kernel(T* data, int n) {\n    if (blockIdx.x * blockDim.x + threadIdx.x < n) data[0] += T(2);\n}\n\ntemplate <typename T>\nvoid run_fwd(T* data, int n, cudaStream_t stream) {\n    auto kernel = &fwd_kernel<T, true>;\n    if (n % 2 == 0) {\n        kernel = &fwd_kernel<T, false>;\n    } else if (n % 3 == 0) {\n        kernel = &fwd_splitkv_kernel<T>;\n    }\n    kernel<<<(n + 255) / 256, 256, 0, stream>>>(data, n);\n}\n")
+    assert(s02_count_ref(ex_fp, "fwd_kernel", 1u8) == 1u64)
+    assert(s02_count_ref(ex_fp, "fwd_splitkv_kernel", 1u8) == 1u64)
+    assert(!s02_has_ref(ex_fp, "kernel", 1u8))
+
+    // Plain C++ shifts/templates untouched
+    let ex_plain = s02_extract("math.cpp", "#include <vector>\nint shift_it(int a, int b) { return a << b << 1; }\nstd::vector<std::vector<std::vector<int>>> matrix() { return {}; }\n")
+    assert(s02_has_node(ex_plain, "function", "shift_it"))
+    assert(s02_has_node(ex_plain, "function", "matrix"))
+
+    // CUDA inside .h caught by content
+    let ex_ch = s02_extract("include/fill_launch_template.h", "#pragma once\n#include <cuda_runtime.h>\n\ntemplate <typename T>\n__global__ void fill_kernel(T* out, T value, int n) {\n    int i = blockIdx.x * blockDim.x + threadIdx.x;\n    if (i < n) out[i] = value;\n}\n\ntemplate <typename T>\nvoid launch_fill(T* out, T value, int n, cudaStream_t stream) {\n    fill_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(out, value, n);\n}\n")
+    assert(s02_has_node(ex_ch, "function", "fill_kernel"))
+    assert(s02_has_node(ex_ch, "function", "launch_fill"))
+    assert(s02_has_ref(ex_ch, "fill_kernel", 1u8))
+}
+
+test "port/s02: extraction/cpp namespaces (#1291), forward decls (#1093), ref-returns, operators (#1247), inline macros, mangled recovery" {
+    // Namespaces (nested, anonymous, C++17 nested, out-of-line #1291)
+    let ex_ns = s02_extract("dispatch.cpp", "namespace flash {\nnamespace detail {\nvoid helper() {}\n}\nvoid compute_attn(int x) { detail::helper(); }\nclass Softmax {\npublic:\n    void rescale() {}\n};\n}\nnamespace {\nvoid file_local() {}\n}\nvoid global_fn() { flash::compute_attn(1); }\n")
+    assert(s02_has_qname(ex_ns, "function", "flash::compute_attn"))
+    assert(s02_has_qname(ex_ns, "function", "flash::detail::helper"))
+    assert(s02_has_qname(ex_ns, "class", "flash::Softmax"))
+    assert(s02_has_qname(ex_ns, "method", "flash::Softmax::rescale"))
+    let .Some(fl) = s02_find_node_any(ex_ns, "file_local") else { assert(false); return }
+    assert(fl.qualified_name == "file_local" || fl.qualified_name == "dispatch.cpp::file_local")
+    let .Some(gf) = s02_find_node_any(ex_ns, "global_fn") else { assert(false); return }
+    assert(gf.qualified_name == "global_fn" || gf.qualified_name == "dispatch.cpp::global_fn")
+    assert(s02_has_ref(ex_ns, "flash::compute_attn", 1u8))
+    assert(s02_has_ref(ex_ns, "detail::helper", 1u8))
+
+    let ex_ns17 = s02_extract("nested.cpp", "namespace a::b {\nint f() { return 1; }\n}\n")
+    assert(s02_has_qname(ex_ns17, "function", "a::b::f"))
+
+    let ex_ool = s02_extract("manifest_startup.cpp", "namespace simulator {\nclass ManifestStartup {\npublic:\n    struct Input { int x; };\n    struct Output { int y; };\n    static Output Apply(const Input& input);\n};\nManifestStartup::Output ManifestStartup::Apply(const Input& input) { return {}; }\n}\n")
+    assert(s02_has_qname(ex_ool, "", "simulator::ManifestStartup::Apply"))
+    assert(s02_has_qname(ex_ool, "class", "simulator::ManifestStartup"))
+
+    let ex_nodbl = s02_extract("m.cpp", "namespace sim {\nclass M { public: static void f(); static void g(); };\nvoid sim::M::f() {}\nvoid M::g() {}\n}\nvoid sim::M::f2() {}\n")
+    assert(s02_has_qname(ex_nodbl, "method", "sim::M::f"))
+    assert(s02_has_qname(ex_nodbl, "method", "sim::M::g"))
+    assert(s02_has_qname(ex_nodbl, "method", "sim::M::f2"))
+    for i in 0..ex_nodbl.nodes.len() {
+        assert(!ex_nodbl.nodes[i].qualified_name.contains("sim::sim"))
+    }
+
+    // Forward declarations (#1093) — dropped in C++, kept in Kotlin/Scala
+    let ex_fwd = s02_extract("character.cpp", "\nclass APXCharacter;   // forward decl (header 1)\nclass APXCharacter;   // forward decl (header 2)\nfriend class APXCharacter;   // elaborated / friend forward reference\n\nclass APXCharacter {  // the one real definition\n  int hp;\n  void takeDamage(int amount) { hp -= amount; }\n};\n")
+    assert(s02_count_nodes(ex_fwd, "class", "APXCharacter") == 1u64)
+    let .Some(apx) = s02_find_node(ex_fwd, "class", "APXCharacter") else { assert(false); return }
+    assert(apx.start_line == 6u32)
+    assert(s02_has_node(ex_fwd, "method", "takeDamage"))
+
+    let ex_elab = s02_extract("use.cpp", "class Foo;\nvoid f() { class Foo *p = nullptr; (void)p; }\n")
+    assert(s02_count_nodes(ex_elab, "class", "Foo") == 0u64)
+
+    let ex_kt = s02_extract("Empty.kt", "class Empty\nclass Full { val x = 1 }\n")
+    assert(s02_has_node(ex_kt, "class", "Empty") && s02_has_node(ex_kt, "class", "Full"))
+
+    let ex_sc = s02_extract("M.scala", "trait Marker\ncase object Red\nclass Foo\n")
+    assert(s02_has_node(ex_sc, "trait", "Marker") || s02_has_node(ex_sc, "interface", "Marker"))
+    assert(s02_has_node(ex_sc, "class", "Red"))
+    assert(s02_has_node(ex_sc, "class", "Foo"))
+
+    // Reference-return method/function names (#1093 follow-up)
+    let ex_ref = s02_extract("r.cpp", "class C {\npublic:\n  const int& getRef() const { return x; }\n  int& mutRef() { return x; }\n  int&& take() { return 1; }\n  int* getPtr() { return &x; }\n  int getVal() const { return x; }\n  int x;\n};\nconst int& globalRef() { static int x; return x; }\n")
+    assert(s02_find_callable(ex_ref, "getRef") is .Some(_))
+    assert(s02_find_callable(ex_ref, "mutRef") is .Some(_))
+    assert(s02_find_callable(ex_ref, "take") is .Some(_))
+    assert(s02_find_callable(ex_ref, "getPtr") is .Some(_))
+    assert(s02_find_callable(ex_ref, "getVal") is .Some(_))
+    assert(s02_find_callable(ex_ref, "globalRef") is .Some(_))
+    for i in 0..ex_ref.nodes.len() {
+        let nd = ex_ref.nodes[i]
+        if nd.kind == "method" || nd.kind == "function" {
+            assert(!nd.name.contains("&") && !nd.name.contains("("))
+        }
+    }
+
+    // Conversion operators & symbolic operators
+    let ex_op = s02_extract("o.cpp", "struct S {\n  operator int() const { return 1; }\n  operator bool() { return true; }\n  operator EALSMovementState() const { return State; }\n  S operator+(const S& o) const { return o; }\n  int& operator[](int i) { return x; }\n  int x;\n};\n")
+    assert(s02_find_callable(ex_op, "operator int") is .Some(_))
+    assert(s02_find_callable(ex_op, "operator bool") is .Some(_))
+    assert(s02_find_callable(ex_op, "operator EALSMovementState") is .Some(_))
+    assert(s02_find_callable(ex_op, "operator+") is .Some(_))
+    assert(s02_find_callable(ex_op, "operator[]") is .Some(_))
+
+    // Explicit operator calls (#1247)
+    let op_hdr = "struct V {\n  V operator+(const V& o) const;\n  V operator[](int i) const;\n  V operator()(int i) const;\n  bool operator==(const V& o) const;\n  int get() const;\n};\n"
+    let ex_op1 = s02_extract("op.cpp", "${op_hdr}V f1(const V& a, const V& b) { return a.operator+(b); }\nV f2(const V* p, const V& b) { return p->operator+(b); }\nV f3(const V& a) { return a.operator[](3); }\nV f4(V& a) { return a.operator()(1); }\nbool f5(const V& a, const V& b) { return a.operator==(b); }\nbool f6(const V& a, const V& b) { return a.operator == (b); }\nV f7(const V& a) { return a.operator [] (3); }\nint f8(const V& a) { return a.get(); }\n")
+    assert(s02_has_ref(ex_op1, "a.operator+", 1u8))
+    assert(s02_has_ref(ex_op1, "p.operator+", 1u8))
+    assert(s02_has_ref(ex_op1, "a.operator[]", 1u8))
+    assert(s02_has_ref(ex_op1, "a.operator()", 1u8))
+    assert(s02_has_ref(ex_op1, "a.operator==", 1u8))
+    assert(s02_has_ref(ex_op1, "a.get", 1u8))
+
+    let ex_op_complex = s02_extract("op.cpp", "${op_hdr}struct W { V* obj(); };\nV f(W& w, const V& b) { return w.obj()->operator+(b); }\n")
+    assert(s02_has_ref(ex_op_complex, "w.obj", 1u8))
+    for i in 0..ex_op_complex.unresolved.len() {
+        if ex_op_complex.unresolved[i].reference_kind == 1u8 {
+            assert(!ex_op_complex.unresolved[i].reference_name.contains("operator+"))
+        }
+    }
+
+    let ex_op_this = s02_extract("op.cpp", "struct V {\n  V operator+(const V& o) const;\n  V twice() const { return this->operator+(*this); }\n};\n")
+    assert(s02_has_ref(ex_op_this, "operator+", 1u8))
+
+    // Macro-prefixed function names & universal mangled name recovery
+    let ex_fi = s02_extract("m.cpp", "static FORCEINLINE FString GetName(int V) { return H(V); }\ntemplate <typename E> static FORCEINLINE FString GetEnumerationToString(const E V) { return H(V); }\nFORCENOINLINE FString A(int V){return H(V);}\nFORCEINLINE_DEBUGGABLE FString B(int V){return H(V);}\nPUGI__FN void* default_allocate(size_t n) { return H(n); }\nstd::string PUGIXML_FUNCTION as_utf8(const wchar_t* s) { return H(s); }\n_FORCE_INLINE_ String get_name() const { return H(); }\nBOOST_FORCEINLINE result_type call() { return H(); }\nFOLLY_ALWAYS_INLINE Str f(int x) { return H(x); }\nQ_INVOKABLE void onClicked() { H(); }\nABSL_ATTRIBUTE_ALWAYS_INLINE int hash(int x) { return H(x); }\nEIGEN_STRONG_INLINE Scalar dot(const V& v) { return H(v); }\nV8_INLINE MaybeLocal Get(int i) { return H(i); }\nRAPIDJSON_FORCEINLINE bool Parse(const char* s) { return H(s); }\nMOZ_ALWAYS_INLINE Value moz_get(int i) { return H(i); }\nGLM_FUNC_QUALIFIER vec3 cross(const vec3& a) { return H(a); }\nCV_INLINE Mat clone() const { return H(); }\nHRESULT WINAPI CreateThing(int x) { return H(x); }\nULONG STDMETHODCALLTYPE AddRef() { return H(); }\nHRESULT DoIt(int V) { return H(V); }\nWEBKIT_EXPORT WTFString computeThing(int x) { return H(x); }\nSOMELIB_INLINE MyResult doWork(int x) { return H(x); }\nMZ_FORCEINLINE char_t* to_str(double v) { return H(v); }\n")
+    let .Some(gn) = s02_find_callable(ex_fi, "GetName") else { assert(false); return }
+    assert(gn.return_type == "FString")
+    assert(s02_find_callable(ex_fi, "GetEnumerationToString") is .Some(_))
+    assert(s02_find_callable(ex_fi, "A") is .Some(_))
+    assert(s02_find_callable(ex_fi, "B") is .Some(_))
+    assert(s02_find_callable(ex_fi, "default_allocate") is .Some(_))
+    assert(s02_find_callable(ex_fi, "as_utf8") is .Some(_))
+    assert(s02_find_callable(ex_fi, "get_name") is .Some(_))
+    assert(s02_find_callable(ex_fi, "call") is .Some(_))
+    let .Some(ff) = s02_find_callable(ex_fi, "f") else { assert(false); return }
+    assert(ff.return_type == "Str")
+    assert(s02_find_callable(ex_fi, "onClicked") is .Some(_))
+    assert(s02_find_callable(ex_fi, "hash") is .Some(_))
+    assert(s02_find_callable(ex_fi, "dot") is .Some(_))
+    assert(s02_find_callable(ex_fi, "Get") is .Some(_))
+    assert(s02_find_callable(ex_fi, "Parse") is .Some(_))
+    assert(s02_find_callable(ex_fi, "moz_get") is .Some(_))
+    assert(s02_find_callable(ex_fi, "cross") is .Some(_))
+    assert(s02_find_callable(ex_fi, "clone") is .Some(_))
+    let .Some(ct) = s02_find_callable(ex_fi, "CreateThing") else { assert(false); return }
+    assert(ct.return_type == "HRESULT")
+    let .Some(ar) = s02_find_callable(ex_fi, "AddRef") else { assert(false); return }
+    assert(ar.return_type == "ULONG")
+    let .Some(di) = s02_find_callable(ex_fi, "DoIt") else { assert(false); return }
+    assert(di.return_type == "HRESULT")
+    assert(s02_find_callable(ex_fi, "computeThing") is .Some(_))
+    assert(s02_find_callable(ex_fi, "doWork") is .Some(_))
+    assert(s02_find_callable(ex_fi, "to_str") is .Some(_))
+
+    // Kotlin backtick identifiers untouched
+    let ex_kt_bt = s02_extract("T.kt", "class T {\n  fun `decode simple cert`() { }\n}")
+    assert(s02_find_callable(ex_kt_bt, "`decode simple cert`") is .Some(_))
+}
+
+test "port/s02: extraction/cpp templated bases (#1043), C attr macros (#1211), out-of-line templates (#1286), stack init (#1035), R7a kernel blanks" {
+    // Templated base-class inheritance (#1043)
+    let ex_tb = s02_extract("f.cpp", "\ntemplate<typename T> class Base {};\ntemplate<typename D> class CRTPBase {};\nnamespace ns { template<typename T> class Tpl {}; }\nclass Plain {};\n\nclass Widget : public Base<int> {};\nclass App : public CRTPBase<App> {};\nclass Q : public ns::Tpl<int> {};\nclass Both : public Base<char>, public Plain {};\n")
+    assert(s02_has_ref(ex_tb, "Base", 4u8))
+    assert(s02_has_ref(ex_tb, "CRTPBase", 4u8))
+    assert(s02_has_ref(ex_tb, "ns::Tpl", 4u8))
+    assert(s02_has_ref(ex_tb, "Plain", 4u8))
+    for i in 0..ex_tb.unresolved.len() {
+        if ex_tb.unresolved[i].reference_kind == 4u8 {
+            assert(!ex_tb.unresolved[i].reference_name.contains("<"))
+        }
+    }
+
+    // C leading attribute macro before typedef return type (#1211)
+    let ex_c1211 = s02_extract("attrs.c", "#define SEC_ATTR __attribute__((section(\".init\")))\ntypedef unsigned int UINT32;\n#define VOID void\n\nSEC_ATTR VOID   GoodName(VOID)  { }\nSEC_ATTR UINT32 LostName(VOID)  { return 0; }\nUINT32 NoAttr(void) { return 0; }\nSEC_ATTR int BuiltinRet(void) { return 0; }\n__attribute__((section(\".init\"))) UINT32 RawAttr(void) { return 0; }\nSEC_ATTR UINT32 OneNamedArg(UINT32 x) { return x; }\nSEC_ATTR UINT32* PtrRet(VOID) { return 0; }\n")
+    assert(s02_has_node(ex_c1211, "function", "GoodName"))
+    assert(s02_has_node(ex_c1211, "function", "LostName"))
+    assert(s02_has_node(ex_c1211, "function", "NoAttr"))
+    assert(s02_has_node(ex_c1211, "function", "BuiltinRet"))
+    assert(s02_has_node(ex_c1211, "function", "RawAttr"))
+    assert(s02_has_node(ex_c1211, "function", "OneNamedArg"))
+    assert(s02_has_node(ex_c1211, "function", "PtrRet"))
+    for i in 0..ex_c1211.nodes.len() {
+        if ex_c1211.nodes[i].kind == "function" {
+            assert(!ex_c1211.nodes[i].name.contains("("))
+        }
+    }
+
+    // C++ out-of-line template method receivers (#1286)
+    let ex_box = s02_extract("box.cpp", "template <typename T>\nclass Box {\npublic:\n    T get() const;\n    void set(T v);\nprivate:\n    T value;\n};\n\ntemplate <typename T> T Box<T>::get() const { return value; }\ntemplate <typename T> void Box<T>::set(T v) { value = v; }\n")
+    assert(s02_has_qname(ex_box, "method", "Box::get"))
+    assert(s02_has_qname(ex_box, "method", "Box::set"))
+    for i in 0..ex_box.nodes.len() {
+        if ex_box.nodes[i].kind == "method" {
+            assert(!ex_box.nodes[i].qualified_name.contains("<"))
+        }
+    }
+
+    let ex_icu = s02_extract("capi_helper.h", "template <typename CType,\n          typename CPPType,\n          int32_t kMagicValidationSentinelConstantForTheHelperTemplateClassInstanceGuardLong>\nclass ApiHelper {\npublic:\n    CPPType* validate();\n};\n\ntemplate <typename CType,\n          typename CPPType,\n          int32_t kMagicValidationSentinelConstantForTheHelperTemplateClassInstanceGuardLong>\nCPPType* ApiHelper<CType,\n                   CPPType,\n                   kMagicValidationSentinelConstantForTheHelperTemplateClassInstanceGuardLong>::validate() {\n    return nullptr;\n}\n")
+    let .Some(val_nd) = s02_find_node(ex_icu, "method", "validate") else { assert(false); return }
+    assert(s02_qname_matches(val_nd.qualified_name, "ApiHelper::validate"))
+    assert(val_nd.qualified_name.len() < 255u64)
+    assert(!val_nd.qualified_name.contains("<") && !val_nd.qualified_name.contains("\n"))
+
+    // C++ stack-allocation construction (#1035)
+    let ex_s1 = s02_extract("f.cpp", "void run() {\nCalculator calc(0);\nWidget w{1, 2};\nstd::vector<int> v(10);\nns::Widget w2(0);\n}")
+    assert(s02_has_ref(ex_s1, "Calculator", 9u8))
+    assert(s02_has_ref(ex_s1, "Widget", 9u8))
+    assert(s02_has_ref(ex_s1, "vector", 9u8))
+
+    let ex_s_neg = s02_extract("f.cpp", "void run() {\nint x(5);\nint y{6};\nauto z = make();\nCalculator deferred;\nCalculator calc();\n}")
+    assert(s02_count_ref(ex_s_neg, "", 9u8) == 0u64)
+
+    let ex_s_multi = s02_extract("f.cpp", "void run() {\nCalculator a(1), b(2);\n}")
+    assert(s02_count_ref(ex_s_multi, "Calculator", 9u8) == 1u64)
+
+    // R7a C/C++ kernel preParse blanks exercised end-to-end
+    let ex_r7_c = s02_extract("kernel.c", "#ifdef __cplusplus\nextern \"C\" {\n#endif\nstatic int __init audit_init(void) { return 0; }\nstatic notrace void tick_do(void) { }\nstatic int run_args(int argc UNUSED, const char **argv UNUSED) { return 0; }\nstatic void walk_list(struct list *head) {\n\tlist_for_each_entry(pos, head, member) {\n\t\tuse_item(pos);\n\t}\n\tvoid *p = kzalloc_obj(struct bpf_mount_opts);\n\t(void)p;\n}\nstatic DEFINE_PER_CPU(struct llist_head, rstat_backlog_list);\nvoid va_fn(va_list ap) {\n\tconst char *s = va_arg(ap, const char *);\n\tauto hb = get_hb();\n\t(void)s; (void)hb;\n}\n#ifdef __cplusplus\n}\n#endif\n")
+    assert(s02_has_node(ex_r7_c, "function", "audit_init"))
+    assert(s02_has_node(ex_r7_c, "function", "tick_do"))
+    assert(s02_has_node(ex_r7_c, "function", "run_args"))
+    assert(s02_has_node(ex_r7_c, "function", "walk_list"))
+    assert(s02_has_ref(ex_r7_c, "use_item", 1u8))
+    assert(s02_has_node(ex_r7_c, "function", "va_fn"))
+    assert(s02_has_ref(ex_r7_c, "get_hb", 1u8))
+
+    // #define FMT_API preserved (restoreDirectiveLines) + FMT_BEGIN_NAMESPACE
+    let ex_r7_cpp = s02_extract("lib.hpp", "#define FMT_API FMT_VISIBILITY(\"default\")\nFMT_BEGIN_NAMESPACE\nclass Widget {\n public:\n  int size() const { return 1; }\n};\nFMT_END_NAMESPACE\n")
+    assert(ex_r7_cpp.file.errors.is_empty())
+    assert(s02_has_node(ex_r7_cpp, "class", "Widget"))
+    assert(s02_has_node(ex_r7_cpp, "method", "size"))
+}
+
+test "port/s02: extraction/pascal and DFM/FMX full extraction" {
+    assert(detect_language("UAuth.pas") == "pascal")
+    assert(detect_language("App.dpr") == "pascal")
+    assert(detect_language("Package.dpk") == "pascal")
+    assert(detect_language("App.lpr") == "pascal")
+    assert(is_indexable_language(detect_language("MainForm.dfm")))
+    assert(is_indexable_language(detect_language("MainForm.fmx")))
+
+    // Unit, program, nameless program fallback
+    let ex_u = s02_extract("MyUnit.pas", "unit MyUnit;\ninterface\nimplementation\nend.")
+    let .Some(mu) = s02_find_node(ex_u, "module", "MyUnit") else { assert(false); return }
+    assert(mu.language == "pascal")
+
+    let ex_pr = s02_extract("MyApp.dpr", "program MyApp;\nbegin\nend.")
+    assert(s02_has_node(ex_pr, "module", "MyApp"))
+
+    let ex_fb = s02_extract("Console.dpr", "program;\nuses SysUtils;\nbegin\nend.")
+    assert(s02_has_node(ex_fb, "module", "Console"))
+
+    // Full UAuth.pas fixture
+    let uauth = "unit UAuth;\n\ninterface\n\nuses\n  System.SysUtils,\n  System.Classes;\n\ntype\n  ITokenValidator = interface\n    ['{11111111-1111-1111-1111-111111111111}']\n    function Validate(const AToken: string): Boolean;\n  end;\n\n  TAuthService = class(TInterfacedObject, ITokenValidator)\n  private\n    FToken: string;\n    FLoginCount: Integer;\n    procedure IncLoginCount;\n  protected\n    function GetToken: string;\n  public\n    constructor Create;\n    destructor Destroy; override;\n    function Validate(const AToken: string): Boolean;\n    function Login(const AUser, APass: string): string;\n    property Token: string read GetToken;\n    property LoginCount: Integer read FLoginCount;\n  end;\n\nimplementation\n\nconstructor TAuthService.Create;\nbegin\n  inherited Create;\n  FToken := '';\n  FLoginCount := 0;\nend;\n\ndestructor TAuthService.Destroy;\nbegin\n  FToken := '';\n  inherited Destroy;\nend;\n\nprocedure TAuthService.IncLoginCount;\nbegin\n  Inc(FLoginCount);\nend;\n\nfunction TAuthService.GetToken: string;\nbegin\n  Result := FToken;\nend;\n\nfunction TAuthService.Validate(const AToken: string): Boolean;\nbegin\n  Result := AToken <> '';\nend;\n\nfunction TAuthService.Login(const AUser, APass: string): string;\nbegin\n  IncLoginCount;\n  if Validate(AUser + ':' + APass) then\n  begin\n    FToken := AUser;\n    Result := 'ok';\n  end\n  else\n    Result := '';\nend;\n\nend."
+    let ex_auth = s02_extract("UAuth.pas", uauth)
+    assert(ex_auth.file.errors.is_empty())
+    assert(s02_has_node(ex_auth, "module", "UAuth"))
+    assert(s02_count_import_nodes(ex_auth) == 2u64)
+    assert(s02_has_ref(ex_auth, "System.SysUtils", 2u8))
+    assert(s02_has_node(ex_auth, "interface", "ITokenValidator"))
+    assert(s02_has_node(ex_auth, "class", "TAuthService"))
+    assert(s02_count_nodes(ex_auth, "method", "") >= 6u64)
+    assert(s02_has_node(ex_auth, "method", "Create"))
+    assert(s02_has_node(ex_auth, "method", "Destroy"))
+    assert(s02_has_node(ex_auth, "method", "Login"))
+    assert(s02_has_local_contains(ex_auth, "class", "TAuthService", "method", "Login"))
+    assert(s02_count_nodes(ex_auth, "field", "") == 2u64)
+    assert(s02_count_nodes(ex_auth, "property", "") == 2u64)
+    assert(s02_has_node(ex_auth, "property", "Token"))
+    assert(s02_has_node(ex_auth, "property", "LoginCount"))
+    assert(s02_has_ref(ex_auth, "TInterfacedObject", 4u8))
+    assert(s02_has_ref(ex_auth, "ITokenValidator", 5u8))
+    assert(s02_has_ref(ex_auth, "Inc", 1u8))
+    assert(s02_has_ref(ex_auth, "Validate", 1u8))
+
+    // Full UTypes.pas fixture (enums, constants, type_alias, records, static class methods, nested types)
+    let utypes = "unit UTypes;\n\ninterface\n\nuses\n  System.SysUtils;\n\nconst\n  C_MAX_RETRIES = 3;\n  C_DEFAULT_NAME = 'Guest';\n\ntype\n  TUserRole = (urAdmin, urEditor, urViewer);\n\n  TPoint2D = record\n    X: Double;\n    Y: Double;\n  end;\n\n  TUserName = string;\n\n  TUserInfo = class\n  public\n    type\n      TAddress = record\n        Street: string;\n        City: string;\n        Zip: string;\n      end;\n  private\n    FName: TUserName;\n    FRole: TUserRole;\n    FAddress: TAddress;\n  public\n    constructor Create(const AName: TUserName; ARole: TUserRole);\n    function GetDisplayName: string;\n    class function CreateAdmin(const AName: TUserName): TUserInfo; static;\n    property Name: TUserName read FName write FName;\n  end;\n\nimplementation\n\nconstructor TUserInfo.Create(const AName: TUserName; ARole: TUserRole);\nbegin\n  FName := AName;\n  FRole := ARole;\nend;\n\nfunction TUserInfo.GetDisplayName: string;\nbegin\n  Result := FName;\nend;\n\nclass function TUserInfo.CreateAdmin(const AName: TUserName): TUserInfo;\nbegin\n  Result := TUserInfo.Create(AName, urAdmin);\nend;\n\nend."
+    let ex_ut = s02_extract("UTypes.pas", utypes)
+    assert(s02_has_node(ex_ut, "enum", "TUserRole"))
+    assert(s02_count_nodes(ex_ut, "enum_member", "") == 3u64)
+    assert(s02_has_node(ex_ut, "enum_member", "urAdmin"))
+    assert(s02_has_node(ex_ut, "enum_member", "urEditor"))
+    assert(s02_has_node(ex_ut, "enum_member", "urViewer"))
+    assert(s02_has_node(ex_ut, "constant", "C_MAX_RETRIES"))
+    assert(s02_has_node(ex_ut, "constant", "C_DEFAULT_NAME"))
+    assert(s02_has_node(ex_ut, "type_alias", "TUserName"))
+    assert(s02_has_node(ex_ut, "class", "TPoint2D"))
+    assert(s02_has_node(ex_ut, "field", "X") && s02_has_node(ex_ut, "field", "Y"))
+    assert(s02_has_node(ex_ut, "class", "TAddress"))
+    let .Some(ca) = s02_find_node(ex_ut, "method", "CreateAdmin") else { assert(false); return }
+    assert(ca.is_static)
+
+    // DFM/FMX extraction: nested containment, signature, multiline SQL, inherited, item collections, MainForm.dfm
+    let dfm_nest = "object Form1: TForm1\n  object Panel1: TPanel\n    object Label1: TLabel\n      Caption = 'Hello'\n    end\n  end\nend"
+    let ex_dn = s02_extract("Form1.dfm", dfm_nest)
+    assert(s02_count_nodes(ex_dn, "component", "") == 3u64)
+    assert(s02_has_local_contains(ex_dn, "component", "Panel1", "component", "Label1"))
+
+    let dfm_sql = "object Form1: TForm1\n  SQL.Strings = (\n    'SELECT * FROM users'\n    'WHERE active = 1')\n  object Button1: TButton\n    OnClick = Button1Click\n  end\nend"
+    let ex_ds = s02_extract("Form1.dfm", dfm_sql)
+    assert(s02_count_nodes(ex_ds, "component", "") == 2u64)
+    let .Some(btn1) = s02_find_node(ex_ds, "component", "Button1") else { assert(false); return }
+    assert(btn1.signature == "TButton")
+    assert(s02_has_ref(ex_ds, "Button1Click", 6u8))
+
+    let dfm_inh = "inherited Form1: TForm1\n  Caption = 'Inherited Form'\n  object Button1: TButton\n    OnClick = Button1Click\n  end\nend"
+    let ex_di = s02_extract("Form1.dfm", dfm_inh)
+    assert(s02_count_nodes(ex_di, "component", "") == 2u64)
+
+    let main_dfm = "object frmMain: TfrmMain\n  Left = 0\n  Top = 0\n  Caption = 'SpannerCG DFM Fixture'\n  OnCreate = FormCreate\n  OnDestroy = FormDestroy\n  object pnlTop: TPanel\n    object lblTitle: TLabel\n      Caption = 'Authentication Service'\n    end\n    object btnLogin: TButton\n      OnClick = btnLoginClick\n    end\n  end\n  object pnlContent: TPanel\n    object edtUsername: TEdit\n      OnChange = edtUsernameChange\n    end\n    object edtPassword: TEdit\n      OnKeyPress = edtPasswordKeyPress\n    end\n    object mmoLog: TMemo\n    end\n  end\n  object pnlStatus: TStatusBar\n    Panels = <\n      item\n        Width = 200\n      end\n      item\n        Width = 200\n      end>\n  end\nend"
+    let ex_mf = s02_extract("MainForm.dfm", main_dfm)
+    assert(s02_count_nodes(ex_mf, "component", "") == 9u64)
+    assert(s02_has_ref(ex_mf, "FormCreate", 6u8))
+    assert(s02_has_ref(ex_mf, "FormDestroy", 6u8))
+    assert(s02_has_ref(ex_mf, "btnLoginClick", 6u8))
+    assert(s02_has_ref(ex_mf, "edtUsernameChange", 6u8))
+    assert(s02_has_ref(ex_mf, "edtPasswordKeyPress", 6u8))
+}
+
+test "port/s02: extraction/cross-file KMP expect/actual, Scala, PHP namespaces, Ruby mixins+require, C++ free-fn, Dart mixins" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Kotlin Multiplatform expect/actual (functions + class-to-typealias)
+    let tmp_kmp = p_mk_tmp("s02_kmp")
+    p_mkdir_p("$tmp_kmp/src/commonMain")
+    p_mkdir_p("$tmp_kmp/src/jvmMain")
+    p_write("$tmp_kmp/src/commonMain/SystemProps.kt", "package demo.internal\n\nexpect fun systemProp(name: String): String?\n\nexpect class Platform {\n    fun describe(): String\n}\n")
+    p_write("$tmp_kmp/src/commonMain/Caller.kt", "package demo\n\nimport demo.internal.systemProp\nimport demo.internal.Platform\n\nfun useIt(): String {\n    val v = systemProp(\"os.name\")\n    return Platform().describe() + v\n}\n")
+    p_write("$tmp_kmp/src/jvmMain/SystemProps.kt", "package demo.internal\n\nactual fun systemProp(name: String): String? = System.getProperty(name)\n\nactual class Platform {\n    actual fun describe(): String = \"JVM\"\n}\n")
+    p_write("$tmp_kmp/src/commonMain/Lock.kt", "package demo\n\nexpect class Lock {\n    fun acquire()\n}\n")
+    p_write("$tmp_kmp/src/jvmMain/Lock.kt", "package demo\n\nactual typealias Lock = java.util.concurrent.locks.ReentrantLock\n")
+    let ig_kmp_opt = s02_index_and_build(tmp_kmp)
+    p_rm_rf(tmp_kmp)
+    let .Some(ig_kmp) = ig_kmp_opt else { assert(false); return }
+    let act_idx_opt: Option<u64> = .None
+    let exp_idx_opt: Option<u64> = .None
+    for i in 0..ig_kmp.data.nodes.len() {
+        let nd = ig_kmp.data.nodes[i]
+        if nd.kind == "function" && nd.name == "systemProp" {
+            if s02_has_decorator(nd, "actual") { act_idx_opt = .Some(i) }
+            if s02_has_decorator(nd, "expect") { exp_idx_opt = .Some(i) }
+        }
+    }
+    let .Some(act_idx) = act_idx_opt else { assert(false); return }
+    let .Some(exp_idx) = exp_idx_opt else { assert(false); return }
+    assert(s02_ig_has_edge(ig_kmp, exp_idx, act_idx, 1u8))
+    assert(s02_ig_impact_has_name(ig_kmp, act_idx, 3u32, "useIt"))
+    let .Some(lock_alias_idx) = s02_ig_find_idx(ig_kmp, "type_alias", "Lock", "jvmMain/Lock.kt") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_kmp, lock_alias_idx, 3u32, "commonMain/Lock.kt"))
+
+    // 2. Scala parameterized supertypes, type annotations, implicit params
+    let tmp_sc = p_mk_tmp("s02_scala_xf")
+    p_mkdir_p("$tmp_sc/src/main/scala/demo")
+    p_write("$tmp_sc/src/main/scala/demo/Semigroup.scala", "package demo\n\ntrait Semigroup[A] {\n  def combine(x: A, y: A): A\n}\n")
+    p_write("$tmp_sc/src/main/scala/demo/Monoid.scala", "package demo\n\ntrait Monoid[A] extends Semigroup[A] {\n  def empty: A\n}\n")
+    p_write("$tmp_sc/src/main/scala/demo/Instances.scala", "package demo\n\nobject Instances {\n  implicit val intMonoid: Monoid[Int] = new Monoid[Int] {\n    def empty: Int = 0\n    def combine(x: Int, y: Int): Int = x + y\n  }\n}\n")
+    p_write("$tmp_sc/src/main/scala/demo/Folding.scala", "package demo\n\nobject Folding {\n  def fold[A](xs: List[A])(implicit M: Monoid[A]): A =\n    xs.foldLeft(M.empty)(M.combine)\n}\n")
+    let ig_sc_opt = s02_index_and_build(tmp_sc)
+    p_rm_rf(tmp_sc)
+    let .Some(ig_sc) = ig_sc_opt else { assert(false); return }
+    let .Some(sg_idx) = s02_ig_find_idx(ig_sc, "trait", "Semigroup", "") else { assert(false); return }
+    let .Some(mo_idx) = s02_ig_find_idx(ig_sc, "trait", "Monoid", "") else { assert(false); return }
+    assert(s02_ig_impact_has_name(ig_sc, sg_idx, 3u32, "Monoid"))
+    assert(s02_ig_impact_has_name(ig_sc, mo_idx, 3u32, "intMonoid"))
+    assert(s02_ig_impact_has_name(ig_sc, mo_idx, 3u32, "fold"))
+
+    // 3. PHP namespace + `use` import disambiguation
+    let tmp_php = p_mk_tmp("s02_php_ns")
+    p_mkdir_p("$tmp_php/src/Cache")
+    p_mkdir_p("$tmp_php/src/Mail")
+    p_mkdir_p("$tmp_php/src/App")
+    p_write("$tmp_php/src/Cache/Factory.php", "<?php\nnamespace Contracts\\Cache;\n\ninterface Factory {\n    public function store(): object;\n}\n")
+    p_write("$tmp_php/src/Mail/Factory.php", "<?php\nnamespace Contracts\\Mail;\n\ninterface Factory {\n    public function mailer(): object;\n}\n")
+    p_write("$tmp_php/src/App/Service.php", "<?php\nnamespace App;\n\nuse Contracts\\Cache\\Factory;\n\nclass Service {\n    public function make(): Factory {\n        return resolve(Factory::class);\n    }\n}\n")
+    let ig_php_opt = s02_index_and_build(tmp_php)
+    p_rm_rf(tmp_php)
+    let .Some(ig_php) = ig_php_opt else { assert(false); return }
+    let .Some(cf_idx) = s02_ig_find_idx_by_qn(ig_php, "interface", "Contracts\\Cache::Factory") else { assert(false); return }
+    let .Some(mf_idx) = s02_ig_find_idx_by_qn(ig_php, "interface", "Contracts\\Mail::Factory") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_php, cf_idx, 3u32, "src/App/Service.php"))
+    assert(!s02_ig_impact_has_file(ig_php, mf_idx, 3u32, "src/App/Service.php"))
+
+    // 4. Ruby mixins (include/extend/prepend) + require/require_relative
+    let tmp_rb = p_mk_tmp("s02_rb_mix")
+    p_mkdir_p("$tmp_rb/lib/app")
+    p_write("$tmp_rb/lib/concerns.rb", "module Trackable\n  def track; end\nend\n\nmodule Cacheable\n  def cache; end\nend\n\nmodule Loggable\n  def log; end\nend\n")
+    p_write("$tmp_rb/lib/model.rb", "class Model\n  include Trackable\n  prepend Cacheable\n  extend Loggable\nend\n")
+    p_write("$tmp_rb/lib/app/fetcher.rb", "module App\n  class Fetcher\n    def fetch; end\n  end\nend\n")
+    p_write("$tmp_rb/lib/app/worker.rb", "require \"app/fetcher\"\n\nmodule App\n  class Worker; end\nend\n")
+    p_write("$tmp_rb/lib/app/boot.rb", "require_relative \"fetcher\"\n")
+    let ig_rb_opt = s02_index_and_build(tmp_rb)
+    p_rm_rf(tmp_rb)
+    let .Some(ig_rb) = ig_rb_opt else { assert(false); return }
+    let .Some(tr_idx) = s02_ig_find_idx(ig_rb, "module", "Trackable", "") else { assert(false); return }
+    let .Some(ca_idx) = s02_ig_find_idx(ig_rb, "module", "Cacheable", "") else { assert(false); return }
+    let .Some(lg_idx) = s02_ig_find_idx(ig_rb, "module", "Loggable", "") else { assert(false); return }
+    assert(s02_ig_impact_has_name(ig_rb, tr_idx, 3u32, "Model"))
+    assert(s02_ig_impact_has_name(ig_rb, ca_idx, 3u32, "Model"))
+    assert(s02_ig_impact_has_name(ig_rb, lg_idx, 3u32, "Model"))
+    let .Some(ft_idx) = s02_ig_find_idx(ig_rb, "file", "", "app/fetcher.rb") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_rb, ft_idx, 2u32, "app/worker.rb"))
+    assert(s02_ig_impact_has_file(ig_rb, ft_idx, 2u32, "app/boot.rb"))
+
+    // 5. C++ free-function names with qualified-type params & trailing return
+    let tmp_cpp = p_mk_tmp("s02_cpp_free")
+    p_mkdir_p("$tmp_cpp/src")
+    p_write("$tmp_cpp/src/names.cc", "#include <string>\n\nstd::string TableFileName(const std::string& dbname, int number) {\n  return dbname;\n}\n\nauto BuildName(const std::string& a) -> std::string {\n  return a;\n}\n")
+    p_write("$tmp_cpp/src/user.cc", "#include <string>\n\nstd::string use() {\n  return TableFileName(\"db\", 1) + BuildName(\"x\");\n}\n")
+    let ig_cpp_opt = s02_index_and_build(tmp_cpp)
+    p_rm_rf(tmp_cpp)
+    let .Some(ig_cpp) = ig_cpp_opt else { assert(false); return }
+    let .Some(tfn) = s02_ig_find_idx(ig_cpp, "function", "TableFileName", "") else { assert(false); return }
+    let .Some(bfn) = s02_ig_find_idx(ig_cpp, "function", "BuildName", "") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_cpp, tfn, 3u32, "user.cc"))
+    assert(s02_ig_impact_has_file(ig_cpp, bfn, 3u32, "user.cc"))
+
+    // 6. Dart `with` mixins & method param/return types across files
+    let tmp_dt = p_mk_tmp("s02_dart_mix")
+    p_mkdir_p("$tmp_dt/lib")
+    p_write("$tmp_dt/lib/models.dart", "class User {\n  final String name;\n  User(this.name);\n}\n\nmixin Loggable {\n  void log() {}\n}\n\nabstract class Repository {\n  User find(int id);\n}\n")
+    p_write("$tmp_dt/lib/service.dart", "import 'models.dart';\n\nclass UserService extends Repository with Loggable {\n  @override\n  User find(int id) => User('x');\n\n  List<User> all() => [];\n}\n")
+    let ig_dt_opt = s02_index_and_build(tmp_dt)
+    p_rm_rf(tmp_dt)
+    let .Some(ig_dt) = ig_dt_opt else { assert(false); return }
+    let .Some(log_idx) = s02_ig_find_idx(ig_dt, "", "Loggable", "models.dart") else { assert(false); return }
+    let .Some(usr_idx) = s02_ig_find_idx(ig_dt, "class", "User", "models.dart") else { assert(false); return }
+    assert(s02_ig_impact_has_name(ig_dt, log_idx, 3u32, "UserService"))
+    assert(s02_ig_impact_has_file(ig_dt, usr_idx, 3u32, "service.dart"))
+    }
+}
+
+test "port/s02: extraction/cross-file static-member, RN cross-lang gate, Python absolute+Django+submodule, Razor/Blazor, default import, C# ext, same-dir #include + KMP commonMain" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Static-member / value-read refs (Java) + no cross-language Kotlin->TS leak
+    let tmp_st = p_mk_tmp("s02_static")
+    p_write("$tmp_st/JsonScope.java", "class JsonScope {\n  static final int EMPTY_DOCUMENT = 1;\n}\n")
+    p_write("$tmp_st/Reader.java", "class Reader {\n  private int helper;\n  int peek() {\n    return JsonScope.EMPTY_DOCUMENT;\n  }\n  int noop() {\n    return this.helper;\n  }\n}\n")
+    p_write("$tmp_st/Build.ts", "export class Build {\n  static version = 1;\n}\n")
+    p_write("$tmp_st/Device.kt", "package app\nclass Device {\n  fun sdk(): Int = Build.VERSION\n}\n")
+    let ig_st_opt = s02_index_and_build(tmp_st)
+    p_rm_rf(tmp_st)
+    let .Some(ig_st) = ig_st_opt else { assert(false); return }
+    let .Some(js_idx) = s02_ig_find_idx(ig_st, "class", "JsonScope", "") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_st, js_idx, 3u32, "Reader.java"))
+    let .Some(ts_bld) = s02_ig_find_idx(ig_st, "class", "Build", "Build.ts") else { assert(false); return }
+    assert(!s02_ig_impact_has_file(ig_st, ts_bld, 2u32, "Device.kt"))
+
+    // 2. Cross-language type/import gate (RN name collisions)
+    let tmp_rn = p_mk_tmp("s02_rn_gate")
+    p_write("$tmp_rn/package.json", "{\"dependencies\":{\"react-native\":\"*\"}}")
+    p_write("$tmp_rn/useTests.ts", "export type TestRunner = { run: () => void };\n")
+    p_write("$tmp_rn/basic.tsx", "export function useBasicTest(r: TestRunner): TestRunner {\n  return r;\n}\n")
+    p_write("$tmp_rn/TestUtils.kt", "package app\nclass TestRunner {\n  fun run() {}\n}\n")
+    p_write("$tmp_rn/Widget.swift", "class Widget {\n  func render() {}\n}\n")
+    p_write("$tmp_rn/widget.ts", "import { Widget } from './native';\nexport function mount(w: Widget) {}\n")
+    p_write("$tmp_rn/util.ts", "export class Helper {}\n")
+    p_write("$tmp_rn/app.ts", "import { Helper } from './util';\nexport const h = new Helper();\n")
+    let ig_rn_opt = s02_index_and_build(tmp_rn)
+    p_rm_rf(tmp_rn)
+    let .Some(ig_rn) = ig_rn_opt else { assert(false); return }
+    let .Some(kt_tr) = s02_ig_find_idx(ig_rn, "class", "TestRunner", "TestUtils.kt") else { assert(false); return }
+    let .Some(ts_tr) = s02_ig_find_idx(ig_rn, "type_alias", "TestRunner", "") else { assert(false); return }
+    assert(!s02_ig_impact_has_file(ig_rn, kt_tr, 2u32, "basic.tsx"))
+    assert(s02_ig_impact_has_file(ig_rn, ts_tr, 2u32, "basic.tsx"))
+    let .Some(sw_w) = s02_ig_find_idx(ig_rn, "class", "Widget", ".swift") else { assert(false); return }
+    assert(!s02_ig_impact_has_file(ig_rn, sw_w, 2u32, "widget.ts"))
+    let .Some(hlp) = s02_ig_find_idx(ig_rn, "class", "Helper", "util.ts") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_rn, hlp, 2u32, "app.ts"))
+
+    // 3. Python absolute module import, Django include(), FastAPI `from pkg import submodule`
+    let tmp_py = p_mk_tmp("s02_py_abs")
+    p_mkdir_p("$tmp_py/conduit/apps")
+    p_mkdir_p("$tmp_py/app/api/routes")
+    p_mkdir_p("$tmp_py/app/api/dependencies")
+    p_write("$tmp_py/requirements.txt", "django==4.0\n")
+    p_write("$tmp_py/conduit/__init__.py", "")
+    p_write("$tmp_py/conduit/apps/__init__.py", "")
+    p_write("$tmp_py/conduit/apps/signals.py", "def handler():\n    pass\n")
+    p_write("$tmp_py/conduit/apps/app.py", "import conduit.apps.signals\nimport os\n\nVALUE = 1\n")
+    p_write("$tmp_py/app/__init__.py", "")
+    p_write("$tmp_py/app/views.py", "def home(request):\n    return None\n")
+    p_write("$tmp_py/app/urls.py", "from django.conf.urls import url\nfrom . import views\nurlpatterns = [url(r'^$$', views.home)]\n")
+    p_write("$tmp_py/urls.py", "from django.conf.urls import include, url\nurlpatterns = [url(r'^app/', include('app.urls'))]\n")
+    p_write("$tmp_py/app/api/__init__.py", "")
+    p_write("$tmp_py/app/api/routes/__init__.py", "")
+    p_write("$tmp_py/app/api/dependencies/__init__.py", "")
+    p_write("$tmp_py/app/api/routes/authentication.py", "def login():\n    pass\n")
+    p_write("$tmp_py/app/api/dependencies/authentication.py", "def get_user():\n    pass\n")
+    p_write("$tmp_py/app/api/routes/api.py", "from app.api.routes import authentication\n\nROUTER = authentication\n")
+    let ig_py_opt = s02_index_and_build(tmp_py)
+    p_rm_rf(tmp_py)
+    let .Some(ig_py) = ig_py_opt else { assert(false); return }
+    let .Some(sig_f) = s02_ig_find_idx(ig_py, "file", "", "conduit/apps/signals.py") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_py, sig_f, 2u32, "app.py"))
+    let .Some(au_f) = s02_ig_find_idx(ig_py, "file", "", "app/urls.py") else { assert(false); return }
+    let hops_au = traverse_bfs(ig_py, au_f, "incoming", 2u32, true, 100u64)
+    let saw_root_urls = false
+    for hi in 0..hops_au.len() {
+        let fp = hops_au[hi].file_path
+        if fp == "urls.py" || (fp.ends_with("/urls.py") && !fp.ends_with("app/urls.py")) { saw_root_urls = true }
+    }
+    assert(saw_root_urls)
+    let .Some(ra_f) = s02_ig_find_idx(ig_py, "file", "", "routes/authentication.py") else { assert(false); return }
+    let .Some(da_f) = s02_ig_find_idx(ig_py, "file", "", "dependencies/authentication.py") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_py, ra_f, 2u32, "routes/api.py"))
+    assert(!s02_ig_impact_has_file(ig_py, da_f, 2u32, "routes/api.py"))
+
+    // 4. Razor / Blazor markup (@model, component tag, C# namespaces, _Imports.razor @using, @code)
+    let tmp_rz = p_mk_tmp("s02_razor")
+    p_mkdir_p("$tmp_rz/Views")
+    p_mkdir_p("$tmp_rz/Models")
+    p_mkdir_p("$tmp_rz/Entities")
+    p_mkdir_p("$tmp_rz/Pages")
+    p_write("$tmp_rz/LoginViewModel.cs", "namespace App { public class LoginViewModel { public string Email { get; set; } } }")
+    p_write("$tmp_rz/ToastComponent.cs", "namespace App { public class ToastComponent { } }")
+    p_write("$tmp_rz/Views/Login.cshtml", "@model LoginViewModel\n<div class=\"form\">\n  <input asp-for=\"Email\" />\n</div>\n")
+    p_write("$tmp_rz/Index.razor", "<div>\n  <ToastComponent />\n</div>\n")
+    p_write("$tmp_rz/Models/CatalogBrand.cs", "namespace App.Models { public class CatalogBrand { public int Id { get; set; } } }")
+    p_write("$tmp_rz/Entities/CatalogBrand.cs", "namespace App.Entities { public class CatalogBrand { public int Id { get; set; } } }")
+    p_write("$tmp_rz/Pages/_Imports.razor", "@using App.Models\n")
+    p_write("$tmp_rz/Pages/List.razor", "<h1>List</h1>\n@code {\n  private CatalogBrand _b = new CatalogBrand();\n}\n")
+    p_write("$tmp_rz/CatalogService.cs", "namespace App { public class CatalogService { public void Load() { } } }")
+    p_write("$tmp_rz/CatalogList.razor", "<h1>Catalog</h1>\n\n@code {\n  private CatalogService _svc = new CatalogService();\n  void Refresh() { _svc.Load(); }\n}\n")
+    let ig_rz_opt = s02_index_and_build(tmp_rz)
+    p_rm_rf(tmp_rz)
+    let .Some(ig_rz) = ig_rz_opt else { assert(false); return }
+    let .Some(lvm) = s02_ig_find_idx(ig_rz, "class", "LoginViewModel", "") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_rz, lvm, 2u32, "Login.cshtml"))
+    let .Some(tst) = s02_ig_find_idx(ig_rz, "class", "ToastComponent", "") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_rz, tst, 2u32, "Index.razor"))
+    let .Some(dto_cb) = s02_ig_find_idx_by_qn(ig_rz, "class", "App.Models::CatalogBrand") else { assert(false); return }
+    let .Some(ent_cb) = s02_ig_find_idx_by_qn(ig_rz, "class", "App.Entities::CatalogBrand") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_rz, dto_cb, 2u32, "Pages/List.razor"))
+    assert(!s02_ig_impact_has_file(ig_rz, ent_cb, 2u32, "Pages/List.razor"))
+    let .Some(csvc) = s02_ig_find_idx(ig_rz, "class", "CatalogService", "") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_rz, csvc, 2u32, "CatalogList.razor"))
+
+    // 5. Renamed default import + C# chained extension method + same-dir #include + KMP commonMain import
+    let tmp_m = p_mk_tmp("s02_misc_xf")
+    p_mkdir_p("$tmp_m/app")
+    p_mkdir_p("$tmp_m/cfg")
+    p_mkdir_p("$tmp_m/apple")
+    p_mkdir_p("$tmp_m/windows")
+    p_mkdir_p("$tmp_m/src/commonMain/kotlin/app")
+    p_mkdir_p("$tmp_m/src/androidMain/kotlin/app")
+    p_write("$tmp_m/app/controller.ts", "const router = { get() {} };\nexport default router;\n")
+    p_write("$tmp_m/app/routes.ts", "import myController from './controller';\nexport const api = myController;\n")
+    p_write("$tmp_m/cfg/Ext.cs", "namespace App {\n  public static class Ext {\n    public static object AddCoreServices(this object services, int x) { return services; }\n  }\n}\n")
+    p_write("$tmp_m/Program.cs", "namespace App {\n  public class Program {\n    public void Run(object builder) {\n      builder.Services.AddCoreServices(1);\n    }\n  }\n}\n")
+    p_write("$tmp_m/apple/Storage.h", "#pragma once\nstruct Storage { int n; };\n")
+    p_write("$tmp_m/windows/Storage.h", "#pragma once\nstruct Storage { int n; };\n")
+    p_write("$tmp_m/windows/Provider.cpp", "#include \"Storage.h\"\nint use() { Storage s; return s.n; }\n")
+    p_write("$tmp_m/src/commonMain/kotlin/app/Platform.kt", "package app\nexpect class PlatformContext\n")
+    p_write("$tmp_m/src/androidMain/kotlin/app/Platform.android.kt", "package app\nactual class PlatformContext\n")
+    p_write("$tmp_m/src/commonMain/kotlin/app/Db.kt", "package app\nimport app.PlatformContext\nclass Db {\n  fun open(ctx: PlatformContext) {}\n}\n")
+    let ig_m_opt = s02_index_and_build(tmp_m)
+    p_rm_rf(tmp_m)
+    let .Some(ig_m) = ig_m_opt else { assert(false); return }
+    let .Some(ctrl_f) = s02_ig_find_idx(ig_m, "file", "", "app/controller.ts") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_m, ctrl_f, 2u32, "routes.ts"))
+    let .Some(ext_m) = s02_ig_find_idx(ig_m, "", "AddCoreServices", "cfg/Ext.cs") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_m, ext_m, 2u32, "Program.cs"))
+    let .Some(win_h) = s02_ig_find_idx(ig_m, "file", "", "windows/Storage.h") else { assert(false); return }
+    let .Some(app_h) = s02_ig_find_idx(ig_m, "file", "", "apple/Storage.h") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_m, win_h, 2u32, "Provider.cpp"))
+    assert(!s02_ig_impact_has_file(ig_m, app_h, 2u32, "Provider.cpp"))
+    let .Some(exp_ctx) = s02_ig_find_idx(ig_m, "class", "PlatformContext", "commonMain/kotlin/app/Platform.kt") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_m, exp_ctx, 2u32, "Db.kt"))
+    }
+}
+
+test "port/s02: extraction/cross-file Delphi .dfm/.pas, Shopify Liquid JSON, Lua/Luau require, Rust mod-path+Rocket, SvelteKit, Nuxt, Swift @Siblings, ObjC selectors+#import" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Delphi .dfm <-> .pas pairing
+    let tmp_d = p_mk_tmp("s02_delphi")
+    p_write("$tmp_d/UFRMAbout.dfm", "object FRMAbout: TFRMAbout\n  Caption = 'About'\nend\n")
+    p_write("$tmp_d/UFRMAbout.pas", "unit UFRMAbout;\ninterface\nuses Forms;\ntype\n  TFRMAbout = class(TForm)\n  end;\nimplementation\n{$$R *.dfm}\nend.\n")
+    let ig_d_opt = s02_index_and_build(tmp_d)
+    p_rm_rf(tmp_d)
+    let .Some(ig_d) = ig_d_opt else { assert(false); return }
+    assert(s02_ig_file_dependents_has(ig_d, "UFRMAbout.dfm", "UFRMAbout.pas"))
+
+    // 2. Shopify Liquid JSON template section resolution
+    let tmp_liq = p_mk_tmp("s02_shopify")
+    p_mkdir_p("$tmp_liq/sections")
+    p_mkdir_p("$tmp_liq/templates/customers")
+    p_write("$tmp_liq/sections/main-product.liquid", "<div>{{ product.title }}</div>\n")
+    p_write("$tmp_liq/sections/main-login.liquid", "<form>{{ 'customer.login' | t }}</form>\n")
+    p_write("$tmp_liq/templates/product.json", "{\"sections\":{\"main\":{\"type\":\"main-product\"}},\"order\":[\"main\"]}")
+    p_write("$tmp_liq/templates/customers/login.json", "{\"sections\":{\"main\":{\"type\":\"main-login\"}},\"order\":[\"main\"]}")
+    let ig_liq_opt = s02_index_and_build(tmp_liq)
+    p_rm_rf(tmp_liq)
+    let .Some(ig_liq) = ig_liq_opt else { assert(false); return }
+    assert(s02_ig_file_dependents_has(ig_liq, "sections/main-product.liquid", "templates/product.json"))
+    assert(s02_ig_file_dependents_has(ig_liq, "sections/main-login.liquid", "customers/login.json"))
+
+    // 3. Lua dotted require + Luau instance-path require
+    let tmp_lua = p_mk_tmp("s02_lua_req")
+    p_mkdir_p("$tmp_lua/lua/myapp")
+    p_mkdir_p("$tmp_lua/src/Util")
+    p_write("$tmp_lua/lua/myapp/config.lua", "local M = {}\nfunction M.setup() end\nreturn M\n")
+    p_write("$tmp_lua/lua/myapp/init.lua", "local config = require(\"myapp.config\")\nreturn config\n")
+    p_write("$tmp_lua/src/Util/helper.luau", "local H = {}\nfunction H.go() end\nreturn H\n")
+    p_write("$tmp_lua/src/init.luau", "local helper = require(script.Util.helper)\nreturn helper\n")
+    let ig_lua_opt = s02_index_and_build(tmp_lua)
+    p_rm_rf(tmp_lua)
+    let .Some(ig_lua) = ig_lua_opt else { assert(false); return }
+    assert(s02_ig_file_dependents_has(ig_lua, "myapp/config.lua", "myapp/init.lua"))
+    assert(s02_ig_file_dependents_has(ig_lua, "Util/helper.luau", "src/init.luau"))
+
+    // 4. Rust self-relative submodule calls, 3-segment module-path, Rocket routes![]
+    let tmp_rs = p_mk_tmp("s02_rs_mod")
+    p_mkdir_p("$tmp_rs/src/http")
+    p_mkdir_p("$tmp_rs/src/routes")
+    p_mkdir_p("$tmp_rs/src/database")
+    p_write("$tmp_rs/src/lib.rs", "pub mod http;\npub mod routes;\npub mod database;\nfn not_found() {}\npub fn rocket() {\n    rocket::build()\n        .mount(\"/api\", routes![routes::users::post_users, routes::users::get_user])\n        .register(\"/\", catchers![not_found]);\n}\n")
+    p_write("$tmp_rs/src/http/mod.rs", "mod users;\nmod profiles;\npub fn api_router() {\n    users::router();\n    profiles::router();\n}\n")
+    p_write("$tmp_rs/src/http/users.rs", "pub fn router() -> i32 { 1 }\n")
+    p_write("$tmp_rs/src/http/profiles.rs", "pub fn router() -> i32 { 2 }\n")
+    p_write("$tmp_rs/src/database/mod.rs", "pub mod profiles;\n")
+    p_write("$tmp_rs/src/database/profiles.rs", "pub fn find(id: i32) -> i32 { id }\n")
+    p_write("$tmp_rs/src/routes/mod.rs", "pub mod users;\nuse crate::database;\npub fn get_profile(id: i32) -> i32 {\n    database::profiles::find(id)\n}\n")
+    p_write("$tmp_rs/src/routes/users.rs", "pub fn post_users() {}\npub fn get_user() {}\n")
+    let ig_rs_opt = s02_index_and_build(tmp_rs)
+    p_rm_rf(tmp_rs)
+    let .Some(ig_rs) = ig_rs_opt else { assert(false); return }
+    let .Some(ur_idx) = s02_ig_find_idx(ig_rs, "function", "router", "http/users.rs") else { assert(false); return }
+    let .Some(pr_idx) = s02_ig_find_idx(ig_rs, "function", "router", "http/profiles.rs") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_rs, ur_idx, 2u32, "http/mod.rs"))
+    assert(s02_ig_impact_has_file(ig_rs, pr_idx, 2u32, "http/mod.rs"))
+    let .Some(fd_idx) = s02_ig_find_idx(ig_rs, "function", "find", "database/profiles.rs") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_rs, fd_idx, 2u32, "routes/mod.rs"))
+    let .Some(pu_idx) = s02_ig_find_idx(ig_rs, "function", "post_users", "routes/users.rs") else { assert(false); return }
+    let .Some(gu_idx) = s02_ig_find_idx(ig_rs, "function", "get_user", "routes/users.rs") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_rs, pu_idx, 2u32, "lib.rs"))
+    assert(s02_ig_impact_has_file(ig_rs, gu_idx, 2u32, "lib.rs"))
+
+    // 5. SvelteKit load -> same-dir page, Nuxt nested auto-import, Swift @Siblings, ObjC selectors + #import
+    let tmp_fw = p_mk_tmp("s02_fw_poly")
+    p_mkdir_p("$tmp_fw/src/routes/login")
+    p_mkdir_p("$tmp_fw/src/routes/register")
+    p_mkdir_p("$tmp_fw/components/media")
+    p_write("$tmp_fw/src/routes/login/+page.svelte", "<script>export let data;</script>\n<h1>Login {data.x}</h1>\n")
+    p_write("$tmp_fw/src/routes/login/+page.server.js", "export function load() { return { x: 1 }; }\n")
+    p_write("$tmp_fw/src/routes/register/+page.svelte", "<script>export let data;</script>\n<h1>Register</h1>\n")
+    p_write("$tmp_fw/src/routes/register/+page.server.js", "export function load() { return { y: 2 }; }\n")
+    p_write("$tmp_fw/components/media/Card.vue", "<template><div>card</div></template>\n<script setup>defineProps(['item'])</script>\n")
+    p_write("$tmp_fw/components/Grid.vue", "<template>\n  <div><MediaCard :item=\"i\" /></div>\n</template>\n<script setup>const i = {}</script>\n")
+    p_write("$tmp_fw/Pivot.swift", "import Fluent\nfinal class AcronymCategoryPivot: Model {\n  static let schema = \"acronym-category\"\n}\n")
+    p_write("$tmp_fw/Acronym.swift", "import Fluent\nfinal class Acronym: Model {\n  @Siblings(through: AcronymCategoryPivot.self, from: \\.$$acronym, to: \\.$$category)\n  var categories: [Category]\n}\n")
+    p_write("$tmp_fw/SDImageCache.h", "#import <Foundation/Foundation.h>\n@interface SDImageCache : NSObject\n+ (instancetype)sharedCache;\n+ (void)storeImage:(NSString *)key;\n@end\n")
+    p_write("$tmp_fw/SDImageCache.m", "#import \"SDImageCache.h\"\n@implementation SDImageCache\n+ (instancetype)sharedCache { return nil; }\n+ (void)storeImage:(NSString *)key { }\n@end\n")
+    p_write("$tmp_fw/SDManager.m", "#import \"SDImageCache.h\"\n@interface SDManager : NSObject\n@end\n@implementation SDManager\n- (void)run {\n  [SDImageCache sharedCache];\n  [SDImageCache storeImage:@\"k\"];\n}\n@end\n")
+    let ig_fw_opt = s02_index_and_build(tmp_fw)
+    p_rm_rf(tmp_fw)
+    let .Some(ig_fw) = ig_fw_opt else { assert(false); return }
+    let .Some(ll_idx) = s02_ig_find_idx(ig_fw, "function", "load", "login/+page.server.js") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_fw, ll_idx, 3u32, "login/+page.svelte"))
+    assert(!s02_ig_impact_has_file(ig_fw, ll_idx, 3u32, "register/+page.svelte"))
+    let .Some(vc_idx) = s02_ig_find_idx(ig_fw, "component", "", "media/Card.vue") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_fw, vc_idx, 2u32, "components/Grid.vue"))
+    let .Some(piv_idx) = s02_ig_find_idx(ig_fw, "class", "AcronymCategoryPivot", "") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_fw, piv_idx, 2u32, "Acronym.swift"))
+    let .Some(si_idx) = s02_ig_find_idx(ig_fw, "method", "storeImage:", "") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_fw, si_idx, 2u32, "SDManager.m"))
+    let .Some(sc_idx) = s02_ig_find_idx(ig_fw, "class", "SDImageCache", "") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_fw, sc_idx, 2u32, "SDManager.m"))
+    let .Some(sh_idx) = s02_ig_find_idx(ig_fw, "file", "", "SDImageCache.h") else { assert(false); return }
+    assert(s02_ig_impact_has_file(ig_fw, sh_idx, 2u32, "SDManager.m"))
+    }
+}
+
+test "port/s02: extraction/full-indexing, YAML/Twig/properties tracking, directory exclusion, .gitignore resilience (#682), git submodules & gitlinks (#147/#1031/#1065/#193)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. File-level tracked YAML / Twig / .properties counted as indexed
+    let tmp_tr = p_mk_tmp("s02_tracked")
+    p_write("$tmp_tr/app.yaml", "name: test\n")
+    p_write("$tmp_tr/routes.yml", "route: value\n")
+    p_write("$tmp_tr/view.twig", "{{ title }}\n")
+    p_write("$tmp_tr/application.properties", "server.port=8080\n")
+    let tr_res = run_index(tmp_tr, [], false)
+    p_rm_rf(tmp_tr)
+    let .Ok(tr_st) = tr_res else { assert(false); return }
+    assert(tr_st.files_indexed == 4u32)
+
+    // 2. Directory exclusion: root .gitignore, nested node_modules, nested .gitignore subtree-only, .git always skipped
+    let tmp_ex = p_mk_tmp("s02_excl")
+    p_mkdir_p("$tmp_ex/packages/app/src")
+    p_mkdir_p("$tmp_ex/packages/app/node_modules/pkg")
+    p_mkdir_p("$tmp_ex/app/src")
+    p_mkdir_p("$tmp_ex/other/src")
+    p_mkdir_p("$tmp_ex/.git/objects")
+    p_write("$tmp_ex/.gitignore", "node_modules/\n")
+    p_write("$tmp_ex/packages/app/src/index.ts", "export const x = 1;\n")
+    p_write("$tmp_ex/packages/app/node_modules/pkg/index.js", "module.exports = {};\n")
+    p_write("$tmp_ex/app/.gitignore", "src/skip.ts\n")
+    p_write("$tmp_ex/app/src/keep.ts", "export const a = 1;\n")
+    p_write("$tmp_ex/app/src/skip.ts", "export const b = 2;\n")
+    p_write("$tmp_ex/other/src/skip.ts", "export const c = 3;\n")
+    p_write("$tmp_ex/.git/objects/pack.ts", "export const y = 2;\n")
+    let cfg_ex = load_project_config(tmp_ex)
+    let (walked_ex, _) = walk_repo_files_checked(tmp_ex, cfg_ex)
+    p_rm_rf(tmp_ex)
+    let has_pkg_idx = false; let has_keep = false; let has_app_skip = false; let has_other_skip = false; let has_nm = false; let has_git = false
+    for i in 0..walked_ex.len() {
+        let p = walked_ex[i]
+        assert(!p.contains("\\"))
+        if p == "packages/app/src/index.ts" { has_pkg_idx = true }
+        if p == "app/src/keep.ts" { has_keep = true }
+        if p == "app/src/skip.ts" { has_app_skip = true }
+        if p == "other/src/skip.ts" { has_other_skip = true }
+        if p.contains("node_modules") { has_nm = true }
+        if p.contains(".git") { has_git = true }
+    }
+    assert(has_pkg_idx && has_keep && !has_app_skip && has_other_skip && !has_nm && !has_git)
+
+    // 3. Resilient .gitignore (#682): bad regex pattern `\\[` & non-UTF-8 DLP-encrypted .gitignore
+    let tmp_gi = p_mk_tmp("s02_gi_res")
+    p_mkdir_p("$tmp_gi/src")
+    p_mkdir_p("$tmp_gi/build")
+    p_write("$tmp_gi/src/real.ts", "export const x = 1;\n")
+    p_write("$tmp_gi/build/out.ts", "export const y = 2;\n")
+    p_write("$tmp_gi/.gitignore", "build/\n\\\\[\n")
+    let (w_gi1, _) = walk_repo_files_checked(tmp_gi, load_project_config(tmp_gi))
+    let saw_real1 = false; let saw_bld1 = false
+    for i in 0..w_gi1.len() {
+        if w_gi1[i] == "src/real.ts" { saw_real1 = true }
+        if w_gi1[i].starts_with("build/") { saw_bld1 = true }
+    }
+    assert(saw_real1 && !saw_bld1)
+    let dlp_bytes: Vec<u8> = [0x00u8, 0x00u8, 0x5Bu8, 0x99u8, 0xC3u8, 0x28u8, 0x5Cu8, 0x5Bu8, 0xFFu8, 0xFDu8]
+    let _ = fs_write_bytes_quiet("$tmp_gi/.gitignore", dlp_bytes)
+    let (w_gi2, _) = walk_repo_files_checked(tmp_gi, load_project_config(tmp_gi))
+    let saw_real2 = false
+    for i in 0..w_gi2.len() { if w_gi2[i] == "src/real.ts" { saw_real2 = true } }
+    assert(saw_real2)
+    p_rm_rf(tmp_gi)
+
+    // 4. Git submodules (#147), bare gitlinks (#1031), vendor/ & gitignored gitlinks (#1065), nested repos (#193)
+    let tmp_g = p_mk_tmp("s02_git_sub")
+    let root_g = "$tmp_g/root"
+    let lib_g = "$tmp_g/_lib"
+    assert(s02_make_git_repo(lib_g, "lib"))
+    assert(s02_make_git_repo(root_g, "app"))
+    assert(s02_git_run(root_g, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", lib_g, "libs/lib"]))
+    assert(s02_git_run(root_g, ["commit", "-q", "-m", "add submodule"]))
+    assert(s02_make_git_repo("$root_g/embedded", "inner"))
+    assert(s02_make_git_repo("$root_g/embedded/deep", "deep"))
+    assert(s02_git_run(root_g, ["add", "embedded"]))
+    assert(s02_make_git_repo("$root_g/vendor/pkg", "dep"))
+    assert(s02_git_run(root_g, ["add", "vendor/pkg"]))
+    assert(s02_make_git_repo("$root_g/benchmark/repos/ref", "ref"))
+    assert(s02_git_run(root_g, ["add", "benchmark/repos/ref"]))
+    p_write("$root_g/.gitignore", "benchmark/repos/\n")
+    assert(s02_git_run(root_g, ["add", ".gitignore"]))
+    assert(s02_git_run(root_g, ["commit", "-q", "-m", "add gitlinks and gitignore"]))
+    // Untracked nested non-submodule repo with its own .gitignore (#193)
+    assert(s02_make_git_repo("$root_g/sub_repo", "real"))
+    p_write("$root_g/sub_repo/.gitignore", "generated.ts\n")
+    p_write("$root_g/sub_repo/generated.ts", "export const generated = 1;\n")
+
+    let (w_git, _) = walk_repo_files_checked(root_g, load_project_config(root_g))
+    let g_app = false; let g_sub = false; let g_emb = false; let g_deep = false
+    let g_vend = false; let g_bench = false; let g_nreal = false; let g_ngen = false
+    for i in 0..w_git.len() {
+        let p = w_git[i]
+        if p == "app.ts" { g_app = true }
+        if p == "libs/lib/lib.ts" { g_sub = true }
+        if p == "embedded/inner.ts" { g_emb = true }
+        if p == "embedded/deep/deep.ts" { g_deep = true }
+        if p == "vendor/pkg/dep.ts" { g_vend = true }
+        if p == "benchmark/repos/ref/ref.ts" { g_bench = true }
+        if p == "sub_repo/real.ts" { g_nreal = true }
+        if p == "sub_repo/generated.ts" { g_ngen = true }
+    }
+    assert(g_app && g_sub && g_emb && g_deep && !g_vend && !g_bench && g_nreal && !g_ngen)
+
+    // Opt gitignored gitlink back in via spannercg.json `includeIgnored` (#1065)
+    p_write("$root_g/spannercg.json", "{\"includeIgnored\":[\"benchmark/repos/\"]}")
+    let (w_optin, _) = walk_repo_files_checked(root_g, load_project_config(root_g))
+    p_rm_rf(tmp_g)
+    let g_bench_in = false
+    for i in 0..w_optin.len() {
+        if w_optin[i] == "benchmark/repos/ref/ref.ts" { g_bench_in = true }
+    }
+    assert(g_bench_in)
+    }
+}
+
+test "port/s02: extraction/Scala, Vue SFC, Astro SFC, Instantiates and Decorates" {
+    // Scala
+    assert(detect_language("Main.scala") == "scala" && detect_language("script.sc") == "scala")
+    assert(is_indexable_language("scala"))
+    let ex_sc = s02_extract("UserService.scala", "import scala.collection.mutable.ListBuffer\nimport scala.concurrent.Future\n\nval MaxConnections: Int = 100\nvar retries: Int = 3\ntype UserId = String\n\ntrait Repository[A] {\n  def findById(id: String): Option[A]\n}\n\nobject DatabaseConfig {\n  val url = \"jdbc:postgresql://localhost/mydb\"\n}\n\nclass UserService(private val repo: UserRepository) extends BaseService {\n  private val secret: String = \"abc\"\n  var count: Int = 0\n  val timeout: Int = 30\n  private def helper(): Unit = {}\n  protected def helperMethod(): Unit = {}\n  def greet(name: String): String = s\"Hello, $${name}!\"\n}\n\ndef factorial(n: Int): Int = if (n <= 1) 1 else n * factorial(n - 1)\n\nenum Direction:\n  case North\n  case South\n  case East\n  case West\n")
+    assert(s02_has_node(ex_sc, "class", "UserService"))
+    assert(s02_has_node(ex_sc, "class", "DatabaseConfig"))
+    assert(s02_has_node(ex_sc, "trait", "Repository"))
+    assert(s02_has_node(ex_sc, "method", "greet"))
+    let .Some(sc_gr) = s02_find_node(ex_sc, "method", "greet") else { assert(false); return }
+    assert(sc_gr.signature.contains("name: String") && sc_gr.signature.contains("String"))
+    assert(sc_gr.visibility == "public")
+    assert(s02_has_node(ex_sc, "function", "factorial"))
+    assert(s02_has_node(ex_sc, "field", "timeout") && s02_has_node(ex_sc, "field", "count"))
+    assert(s02_has_node(ex_sc, "constant", "MaxConnections"))
+    assert(s02_has_node(ex_sc, "variable", "retries"))
+    assert(s02_has_node(ex_sc, "type_alias", "UserId"))
+    assert(s02_has_node(ex_sc, "enum", "Direction"))
+    assert(s02_count_nodes(ex_sc, "enum_member", "") >= 4u64)
+    assert(s02_count_import_nodes(ex_sc) >= 2u64)
+    let .Some(sc_sec) = s02_find_node_any(ex_sc, "secret") else { assert(false); return }
+    assert(sc_sec.visibility == "private")
+    let .Some(sc_prot) = s02_find_node_any(ex_sc, "helperMethod") else { assert(false); return }
+    assert(sc_prot.visibility == "protected")
+    assert(s02_has_ref(ex_sc, "BaseService", 4u8))
+    assert(s02_has_ref(ex_sc, "factorial", 1u8))
+
+    // Vue SFC
+    assert(detect_language("App.vue") == "vue" && is_indexable_language("vue"))
+    let ex_v1 = s02_extract("Counter.vue", "<template>\n  <div>{{ count }}</div>\n</template>\n\n<script setup lang=\"ts\">\nimport { ref } from 'vue';\nconst count = ref(0);\nfunction increment(): void {\n  count.value++;\n}\n</script>\n")
+    let .Some(vc) = s02_find_node(ex_v1, "component", "Counter") else { assert(false); return }
+    assert(vc.language == "vue" && vc.is_exported)
+    let .Some(vi) = s02_find_node(ex_v1, "function", "increment") else { assert(false); return }
+    assert(vi.language == "vue")
+    assert(s02_has_local_contains(ex_v1, "component", "Counter", "function", "increment"))
+
+    let ex_v2 = s02_extract("Issue425Setup.vue", "<template><div>{{ token }}</div></template>\n<script setup lang=\"ts\">\nimport { getTokenMp } from './api/upload';\nconst token = getTokenMp();\n</script>\n")
+    assert(s02_has_ref(ex_v2, "getTokenMp", 1u8))
+
+    let ex_v3 = s02_extract("Issue425Options.vue", "<template><button @click=\"save\">Save</button></template>\n<script>\nimport { getTokenMp } from './api/upload';\nexport default {\n  methods: {\n    save() { return getTokenMp(); }\n  },\n  setup() { return getTokenMp(); }\n}\n</script>\n")
+    assert(s02_count_ref(ex_v3, "getTokenMp", 1u8) == 2u64)
+
+    let ex_v4 = s02_extract("Host.vue", "<template>\n  <div class=\"wrap\">\n    <UserCard :user=\"u\" />\n    <my-button>Click</my-button>\n    <Transition><span>x</span></Transition>\n  </div>\n</template>\n<script setup lang=\"ts\">\nimport UserCard from './UserCard.vue';\nimport MyButton from './MyButton.vue';\n</script>\n")
+    assert(s02_has_ref(ex_v4, "UserCard", 6u8))
+    assert(s02_has_ref(ex_v4, "MyButton", 6u8))
+    assert(!s02_has_ref(ex_v4, "Transition", 6u8))
+    assert(!s02_has_ref(ex_v4, "Div", 6u8) && !s02_has_ref(ex_v4, "Span", 6u8))
+
+    let ex_v5 = s02_extract("DualScript.vue", "<template><div>{{ msg }}</div></template>\n<script>\nexport default { name: 'DualScript' }\n</script>\n<script setup>\nconst msg = 'hello';\nfunction greet() { return msg; }\n</script>\n")
+    assert(s02_has_node(ex_v5, "component", "DualScript") && s02_has_node(ex_v5, "function", "greet"))
+
+    let ex_v6 = s02_extract("Static.vue", "<template>\n  <div>Static content</div>\n</template>\n")
+    assert(s02_has_node(ex_v6, "component", "Static"))
+
+    // Astro SFC (#768 + template expressions + PascalCase + guards + <script> + unclosed fence)
+    assert(detect_language("src/pages/index.astro") == "astro" && is_indexable_language("astro"))
+    let ex_a1 = s02_extract("navs.astro", "---\nimport { formatDate } from '../utils/format';\n\nfunction getIconNode(name: string): string {\n  return name;\n}\n\nconst { title } = Astro.props;\n---\n<span>{title}</span>\n")
+    let .Some(afn) = s02_find_node(ex_a1, "function", "getIconNode") else { assert(false); return }
+    assert(afn.language == "astro" && afn.start_line == 4u32)
+
+    let ex_a2 = s02_extract("[slug].astro", "---\nexport async function getStaticPaths() {\n  return [];\n}\n---\n<p>hi</p>\n")
+    let .Some(agsp) = s02_find_node(ex_a2, "function", "getStaticPaths") else { assert(false); return }
+    assert(agsp.is_exported)
+
+    let ex_a3 = s02_extract("Stamp.astro", "---\nimport { formatDate } from '../utils/format';\nconst date = new Date();\n---\n<time>{formatDate(date)}</time>\n")
+    assert(s02_has_ref(ex_a3, "formatDate", 1u8))
+
+    let ex_a4 = s02_extract("List.astro", "---\nconst posts = [];\n---\n<ul>\n  {posts.map((post) => (\n    <li>{render(post)}</li>\n  ))}\n</ul>\n")
+    assert(s02_has_ref(ex_a4, "posts.map", 1u8) && s02_has_ref(ex_a4, "render", 1u8))
+
+    let ex_a5 = s02_extract("index.astro", "---\nimport Layout from '../layouts/Layout.astro';\nimport PostCard from '../components/PostCard.astro';\n---\n<Layout title=\"Home\">\n  <PostCard />\n  <Fragment slot=\"head\" />\n  <div class=\"plain-html\" />\n</Layout>\n")
+    assert(s02_has_ref(ex_a5, "Layout", 6u8) && s02_has_ref(ex_a5, "PostCard", 6u8))
+    assert(!s02_has_ref(ex_a5, "Fragment", 6u8) && !s02_has_ref(ex_a5, "div", 6u8))
+
+    let ex_a6 = s02_extract("Guard.astro", "---\n// <FakeComponent /> inside frontmatter comment\nconst x = { y: maybeCall(1) };\n---\n<div>real</div>\n<script>\nfunction trackView(page: string) { console.log(page); }\n</script>\n<style>.a { color: red; }</style>\n")
+    assert(!s02_has_ref(ex_a6, "FakeComponent", 6u8))
+    assert(s02_count_ref(ex_a6, "maybeCall", 1u8) <= 1u64)
+    let .Some(atv) = s02_find_node(ex_a6, "function", "trackView") else { assert(false); return }
+    assert(atv.start_line == 7u32 && atv.language == "astro")
+
+    let ex_a7 = s02_extract("Broken.astro", "---\nconst broken = true;\n<div>never closed</div>\n")
+    assert(s02_has_node(ex_a7, "component", "Broken"))
+    assert(!s02_has_node_any_kind(ex_a7, "broken"))
+
+    // Instantiates + Decorates
+    let ex_id = s02_extract("app.ts", "class Foo {}\nclass Container<T> { constructor(_: T) {} }\nconst ns = { Baz: class {} };\nfunction go() {\n  const a = new Foo();\n  const b = new Container<string>('x');\n  const c = new ns.Baz();\n  return [a, b, c];\n}\nfunction A(cls: any) { return cls; }\nfunction B(cls: any) { return cls; }\nfunction Get(p: string) { return (t: any, k: string) => t; }\n@A\nclass First {}\n@B\nclass Second {\n  @Get('/x') method() { return 1; }\n}\n")
+    assert(s02_has_ref(ex_id, "Foo", 9u8))
+    assert(s02_has_ref(ex_id, "Container", 9u8))
+    assert(s02_has_ref(ex_id, "Baz", 9u8))
+    assert(s02_has_ref_from(ex_id, "class", "First", "A", 11u8))
+    assert(s02_has_ref_from(ex_id, "class", "Second", "B", 11u8))
+    assert(!s02_has_ref_from(ex_id, "class", "Second", "A", 11u8))
+    assert(s02_has_ref_from(ex_id, "method", "method", "Get", 11u8))
+}
+
+test "port/s02: extraction/Lua, Luau, Objective-C, Solidity, and issue regressions (#528/#583/#366/#556)" {
+    // Lua
+    assert(detect_language("init.lua") == "lua" && is_indexable_language("lua"))
+    let ex_lua = s02_extract("init.lua", "local socket = require(\"socket\")\nlocal http = require \"resty.http\"\nrequire(\"side.effect\")\nlocal M = {}\nlocal count = 0\nfunction configure(opts) return opts end\nlocal function helper(x) return x * 2 end\nlocal function run(y) return helper(y) end\nfunction M.connect(host, port) return host end\nfunction M:send(data) return self end\n")
+    let .Some(lcfg) = s02_find_node(ex_lua, "function", "configure") else { assert(false); return }
+    assert(lcfg.language == "lua" && lcfg.signature.contains("(opts)"))
+    assert(s02_has_node(ex_lua, "function", "helper"))
+    assert(s02_has_qname(ex_lua, "method", "M::connect"))
+    assert(s02_has_qname(ex_lua, "method", "M::send"))
+    assert(s02_has_node(ex_lua, "variable", "M") && s02_has_node(ex_lua, "variable", "count"))
+    assert(s02_find_import_node(ex_lua, "socket") is .Some(_))
+    assert(s02_find_import_node(ex_lua, "resty.http") is .Some(_))
+    assert(s02_find_import_node(ex_lua, "side.effect") is .Some(_))
+    assert(s02_has_ref(ex_lua, "socket", 2u8))
+    assert(s02_has_ref(ex_lua, "helper", 1u8))
+    // 8 sequential parses stability guard
+    let last_ok = false
+    for i in 0..8u64 {
+        let ex_seq = s02_extract("f_$i.lua", "local m = require(\"module.$i\")\nreturn m\n")
+        if i == 7u64 && (s02_find_import_node(ex_seq, "module.7") is .Some(_)) { last_ok = true }
+    }
+    assert(last_ok)
+
+    // Luau
+    assert(detect_language("init.luau") == "luau" && is_indexable_language("luau"))
+    let ex_luau = s02_extract("client.luau", "local http = require(\"http\")\nlocal Signal = require(script.Parent.Signal)\nlocal count = 0\nexport type Vector = { x: number, y: number }\ntype Handler = (msg: string) -> boolean\nfunction configure(opts: { debug: boolean }): boolean\n\treturn opts.debug\nend\nfunction Client:fetch(path: string): Response\n\treturn path\nend\n")
+    let .Some(lv) = s02_find_node(ex_luau, "type_alias", "Vector") else { assert(false); return }
+    assert(lv.is_exported)
+    let .Some(lh) = s02_find_node(ex_luau, "type_alias", "Handler") else { assert(false); return }
+    assert(!lh.is_exported)
+    assert(s02_has_qname(ex_luau, "method", "Client::fetch"))
+    assert(s02_find_import_node(ex_luau, "http") is .Some(_))
+    assert(s02_find_import_node(ex_luau, "Signal") is .Some(_))
+    assert(s02_has_node(ex_luau, "variable", "count"))
+
+    // Objective-C
+    let objc_src = "#import <Foundation/Foundation.h>\n#import \"MyClass.h\"\n\n@interface MyClass : NSObject <NSCopying>\n@property (nonatomic, copy) NSString *name;\n- (void)greet;\n- (void)doThing:(id)x with:(id)y;\n+ (instancetype)shared;\n@end\n\n@implementation MyClass\n- (void)greet {\n    NSLog(@\"Hello\");\n    [self doWork];\n}\n- (void)doThing:(id)x with:(id)y {\n    [self notify:x];\n}\n+ (instancetype)shared {\n    return [[MyClass alloc] init];\n}\n@end\n\nvoid helperFunction(int count) {\n    MyClass *obj = [MyClass shared];\n    [obj greet];\n}\n"
+    let ex_oc = s02_extract("App.m", objc_src)
+    assert(s02_count_nodes(ex_oc, "class", "MyClass") == 1u64)
+    assert(s02_has_node(ex_oc, "method", "doThing:with:"))
+    assert(s02_has_node(ex_oc, "method", "greet"))
+    let .Some(sh_m) = s02_find_node(ex_oc, "method", "shared") else { assert(false); return }
+    assert(sh_m.is_static)
+    assert(s02_has_node(ex_oc, "property", "name"))
+    assert(s02_has_node(ex_oc, "function", "helperFunction"))
+    assert(s02_find_import_node(ex_oc, "Foundation/Foundation.h") is .Some(_))
+    assert(s02_find_import_node(ex_oc, "MyClass.h") is .Some(_))
+    assert(s02_has_ref(ex_oc, "NSObject", 4u8))
+    assert(s02_has_ref(ex_oc, "NSCopying", 5u8))
+    assert(s02_has_ref(ex_oc, "NSLog", 1u8) && s02_has_ref(ex_oc, "doWork", 1u8))
+    assert(s02_has_ref(ex_oc, "MyClass.shared", 1u8) && s02_has_ref(ex_oc, "obj.greet", 1u8))
+
+    // Multi-keyword Objective-C selectors
+    let ex_oc2 = s02_extract("Caller.m", "@implementation Caller\n- (void)demo {\n    NSMutableDictionary *d = [NSMutableDictionary new];\n    [d setObject:@\"v\" forKey:@\"k\"];\n    [d setObject:@\"v2\" forKey:@\"k2\" withRetry:@YES];\n    [self touchesBegan:nil withEvent:nil];\n}\n@end\n")
+    assert(s02_has_ref(ex_oc2, "d.setObject:forKey:", 1u8))
+    assert(s02_has_ref(ex_oc2, "d.setObject:forKey:withRetry:", 1u8))
+    assert(s02_has_ref(ex_oc2, "touchesBegan:withEvent:", 1u8))
+
+    // Pure C header with @end in comment stays `c`; @protocol DataSource -> protocol
+    assert(detect_language_with_content("stdio.h", "/* @end of file */\n#ifndef STDIO_H\nvoid printf(const char *);\n#endif\n") == "c")
+    let ex_proto = s02_extract("DataSource.h", "@protocol DataSource <NSObject>\n- (NSInteger)numberOfItems;\n@end\n")
+    assert(s02_has_node(ex_proto, "protocol", "DataSource") || s02_has_node(ex_proto, "interface", "DataSource"))
+
+    // Solidity
+    assert(detect_language("contracts/Vault.sol") == "solidity" && is_indexable_language("solidity"))
+    let sol_src = "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\n\nimport {IERC20} from \"@openzeppelin/contracts/token/ERC20/IERC20.sol\";\n\ninterface IVault {\n    function deposit(uint256 amount) external returns (bool);\n    event Deposited(address indexed user, uint256 amount);\n}\n\nlibrary SafeMath {\n    function add(uint256 a, uint256 b) internal pure returns (uint256) {\n        return a + b;\n    }\n}\n\ncontract Vault is IVault {\n    using SafeMath for uint256;\n    enum Status { Active, Frozen, Closed }\n    struct UserInfo { uint256 balance; uint256 lastDeposit; }\n    IERC20 public immutable token;\n    mapping(address => UserInfo) public users;\n    address public owner;\n    event Withdrawn(address indexed user, uint256 amount);\n    error NotOwner();\n    modifier onlyOwner() {\n        if (msg.sender != owner) revert NotOwner();\n        _;\n    }\n    constructor(address _token) {\n        token = IERC20(_token);\n        owner = msg.sender;\n    }\n    function deposit(uint256 amount) external override returns (bool) {\n        users[msg.sender].balance = users[msg.sender].balance.add(amount);\n        emit Deposited(msg.sender, amount);\n        return true;\n    }\n    function withdraw(uint256 amount) external onlyOwner {\n        emit Withdrawn(msg.sender, amount);\n    }\n}\n"
+    let ex_sol = s02_extract("Vault.sol", sol_src)
+    assert(s02_has_node(ex_sol, "interface", "IVault"))
+    assert(s02_has_node(ex_sol, "class", "Vault") && s02_has_node(ex_sol, "class", "SafeMath"))
+    assert(s02_has_ref_from(ex_sol, "class", "Vault", "IVault", 4u8))
+    assert(s02_has_node(ex_sol, "method", "deposit") && s02_has_node(ex_sol, "method", "withdraw"))
+    assert(s02_has_node(ex_sol, "method", "add") && s02_has_node(ex_sol, "method", "onlyOwner") && s02_has_node(ex_sol, "method", "constructor"))
+    let .Some(s_add) = s02_find_node(ex_sol, "method", "add") else { assert(false); return }
+    assert(s_add.signature.contains("uint256 a") && s_add.signature.contains("internal") && s_add.signature.contains("pure"))
+    assert(s02_has_node(ex_sol, "struct", "UserInfo") && s02_has_node(ex_sol, "enum", "Status"))
+    assert(s02_has_node(ex_sol, "enum_member", "Active") && s02_has_node(ex_sol, "enum_member", "Frozen") && s02_has_node(ex_sol, "enum_member", "Closed"))
+    assert(s02_has_node(ex_sol, "field", "token") && s02_has_node(ex_sol, "field", "users") && s02_has_node(ex_sol, "field", "owner"))
+    assert(s02_has_node(ex_sol, "field", "balance") && s02_has_node(ex_sol, "field", "Deposited") && s02_has_node(ex_sol, "field", "NotOwner"))
+    assert(s02_find_import_node(ex_sol, "@openzeppelin/contracts/token/ERC20/IERC20.sol") is .Some(_))
+    assert(s02_has_ref(ex_sol, "Deposited", 1u8) && s02_has_ref(ex_sol, "NotOwner", 1u8))
+    assert(s02_has_ref(ex_sol, "add", 1u8) || s02_has_ref(ex_sol, "balance.add", 1u8))
+    assert(s02_has_ref_from(ex_sol, "method", "withdraw", "onlyOwner", 1u8))
+
+    let ex_sol_c = s02_extract("consts.sol", "pragma solidity ^0.8.20;\nuint256 constant FILE_CONST = 42;\n")
+    assert(s02_has_node(ex_sol_c, "constant", "FILE_CONST"))
+
+    let ex_sol_ctor = s02_extract("MyToken.sol", "pragma solidity ^0.8.20;\ncontract MyToken is ERC20, Ownable {\n    constructor(address o) ERC20(\"Tok\", \"TOK\") Ownable(o) {}\n    function grab(bytes32 r) external onlyRole(ADMIN_ROLE) returns (uint256) { return 1; }\n}\n")
+    assert(s02_has_ref(ex_sol_ctor, "ERC20", 1u8) && s02_has_ref(ex_sol_ctor, "Ownable", 1u8) && s02_has_ref(ex_sol_ctor, "onlyRole", 1u8))
+
+    // Issue regressions: #528 AMD wrapper, #583 Go generic receivers, #366/.mts/.cts + #556/.xsjs/.xsjslib
+    let ex_amd = s02_extract("amd-module.js", "define(['dep'], function (dep) {\n  function innerHelper(x) { return x + 1; }\n  function compute(y) { return innerHelper(y); }\n  return { compute: compute };\n});\n")
+    assert(s02_has_node(ex_amd, "function", "innerHelper") && s02_has_node(ex_amd, "function", "compute"))
+
+    let ex_go_gen = s02_extract("stack.go", "package main\n\ntype Stack[T any] struct { items []T }\n\nfunc (s *Stack[T]) Push(v T) { s.items = append(s.items, v) }\nfunc (s Stack[T]) Len() int { return len(s.items) }\n")
+    assert(s02_has_qname(ex_go_gen, "method", "Stack::Push"))
+    assert(s02_has_qname(ex_go_gen, "method", "Stack::Len"))
+
+    assert(detect_language("mod.mts") == "typescript" && detect_language("mod.cts") == "typescript")
+    assert(detect_language("service.xsjs") == "javascript" && detect_language("lib.xsjslib") == "javascript")
+    assert(s02_has_node(s02_extract("mod.mts", "export function hello(): number { return 1; }"), "function", "hello"))
+    assert(s02_has_node(s02_extract("service.xsjs", "function handleRequest() { return 1; }"), "function", "handleRequest"))
+}
+
+test "port/s02: extraction/blast-radius recall (TS/Python imports, Go composite/closure/ptr/interface, C# records, Rust recall, Java @interface, Swift @propertyWrapper)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. TS import/re-export bindings + value-only + namespace value-member linking
+    let ex_ts_b = s02_extract("bar.ts", "import { widget, helper as h } from './foo';\nimport Thing from './thing';\nimport * as NS from './ns';\nexport const registry = [widget];\n")
+    assert(s02_has_ref(ex_ts_b, "widget", 2u8) && s02_has_ref(ex_ts_b, "h", 2u8) && s02_has_ref(ex_ts_b, "Thing", 2u8) && s02_has_ref(ex_ts_b, "NS", 2u8))
+    let ex_ts_re = s02_extract("barrel.ts", "export { alpha, beta as b } from './source';")
+    assert(s02_has_ref(ex_ts_re, "alpha", 2u8) && s02_has_ref(ex_ts_re, "beta", 2u8))
+
+    let tmp_ts = p_mk_tmp("s02_ts_rec")
+    p_mkdir_p("$tmp_ts/src")
+    p_write("$tmp_ts/src/foo.ts", "export const widget = { n: 1 };\nexport const SOME_CONST = 42;\nexport function helper(): void {}\n")
+    p_write("$tmp_ts/src/bar.ts", "import { widget } from './foo';\nexport { helper } from './foo';\nexport const registry = [widget];\n")
+    p_write("$tmp_ts/src/ns_use.ts", "import * as foo from './foo';\nexport const x = foo.SOME_CONST;\n")
+    let ig_ts_opt = s02_index_and_build(tmp_ts)
+    p_rm_rf(tmp_ts)
+    let .Some(ig_ts) = ig_ts_opt else { assert(false); return }
+    assert(s02_ig_file_dependents_has(ig_ts, "src/foo.ts", "src/bar.ts"))
+    assert(s02_ig_file_dependents_has(ig_ts, "src/foo.ts", "src/ns_use.ts"))
+
+    // 2. Python import dependency linking (value-only, `from . import submodule`, re-export backstop)
+    let ex_py_b = s02_extract("mod.py", "from foo import helper, widget\nfrom foo import Thing as T\nfrom . import sibling\nfrom bar import *\n")
+    assert(s02_has_ref(ex_py_b, "helper", 2u8) && s02_has_ref(ex_py_b, "widget", 2u8) && s02_has_ref(ex_py_b, "T", 2u8) && s02_has_ref(ex_py_b, "sibling", 2u8))
+    assert(!s02_has_ref(ex_py_b, "*", 2u8))
+
+    let tmp_py = p_mk_tmp("s02_py_rec")
+    p_mkdir_p("$tmp_py/pkg")
+    p_write("$tmp_py/pkg/__init__.py", "")
+    p_write("$tmp_py/pkg/foo.py", "widget = {\"n\": 1}\ndef helper():\n    return 1\n")
+    p_write("$tmp_py/pkg/bar.py", "from foo import widget, helper\nregistry = [widget]\n")
+    p_write("$tmp_py/pkg/certs.py", "from external_ca import where\n")
+    p_write("$tmp_py/pkg/utils.py", "from . import certs\nCA = certs.where()\n")
+    let ig_py_opt = s02_index_and_build(tmp_py)
+    p_rm_rf(tmp_py)
+    let .Some(ig_py) = ig_py_opt else { assert(false); return }
+    assert(s02_ig_file_dependents_has(ig_py, "pkg/foo.py", "pkg/bar.py"))
+    assert(s02_ig_file_dependents_has(ig_py, "pkg/certs.py", "pkg/utils.py"))
+
+    // 3. Go cross-package composite literals, var registry, cobra RunE closure (#693), `(*Wrapped)(x)`, implicit interface (#584)
+    let tmp_go = p_mk_tmp("s02_go_rec")
+    p_mkdir_p("$tmp_go/render")
+    p_mkdir_p("$tmp_go/codec")
+    p_write("$tmp_go/go.mod", "module example.com/proj\n\ngo 1.21\n")
+    p_write("$tmp_go/render/xml.go", "package render\n\ntype XML struct { Data any }\nfunc (XML) Render() {}\n")
+    p_write("$tmp_go/app.go", "package main\n\nimport \"example.com/proj/render\"\n\nfunc handle() any { return render.XML{} }\n")
+    p_write("$tmp_go/reg.go", "package main\n\nimport \"example.com/proj/render\"\n\ntype R interface { Render() }\n\nvar registry = map[string]R{ \"xml\": render.XML{} }\n")
+    p_write("$tmp_go/factory.go", "package main\n\nfunc Wire() error { return nil }\n")
+    p_write("$tmp_go/root.go", "package main\n\ntype Cmd struct{ RunE func() error }\n\nvar rootCmd = &Cmd{\n\tRunE: func() error { return Wire() },\n}\n")
+    p_write("$tmp_go/types.go", "package main\n\ntype Wrapped struct { N int }\n")
+    p_write("$tmp_go/use.go", "package main\n\nfunc run(x *int) { _ = (*Wrapped)(x) }\n")
+    p_write("$tmp_go/codec/api.go", "package codec\n\ntype Core interface {\n\tMarshal(v any) ([]byte, error)\n}\n\nvar API Core\n")
+    p_write("$tmp_go/codec/json.go", "package codec\n\ntype jsonApi struct{}\n\nfunc (j jsonApi) Marshal(v any) ([]byte, error) { return nil, nil }\n\nfunc init() { API = jsonApi{} }\n")
+    let ig_go_opt = s02_index_and_build(tmp_go)
+    p_rm_rf(tmp_go)
+    let .Some(ig_go) = ig_go_opt else { assert(false); return }
+    assert(s02_ig_file_dependents_has(ig_go, "render/xml.go", "app.go"))
+    assert(s02_ig_file_dependents_has(ig_go, "render/xml.go", "reg.go"))
+    assert(s02_ig_has_edge_by_names(ig_go, "rootCmd", "Wire", "factory.go", 1u8))
+    assert(s02_ig_file_dependents_has(ig_go, "types.go", "use.go"))
+    assert(s02_ig_file_dependents_has(ig_go, "codec/json.go", "codec/api.go"))
+
+    // 4. C# records (#237) + Rust struct literal/trait/pub use/disambig + Java @interface + Swift @propertyWrapper
+    let tmp_multi = p_mk_tmp("s02_multi_rec")
+    p_mkdir_p("$tmp_multi/cs")
+    p_mkdir_p("$tmp_multi/rs/src/api")
+    p_mkdir_p("$tmp_multi/jv/p")
+    p_mkdir_p("$tmp_multi/sw/Sources/M")
+    p_write("$tmp_multi/cs/types.cs", "namespace P;\npublic record Box(int N);\npublic record struct Pt(int X);\n")
+    p_write("$tmp_multi/cs/use.cs", "using System.Collections.Generic;\nnamespace P;\npublic class User {\n    public IEnumerable<Box> Boxes { get; }\n    public Box Make() => new Box(1);\n}\n")
+    p_write("$tmp_multi/rs/Cargo.toml", "[package]\nname = \"proj\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    p_write("$tmp_multi/rs/src/lib.rs", "pub mod types;\npub mod consumer;\npub mod api;\npub mod fast;\npub mod slow;\npub mod hub;\n")
+    p_write("$tmp_multi/rs/src/types.rs", "pub struct Widget { pub n: i32 }\npub trait Render { fn render(&self) -> i32; }\n")
+    p_write("$tmp_multi/rs/src/consumer.rs", "use crate::types::{Widget, Render};\npub fn build() -> Widget { Widget { n: 1 } }\npub struct Mine { pub x: i32 }\nimpl Render for Mine { fn render(&self) -> i32 { self.x } }\n")
+    p_write("$tmp_multi/rs/src/api/mod.rs", "mod widget;\npub use self::widget::ApiWidget;\n")
+    p_write("$tmp_multi/rs/src/api/widget.rs", "pub struct ApiWidget { pub n: i32 }\n")
+    p_write("$tmp_multi/rs/src/fast.rs", "pub fn read() -> i32 { 1 }\n")
+    p_write("$tmp_multi/rs/src/slow.rs", "pub fn read() -> i32 { 2 }\n")
+    p_write("$tmp_multi/rs/src/hub.rs", "pub use crate::fast::read;\n")
+    p_write("$tmp_multi/jv/p/MyAnno.java", "package p;\npublic @interface MyAnno { String value() default \"\"; }\n")
+    p_write("$tmp_multi/jv/p/User.java", "package p;\n@MyAnno(\"c\")\npublic class User {\n  @MyAnno(\"f\") int field;\n  @MyAnno(\"m\") void go() {}\n}\n")
+    p_write("$tmp_multi/sw/Sources/M/Wrap.swift", "@propertyWrapper\npublic struct Argument<T> { public var wrappedValue: T }\n")
+    p_write("$tmp_multi/sw/Sources/M/Cmd.swift", "public struct MyCommand {\n  @Argument var name: String\n  @Argument var count: Int\n}\n")
+    let ig_m_opt = s02_index_and_build(tmp_multi)
+    p_rm_rf(tmp_multi)
+    let .Some(ig_m) = ig_m_opt else { assert(false); return }
+    assert(s02_ig_file_dependents_has(ig_m, "cs/types.cs", "cs/use.cs"))
+    assert(s02_ig_file_dependents_has(ig_m, "rs/src/types.rs", "rs/src/consumer.rs"))
+    assert(s02_ig_file_dependents_has(ig_m, "rs/src/api/widget.rs", "rs/src/api/mod.rs"))
+    assert(s02_ig_file_dependents_has(ig_m, "rs/src/fast.rs", "rs/src/hub.rs"))
+    assert(!s02_ig_file_dependents_has(ig_m, "rs/src/slow.rs", "rs/src/hub.rs"))
+    assert(s02_ig_file_dependents_has(ig_m, "jv/p/MyAnno.java", "jv/p/User.java"))
+    assert(s02_ig_file_dependents_has(ig_m, "sw/Sources/M/Wrap.swift", "sw/Sources/M/Cmd.swift"))
+    }
+}
+
+test "port/s02: extraction/R, CFML, COBOL, VB.NET" {
+    // R
+    assert(detect_language("analysis.R") == "r" && detect_language("scripts/clean.r") == "r" && is_indexable_language("r"))
+    let ex_r = s02_extract("analysis.R", "library(dplyr)\nrequire(stats)\nrequireNamespace(\"jsonlite\")\nsource(\"helpers.R\")\nALPHA <- 0.05\nmax_iter = 100\ncompute_stats(df) -> stats_result\nclean_data <- function(df, threshold = 0.5) {\n  local_var <- 1\n  helper <- function(d) scale(d)\n  helper(df)\n}\nnormalize = function(v) (v - mean(v)) / sd(v)\ndouble_it <- \\(x) x * 2\nprep <- function(d) scale(d)\nfit_model <- function(data) { lm(y ~ x, data = prep(data)) }\nsetClass(\"Patient\", representation(id = \"character\"))\nAccount <- setRefClass(\"Account\", fields = list(balance = \"numeric\"), methods = list(deposit = function(x) { balance <<- balance + x }))\nStack <- R6Class(\"Stack\", public = list(push = function(v) invisible(v)))\nsetGeneric(\"describe\", function(obj) standardGeneric(\"describe\"))\nsetMethod(\"describe\", \"Patient\", function(obj) paste(obj@id))\nGeomPoint <- ggproto(\"GeomPoint\", Geom, required_aes = c(\"x\", \"y\"), draw_panel = function(data, panel_params, coord) { coords <- coord$$transform(data, panel_params); grid::pointsGrob(coords$$x, coords$$y) })\n")
+    assert(s02_has_node(ex_r, "function", "clean_data") && s02_has_node(ex_r, "function", "normalize") && s02_has_node(ex_r, "function", "double_it") && s02_has_node(ex_r, "function", "helper"))
+    assert(s02_has_ref_from(ex_r, "function", "fit_model", "prep", 1u8))
+    assert(s02_find_import_node(ex_r, "dplyr") is .Some(_) && s02_find_import_node(ex_r, "stats") is .Some(_) && s02_find_import_node(ex_r, "jsonlite") is .Some(_) && s02_find_import_node(ex_r, "helpers.R") is .Some(_))
+    assert(!s02_has_ref(ex_r, "library", 1u8) && !s02_has_ref(ex_r, "source", 1u8))
+    assert(s02_has_node(ex_r, "constant", "ALPHA") && s02_has_node(ex_r, "variable", "max_iter") && s02_has_node(ex_r, "variable", "stats_result"))
+    assert(!s02_has_node_any_kind(ex_r, "local_var"))
+    assert(s02_has_node(ex_r, "class", "Patient") && s02_has_node(ex_r, "class", "Account") && s02_has_node(ex_r, "class", "Stack") && s02_has_node(ex_r, "class", "GeomPoint"))
+    assert(s02_has_node(ex_r, "method", "deposit") && s02_has_node(ex_r, "method", "push") && s02_has_node(ex_r, "method", "draw_panel"))
+    assert(!s02_has_node(ex_r, "variable", "Account") && !s02_has_node(ex_r, "variable", "GeomPoint"))
+    assert(s02_has_ref_from(ex_r, "class", "GeomPoint", "Geom", 4u8))
+
+    // CFML
+    assert(detect_language("Service.cfc") == "cfml" && detect_language("index.cfm") == "cfml" && detect_language("Helper.cfs") == "cfscript")
+    let ex_cf1 = s02_extract("SampleService.cfc", "component extends=\"BaseService\" implements=\"IService\" {\n    property name=\"name\" type=\"string\";\n    function init(required string name) { variables.name = arguments.name; return this; }\n    public string function getName() { return variables.name; }\n    private void function logSomething(required string msg) { writeLog(text=msg); }\n}\n")
+    assert(s02_has_node(ex_cf1, "class", "SampleService"))
+    assert(s02_has_node(ex_cf1, "method", "init") && s02_has_node(ex_cf1, "method", "getName") && s02_has_node(ex_cf1, "method", "logSomething"))
+    let .Some(cf_log) = s02_find_node(ex_cf1, "method", "logSomething") else { assert(false); return }
+    assert(cf_log.visibility == "private")
+    assert(s02_has_local_contains(ex_cf1, "class", "SampleService", "method", "logSomething"))
+    assert(s02_has_ref_from(ex_cf1, "class", "SampleService", "BaseService", 4u8))
+    assert(s02_has_ref_from(ex_cf1, "class", "SampleService", "IService", 5u8))
+
+    let ex_cfs = s02_extract("Includes.cfs", "import com.foo.Bar;\nimport foo.cfm;\n")
+    assert(s02_find_import_node(ex_cfs, "com.foo.Bar") is .Some(_) && s02_find_import_node(ex_cfs, "foo.cfm") is .Some(_))
+
+    let ex_cft = s02_extract("TagStyle.cfc", "<cfcomponent extends=\"Base\" implements=\"IFoo,IBar\" output=\"false\">\n\t<cffunction name=\"getName\" access=\"public\" returntype=\"string\">\n\t\t<cfreturn this.name>\n\t</cffunction>\n\t<cffunction name=\"doWork\" access=\"private\" returntype=\"void\">\n\t\t<cfscript>\n\t\t\tvar x = helper();\n\t\t\tanotherCall(x);\n\t\t</cfscript>\n\t</cffunction>\n</cfcomponent>\n")
+    assert(s02_has_node(ex_cft, "class", "TagStyle"))
+    assert(s02_count_nodes(ex_cft, "file", "") == 1u64)
+    assert(s02_count_nodes(ex_cft, "method", "getName") == 1u64 && s02_count_nodes(ex_cft, "method", "doWork") == 1u64)
+    assert(s02_has_ref_from(ex_cft, "method", "doWork", "helper", 1u8))
+
+    let ex_cft_named = s02_extract("File.cfc", "<cfcomponent name=\"ExplicitName\">\n<cffunction name=\"a\"><cfreturn 1></cffunction>\n</cfcomponent>")
+    assert(s02_has_node(ex_cft_named, "class", "ExplicitName"))
+
+    let ex_cfm = s02_extract("helper.cfm", "<cffunction name=\"helper\" access=\"public\" returntype=\"string\">\n\t<cfreturn \"hi\">\n</cffunction>\n")
+    assert(s02_has_node(ex_cfm, "function", "helper"))
+
+    let ex_cf_nest = s02_extract("Nested.cfc", "<cfcomponent>\n<cffunction name=\"doStuff\">\n  <cfif true>\n    <cfscript>\n      helper();\n    </cfscript>\n  </cfif>\n</cffunction>\n</cfcomponent>\n")
+    assert(s02_has_ref_from(ex_cf_nest, "method", "doStuff", "helper", 1u8))
+
+    let ex_cfq = s02_extract("Query.cfc", "<cfcomponent>\n<cffunction name=\"getUsers\">\n  <cfquery name=\"qUsers\" datasource=\"#variables.dsn#\">\n    SELECT id, name FROM users WHERE owner = #getCurrentUser().getId()#\n  </cfquery>\n  <cfreturn qUsers>\n</cffunction>\n</cfcomponent>\n")
+    assert(s02_has_ref_from(ex_cfq, "method", "getUsers", "getCurrentUser", 1u8))
+    assert(s02_has_ref_from(ex_cfq, "method", "getUsers", "getId", 1u8))
+
+    // UTF-8 BOM + unquoted attributes + component-level <cfscript>
+    let bom_tag = s02_with_bom("<cfcomponent output=\"false\">\n<cffunction name=\"configure\" access=\"public\">\n<cfreturn 1>\n</cffunction>\n</cfcomponent>\n")
+    let ex_bom_tag = extract_file_source("ModuleConfig.cfc", "cfml", bom_tag.view_of())
+    assert(s02_has_node(ex_bom_tag, "class", "ModuleConfig") && s02_has_node(ex_bom_tag, "method", "configure"))
+
+    let ex_unq = s02_extract("Unquoted.cfc", "<cfcomponent extends=Base>\n<cffunction name=doThing access=private>\n<cfreturn 1>\n</cffunction>\n</cfcomponent>\n")
+    let .Some(unq_m) = s02_find_node(ex_unq, "method", "doThing") else { assert(false); return }
+    assert(unq_m.visibility == "private")
+    assert(s02_has_ref(ex_unq, "Base", 4u8))
+
+    let ex_cmod = s02_extract("ModuleConfig.cfc", "<cfcomponent output=\"false\">\n<cfscript>\nfunction configure() { return settings(); }\nfunction onLoad() { return 1; }\n</cfscript>\n</cfcomponent>\n")
+    assert(s02_has_node(ex_cmod, "method", "configure") && s02_has_node(ex_cmod, "method", "onLoad"))
+    assert(s02_count_nodes(ex_cmod, "function", "") == 0u64)
+
+    // COBOL
+    assert(detect_language("app/cbl/CBACT01C.cbl") == "cobol" && detect_language("app/cbl/CBSTM03A.CBL") == "cobol" && detect_language("prog.cob") == "cobol" && detect_language("app/cpy/CVACT01Y.cpy") == "cobol")
+    let cbl_prog = "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. TESTPROG.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  WS-TOTALS.\n           05  WS-COUNT            PIC 9(4) VALUE ZERO.\n           88  WS-DONE             VALUE 'Y'.\n       77  WS-FLAG                 PIC X.\n       COPY CVACT01Y.\n       PROCEDURE DIVISION.\n       MAIN-SECTION SECTION.\n       0000-MAIN.\n           PERFORM 1000-INIT\n           PERFORM 2000-PROCESS THRU 2000-EXIT\n           CALL 'CBACT01C' USING WS-TOTALS\n           CALL WS-FLAG\n           GO TO 9999-END\n           .\n       1000-INIT.\n           MOVE ZERO TO WS-COUNT.\n       2000-PROCESS.\n           EXEC CICS LINK PROGRAM('COCOM01C') COMMAREA(WS-TOTALS)\n           END-EXEC.\n       2000-EXIT.\n           EXIT.\n       9999-END.\n           GOBACK.\n"
+    let ex_cbl = s02_extract("TESTPROG.cbl", cbl_prog)
+    assert(s02_has_node(ex_cbl, "module", "TESTPROG"))
+    assert(s02_has_node(ex_cbl, "function", "MAIN-SECTION") && s02_has_node(ex_cbl, "function", "0000-MAIN") && s02_has_node(ex_cbl, "function", "2000-PROCESS"))
+    let .Some(cbl_main) = s02_find_node(ex_cbl, "function", "0000-MAIN") else { assert(false); return }
+    assert(cbl_main.end_line > cbl_main.start_line + 3u32)
+    assert(cbl_main.qualified_name.contains("MAIN-SECTION"))
+    assert(s02_has_ref(ex_cbl, "1000-INIT", 1u8) && s02_has_ref(ex_cbl, "2000-PROCESS", 1u8) && s02_has_ref(ex_cbl, "2000-EXIT", 1u8) && s02_has_ref(ex_cbl, "9999-END", 1u8) && s02_has_ref(ex_cbl, "CBACT01C", 1u8) && s02_has_ref(ex_cbl, "COCOM01C", 1u8))
+    assert(!s02_has_ref(ex_cbl, "WS-FLAG", 1u8))
+    assert(s02_find_import_node(ex_cbl, "CVACT01Y") is .Some(_) && s02_has_ref(ex_cbl, "CVACT01Y", 2u8))
+    assert(s02_has_node(ex_cbl, "variable", "WS-TOTALS") && s02_has_node(ex_cbl, "field", "WS-COUNT") && s02_has_node(ex_cbl, "constant", "WS-DONE") && s02_has_node(ex_cbl, "variable", "WS-FLAG"))
+
+    let ex_cbl_sql = s02_extract("SQLPROG.cbl", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. SQLPROG.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       EXEC SQL INCLUDE SQLCA END-EXEC.\n       01  WS-X                    PIC X.\n       PROCEDURE DIVISION.\n       P1.\n           GOBACK.\n")
+    assert(s02_find_import_node(ex_cbl_sql, "SQLCA") is .Some(_) && s02_has_node_any_kind(ex_cbl_sql, "WS-X"))
+
+    let ex_cbl_tx = s02_extract("TXPROG.cbl", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. TXPROG.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  WS-TRANID                PIC X(04) VALUE 'CB00'.\n       PROCEDURE DIVISION.\n       P1.\n           EXEC CICS RETURN TRANSID('CC00') COMMAREA(WS-X) END-EXEC\n           .\n       P2.\n           EXEC CICS RETURN TRANSID(WS-TRANID) END-EXEC\n           .\n       P3.\n           EXEC CICS XCTL PROGRAM(WS-UNKNOWN-VAR) END-EXEC\n           .\n")
+    assert(s02_has_ref(ex_cbl_tx, "cics-transid:CC00", 1u8) && s02_has_ref(ex_cbl_tx, "cics-transid:CB00", 1u8))
+
+    let ex_cbl_free = s02_extract("freeprog.cbl", "IDENTIFICATION DIVISION.\nPROGRAM-ID. FREEPROG.\nPROCEDURE DIVISION.\nDO-WORK.\n    DISPLAY 'HI'.\n")
+    assert(s02_has_node(ex_cbl_free, "module", "FREEPROG") && s02_has_node(ex_cbl_free, "function", "DO-WORK"))
+
+    // VB.NET
+    assert(detect_language("Service.vb") == "vbnet" && is_indexable_language("vbnet"))
+    let vb_src = "Imports System\nImports System.Collections.Generic\n\nNamespace Acme.Billing\n    Public Interface IRepository\n        Function GetById(ByVal id As Integer) As Invoice\n    End Interface\n    Public Enum InvoiceState\n        Draft = 0\n        Sent\n        Paid\n    End Enum\n    Public Structure Money\n        Public Amount As Decimal\n    End Structure\n    Public MustInherit Class EntityBase\n        Public Property Id As Integer\n    End Class\n    Public Class Invoice\n        Inherits EntityBase\n        Implements IRepository\n        Private ReadOnly _lines As New List(Of String)\n        Public Const MaxLines As Integer = 100\n        Public Event Paid(ByVal amount As Decimal)\n        Public Property State As InvoiceState\n        Public Sub New(ByVal id As Integer)\n            Me.Id = id\n        End Sub\n        Public Function GetById(ByVal id As Integer) As Invoice Implements IRepository.GetById\n            Return New Invoice(id)\n        End Function\n        Public Sub AddLine(ByVal description As String)\n            _lines.Add(description)\n            Validate(description)\n        End Sub\n        Private Sub Validate(ByVal text As String)\n            If text.Length > MaxLines Then Throw New ArgumentException(\"too long\")\n        End Sub\n    End Class\n    public module Helpers\n        public function Twice(byval n as integer) as integer\n            return n * 2\n        end function\n        Public Sub Run()\n            Dim inv = New Invoice(1)\n            inv.AddLine(\"widget\")\n            Dim d As New Dictionary(Of String, Integer)\n            Helpers.Twice(21)\n        End Sub\n    end module\nEnd Namespace\n"
+    let ex_vb = s02_extract("Invoice.vb", vb_src)
+    assert(s02_has_node(ex_vb, "class", "EntityBase") && s02_has_node(ex_vb, "class", "Invoice") && s02_has_node(ex_vb, "class", "Helpers"))
+    assert(s02_has_node(ex_vb, "interface", "IRepository") && s02_has_node(ex_vb, "struct", "Money") && s02_has_node(ex_vb, "enum", "InvoiceState"))
+    assert(s02_has_node(ex_vb, "enum_member", "Draft") && s02_has_node(ex_vb, "enum_member", "Sent") && s02_has_node(ex_vb, "enum_member", "Paid"))
+    assert(s02_has_node(ex_vb, "method", "GetById") && s02_has_node(ex_vb, "method", "AddLine") && s02_has_node(ex_vb, "method", "Twice") && s02_has_node(ex_vb, "method", "Run"))
+    assert(s02_has_node(ex_vb, "property", "Id") && s02_has_node(ex_vb, "property", "State"))
+    let .Some(vb_inv) = s02_find_node(ex_vb, "class", "Invoice") else { assert(false); return }
+    assert(vb_inv.qualified_name.contains("Acme.Billing"))
+    assert(s02_has_ref(ex_vb, "EntityBase", 4u8) && s02_has_ref(ex_vb, "IRepository", 5u8))
+    assert(s02_has_ref(ex_vb, "_lines.Add", 1u8) && s02_has_ref(ex_vb, "Validate", 1u8) && s02_has_ref(ex_vb, "Helpers.Twice", 1u8))
+    assert(s02_has_ref(ex_vb, "Invoice", 9u8))
+    assert(s02_find_import_node(ex_vb, "System") is .Some(_) && s02_find_import_node(ex_vb, "System.Collections.Generic") is .Some(_))
+
+    // VB.NET scanner-backed: XML literals, multi-line LINQ, MustOverride, nullable Dim x?
+    let ex_vb_xml = s02_extract("Muxer.vb", "Class Muxer\n    Function WriteTags() As Object\n        Dim xml = <Tags>\n                      <%= From tag In Tags Select <Tag><Name><%= tag.Name %></Name></Tag> %>\n                  </Tags>\n        Return xml\n    End Function\n    Sub After()\n        Log(\"still extracted\")\n    End Sub\nEnd Class\n")
+    assert(s02_has_node(ex_vb_xml, "method", "WriteTags") && s02_has_node(ex_vb_xml, "method", "After"))
+
+    let ex_vb_mo = s02_extract("VideoEncoder.vb", "MustInherit Class VideoEncoder\n    MustOverride ReadOnly Property OutputExt As String\n    Public MustOverride Sub ShowConfigDialog(Optional param As Object = Nothing)\n    MustOverride Function GetError() As String\n    Sub New()\n        CanEdit = True\n    End Sub\nEnd Class\n")
+    assert(s02_has_node(ex_vb_mo, "property", "OutputExt") && s02_has_node(ex_vb_mo, "method", "ShowConfigDialog") && s02_has_node(ex_vb_mo, "method", "GetError") && s02_has_node(ex_vb_mo, "method", "New"))
+
+    let ex_vb_null = s02_extract("Factory.vb", "Class T\n    Sub M(folderInfo As Object)\n        Dim SteamFolderData? = Parser.GetSteamNameAndID(folderInfo)\n        Use(SteamFolderData)\n    End Sub\nEnd Class\n")
+    assert(s02_has_ref(ex_vb_null, "Parser.GetSteamNameAndID", 1u8))
+}
+
+test "port/s02: extraction/Erlang, Terraform/HCL, and ArkTS" {
+    // Erlang
+    assert(detect_language("apps/app/src/foo.erl") == "erlang" && detect_language("include/foo.hrl") == "erlang" && detect_language("src/sample.app.src") == "erlang" && detect_language("bin/tool.escript") == "erlang")
+    let ex_e1 = s02_extract("src/m.erl", "-module(m).\n-export([classify/1, api/0]).\n-include(\"records.hrl\").\n-include_lib(\"kernel/include/logger.hrl\").\n-import(lists, [map/2]).\n-behaviour(gen_server).\n-record(state, { store = #{} :: map(), counter = 0 :: non_neg_integer() }).\n-type key() :: atom() | binary().\n-opaque handle() :: reference().\n-define(TIMEOUT, 5000).\n-define(LOG_AUDIT(Event), audit_logger:log(Event, ?MODULE)).\n\n%% Fetches a value by key.\n-spec fetch(binary()) -> {ok, term()} | not_found.\nfetch(Key) -> lookup(Key).\n\nclassify(X) when is_atom(X) -> atom;\nclassify(X) when is_binary(X) -> binary;\nclassify(_X) -> other.\n\napi() ->\n    ?LOG_AUDIT(ev),\n    other_mod:process(1),\n    ?MODULE:internal(),\n    lists:foreach(fun internal/0, []),\n    receive after ?TIMEOUT -> ok end.\n\ninternal() -> ok.\n")
+    assert(s02_count_nodes(ex_e1, "function", "classify") == 1u64)
+    let .Some(e_cls) = s02_find_node(ex_e1, "function", "classify") else { assert(false); return }
+    assert(e_cls.start_line == 17u32 && e_cls.end_line == 19u32 && e_cls.language == "erlang")
+    assert(s02_has_qname(ex_e1, "function", "m::api"))
+    let .Some(e_api) = s02_find_node(ex_e1, "function", "api") else { assert(false); return }
+    assert(e_api.is_exported)
+    let .Some(e_int) = s02_find_node(ex_e1, "function", "internal") else { assert(false); return }
+    assert(!e_int.is_exported)
+    let .Some(e_ft) = s02_find_node(ex_e1, "function", "fetch") else { assert(false); return }
+    assert(e_ft.signature == "-spec fetch(binary()) -> {ok, term()} | not_found.")
+    assert(e_ft.docstring == "Fetches a value by key.")
+    assert(s02_has_node(ex_e1, "struct", "state") && s02_has_node(ex_e1, "field", "store") && s02_has_node(ex_e1, "field", "counter"))
+    assert(s02_has_node(ex_e1, "type_alias", "key") && s02_has_node(ex_e1, "type_alias", "handle"))
+    assert(!s02_has_ref(ex_e1, "atom", 1u8) && !s02_has_ref(ex_e1, "binary", 1u8))
+    assert(s02_has_node(ex_e1, "constant", "TIMEOUT") && s02_has_node(ex_e1, "constant", "LOG_AUDIT"))
+    assert(s02_find_import_node(ex_e1, "records.hrl") is .Some(_) && s02_find_import_node(ex_e1, "kernel/include/logger.hrl") is .Some(_) && s02_find_import_node(ex_e1, "lists") is .Some(_))
+    assert(s02_has_ref(ex_e1, "other_mod::process", 1u8) && s02_has_ref(ex_e1, "internal", 1u8))
+    assert(s02_has_ref_from(ex_e1, "constant", "LOG_AUDIT", "audit_logger::log", 1u8))
+    assert(s02_has_ref_from(ex_e1, "function", "api", "LOG_AUDIT", 1u8))
+    assert(s02_has_ref(ex_e1, "TIMEOUT", 6u8) && !s02_has_ref(ex_e1, "TIMEOUT", 1u8))
+    assert(s02_has_ref(ex_e1, "gen_server", 5u8))
+
+    // Erlang gen_server + spawn/apply MFA + escript + .app.src + -callback
+    let ex_egs = s02_extract("src/kv_store.erl", "-module(kv_store).\n-behaviour(gen_server).\n-define(SERVER, ?MODULE).\nget(Key) -> gen_server:call(?SERVER, {get, Key}).\nput(Key, Value) -> gen_server:cast(?MODULE, {put, Key, Value}).\nboot(Req, Env) ->\n    proc_lib:spawn_link(?MODULE, request_process, [Req, Env]),\n    apply(other_mod, handle, [Req]).\nrequest_process(_R, _E) -> ok.\n")
+    assert(s02_has_ref(ex_egs, "kv_store::handle_call", 1u8) && s02_has_ref(ex_egs, "kv_store::handle_cast", 1u8))
+    assert(s02_has_ref(ex_egs, "request_process", 1u8) && s02_has_ref(ex_egs, "other_mod::handle", 1u8))
+
+    let ex_eapp = s02_extract("src/sample.app.src", "{application, sample, [\n    {registered, [sample_server]},\n    {mod, {sample_app, []}},\n    {applications, [kernel, stdlib, sample_core]},\n    {included_applications, [sample_extra]}\n]}.\n")
+    assert(s02_has_ref(ex_eapp, "sample_app", 6u8) && s02_has_ref(ex_eapp, "sample_core", 2u8) && s02_has_ref(ex_eapp, "sample_extra", 2u8))
+    assert(!s02_has_ref(ex_eapp, "sample_server", 255u8))
+
+    let ex_ecb = s02_extract("src/b.erl", "-module(b).\n-callback handle_thing(term()) -> ok.\n")
+    assert(s02_count_nodes(ex_ecb, "function", "") == 0u64)
+
+    // Terraform / HCL
+    assert(detect_language("main.tf") == "terraform" && detect_language("terraform.tfvars") == "terraform" && detect_language("versions.tofu") == "terraform")
+    let tf_src = "terraform { required_version = \">= 1.5\" }\nprovider \"aws\" { region = \"us-east-1\" }\nprovider \"aws\" {\n  alias  = \"east\"\n  region = \"us-east-2\"\n}\nvariable \"region\" { type = string }\nlocals {\n  prefix    = \"prod\"\n  full_name = \"$${local.prefix}-app\"\n}\ndata \"aws_caller_identity\" \"current\" {}\nresource \"aws_s3_bucket\" \"my_bucket\" {\n  provider = aws.east\n  bucket   = var.region\n  count    = each.value\n  tag      = path.module\n}\nmodule \"vpc\" {\n  source     = \"./modules/vpc\"\n  version    = \"1.0.0\"\n  count      = 2\n  depends_on = [aws_s3_bucket.my_bucket]\n  providers  = { aws = aws.east }\n  cidr       = var.vpc_cidr\n}\noutput \"bucket_arn\" {\n  value = module.vpc.vpc_id\n}\nresource \"aws_eks_cluster\" \"this\" {\n  vpc_id = module.vpc.outputs.vpc_id\n}\n"
+    let ex_tf = s02_extract("main.tf", tf_src)
+    assert(s02_has_qname(ex_tf, "class", "aws_s3_bucket.my_bucket"))
+    assert(s02_has_qname(ex_tf, "class", "data.aws_caller_identity.current"))
+    assert(s02_has_qname(ex_tf, "variable", "var.region"))
+    assert(s02_has_qname(ex_tf, "variable", "output.bucket_arn"))
+    assert(s02_has_qname(ex_tf, "module", "module.vpc"))
+    assert(s02_has_qname(ex_tf, "namespace", "provider.aws") && s02_has_qname(ex_tf, "namespace", "provider.aws.east"))
+    assert(s02_has_qname(ex_tf, "constant", "local.prefix") && s02_has_qname(ex_tf, "constant", "local.full_name"))
+    assert(s02_has_ref(ex_tf, "var.region", 255u8) && s02_has_ref(ex_tf, "local.prefix", 255u8))
+    assert(s02_has_ref(ex_tf, "module.vpc", 255u8) && s02_has_ref(ex_tf, "module.vpc:output.vpc_id", 255u8))
+    assert(s02_has_ref(ex_tf, "module.vpc:var.cidr", 255u8) && s02_has_ref(ex_tf, "module.vpc:file", 2u8))
+    assert(!s02_has_ref(ex_tf, "module.vpc:var.source", 255u8) && !s02_has_ref(ex_tf, "module.vpc:var.count", 255u8) && !s02_has_ref(ex_tf, "module.vpc:var.providers", 255u8))
+    assert(s02_has_ref(ex_tf, "module.vpc:remote-output.vpc_id", 255u8))
+    assert(s02_has_ref(ex_tf, "provider.aws.east", 255u8))
+    assert(!s02_has_ref(ex_tf, "each.value", 255u8) && !s02_has_ref(ex_tf, "path.module", 255u8))
+
+    let ex_tfvars = s02_extract("terraform.tfvars", "region = \"us-east-1\"\nenvironment = \"prod\"\n")
+    assert(s02_has_ref(ex_tfvars, "var.region", 255u8) && s02_has_ref(ex_tfvars, "var.environment", 255u8))
+
+    // ArkTS
+    assert(detect_language("pages/Index.ets") == "arkts" && is_indexable_language("arkts"))
+    let ark_src = "import router from '@ohos.router';\nimport { promptAction } from '@kit.ArkUI';\nimport { TodoItem } from '../model/TodoItem';\n\n@Extend(Text) function titleStyle(size: number) {\n  .fontSize(size)\n}\n\n@Builder\nfunction EmptyHint(message: string) {\n  Column() { Text(message).fontSize(16) }\n}\n\n@Entry\n@Component\nexport struct Index {\n  @State message: string = 'Hello';\n  @Prop count: number = 0;\n  @StorageLink('theme') theme: string = 'light';\n  aboutToAppear(): void { this.load(); }\n  load(): void { this.message = 'loaded'; }\n  @Builder headerBar(title: string) {\n    Row() {\n      Text(title).titleStyle(24)\n      Button('Go').onClick(this.load)\n    }\n  }\n  build() {\n    Column({ space: 8 }) {\n      this.headerBar('Home')\n      ChildCard({ label: 'hi' })\n      Row() {\n        Text('x')\n      }\n      .width(10)\n      .alignItems(HorizontalAlign.Start)\n      .layoutWeight(1)\n    }\n    .height('100%')\n  }\n}\n"
+    let ex_ark = s02_extract("pages/Index.ets", ark_src)
+    let .Some(ak_s) = s02_find_node(ex_ark, "struct", "Index") else { assert(false); return }
+    assert(ak_s.language == "arkts" && ak_s.is_exported)
+    assert(s02_has_decorator(ak_s, "Entry") && s02_has_decorator(ak_s, "Component"))
+    assert(s02_has_qname(ex_ark, "method", "Index::build") && s02_has_qname(ex_ark, "method", "Index::aboutToAppear") && s02_has_qname(ex_ark, "method", "Index::load"))
+    let .Some(ak_msg) = s02_find_node(ex_ark, "property", "message") else { assert(false); return }
+    assert(s02_has_decorator(ak_msg, "State"))
+    let .Some(ak_th) = s02_find_node(ex_ark, "property", "theme") else { assert(false); return }
+    assert(s02_has_decorator(ak_th, "StorageLink"))
+    let .Some(ak_ext) = s02_find_node(ex_ark, "function", "titleStyle") else { assert(false); return }
+    assert(s02_has_decorator(ak_ext, "Extend"))
+    let .Some(ak_bld) = s02_find_node(ex_ark, "function", "EmptyHint") else { assert(false); return }
+    assert(s02_has_decorator(ak_bld, "Builder"))
+    assert(s02_has_ref_from(ex_ark, "method", "build", "ChildCard", 1u8))
+    assert(s02_has_ref_from(ex_ark, "method", "build", "headerBar", 1u8))
+    assert(s02_has_ref_from(ex_ark, "method", "headerBar", ".titleStyle", 1u8))
+    assert(s02_has_ref_from(ex_ark, "method", "headerBar", "load", 1u8))
+    assert(s02_has_ref_from(ex_ark, "method", "build", ".height", 1u8) && !s02_has_ref_from(ex_ark, "method", "build", "height", 1u8))
+    assert(s02_has_ref_from(ex_ark, "method", "build", ".width", 1u8) && !s02_has_ref_from(ex_ark, "method", "build", "width", 1u8))
+    assert(s02_has_ref_from(ex_ark, "method", "build", ".alignItems", 1u8) && !s02_has_ref_from(ex_ark, "method", "build", "alignItems", 1u8))
+    assert(s02_has_ref_from(ex_ark, "method", "build", ".layoutWeight", 1u8) && !s02_has_ref_from(ex_ark, "method", "build", "layoutWeight", 1u8))
+    assert(s02_find_import_node(ex_ark, "@ohos.router") is .Some(_) && s02_find_import_node(ex_ark, "@kit.ArkUI") is .Some(_) && s02_find_import_node(ex_ark, "../model/TodoItem") is .Some(_))
+}
+
+// ===========================================================================
+// 2. `cpp-preparse-defusal.test.ts`
+// ===========================================================================
+
+test "port/s02: cpp-preparse-defusal/openPureVirtualBodies (pure virtuals, look-alike guards, multi-line, determinism)" {
+    let header = "class Base {\n public:\n  virtual int pure_virtual(int x) = 0;\n  virtual ~Base() = 0;\n  int no_virtual_keyword(int x) = 0;\n  virtual int virtual_inline(int x) { return x; }\n  virtual ~Defaulted() = default;\n  void (*callback)(int) = 0;\n  int plain_member = 0;\n  void with_default_arg(int x = 0);\n};\nclass Derived : public Base {\n public:\n  int pure_virtual(int x) override = 0;\n};\n"
+    let ex = s02_extract("shapes.h", header)
+    // Pure virtuals (incl. destructor and override-form) mint method nodes
+    assert(s02_count_nodes(ex, "method", "pure_virtual") == 2u64)
+    assert(s02_count_nodes(ex, "method", "~Base") == 1u64)
+    // Guarded look-alikes do NOT mint method nodes
+    assert(!s02_has_node_any_kind(ex, "no_virtual_keyword"))
+    assert(!s02_has_node(ex, "method", "callback"))
+    assert(!s02_has_node_any_kind(ex, "with_default_arg"))
+    // Existing shapes kept working
+    assert(s02_has_node_any_kind(ex, "virtual_inline"))
+    assert(s02_has_node_any_kind(ex, "~Defaulted"))
+
+    // Multi-line pure-virtual declaration (schema_node.h shape)
+    let ml = "class SchemaNode {\n public:\n  virtual absl::Status DeepClone(SchemaGraphEditor* editor,\n                                 const SchemaNode* orig)\n      = 0;\n};\n"
+    let ex_ml = s02_extract("schema_node.h", ml)
+    let .Some(dc) = s02_find_node(ex_ml, "method", "DeepClone") else { assert(false); return }
+    assert(dc.start_line == 3u32)
+
+    // Determinism: two runs produce identical node count & names/lines
+    let ex2 = s02_extract("shapes.h", header)
+    assert(ex.nodes.len() == ex2.nodes.len())
+    for i in 0..ex.nodes.len() {
+        assert(ex.nodes[i].id == ex2.nodes[i].id && ex.nodes[i].start_line == ex2.nodes[i].start_line)
+    }
+}
+
+test "port/s02: cpp-preparse-defusal/defuseDeclArgMacroCalls (cascade, wrapped calls, namespace span, MOCK_METHOD, template commas)" {
+    let cascade = "class Foo : public Base {\n protected:\n  int M(absl::Time time) {\n    std::vector<std::string> v;\n    GOOGLESQL_ASSIGN_OR_RETURN(test::ChangeStreamRecords change_records,\n                     ExecuteChangeStreamQuery(BuildChangeStreamQuery(time)));\n    for (const auto& a :\n         change_records.child_partition_records) {\n      for (const auto& b :\n           a.child_partitions.values()) {\n        v.push_back(b.struct_value());\n      }\n    }\n    return v;\n  }\n  int M2() { return 2; }\n};\nint After() { return 1; }\n"
+    let ex_c = s02_extract("test.cc", cascade)
+    let .Some(foo_cls) = s02_find_node(ex_c, "class", "Foo") else { assert(false); return }
+    assert(foo_cls.end_line == 17u32)
+    assert(s02_has_node_any_kind(ex_c, "M") && s02_has_node_any_kind(ex_c, "M2") && s02_has_node_any_kind(ex_c, "After"))
+    assert(s02_has_ref(ex_c, "ExecuteChangeStreamQuery", 1u8))
+    assert(s02_has_ref(ex_c, "BuildChangeStreamQuery", 1u8))
+
+    // Namespace-scoped foreign_key.cc shape: full span + both editor.Clone calls
+    let fk = "namespace ns {\nabsl::Status ForeignKey::DeepClone(SchemaGraphEditor* editor,\n                                   const SchemaNode* orig) {\n  for (const Table** table : {&referencing_table_, &referenced_table_}) {\n    GOOGLESQL_ASSIGN_OR_RETURN(const auto* schema_node, editor->Clone(*table));\n    *table = schema_node->As<const Table>();\n  }\n  for (const Column*& column : *columns_) {\n    GOOGLESQL_ASSIGN_OR_RETURN(const auto* schema_node, editor->Clone(column));\n    column = schema_node->As<const Column>();\n  }\n  return absl::OkStatus();\n}\nstd::string ForeignKey::DebugString() const { return \"\"; }\n}  // namespace ns\n"
+    let ex_fk = s02_extract("test.cc", fk)
+    let .Some(fk_dc) = s02_find_callable(ex_fk, "DeepClone") else { assert(false); return }
+    assert(fk_dc.end_line == 13u32)
+    assert(s02_find_callable(ex_fk, "DebugString") is .Some(_))
+    assert(s02_count_ref(ex_fk, "editor.Clone", 1u8) >= 2u64)
+
+    // Non-declaration macro arguments untouched
+    let ex_non = s02_extract("test.cc", "ABSL_FLAG(bool, enable_foo, false, \"help\");\nTEST_P(Fixture, Name) { EXPECT_EQ(1, 1); }\nMOCK_METHOD(int, Foo, (int), (override));\nvoid f() {\n  CHECK_GT(x * y, 0);\n  INSTANTIATE_TEST_SUITE_P(Prefix, Fixture, testing::Values(1));\n}\n")
+    assert(s02_has_node_any_kind(ex_non, "f") && !s02_has_node(ex_non, "method", "enable_foo"))
+
+    // MOCK_METHOD soup blanked so mock class and extends survive
+    let mock_h = "namespace mocks {\nGOOGLE_CLOUD_CPP_INLINE_NAMESPACE_BEGIN\n\nclass MockServiceConnection : public golden::ServiceConnection {\n public:\n  MOCK_METHOD(Options, options, (), (override));\n  MOCK_METHOD(Status,\n  Noop,\n  (google::test::Request const& request), (override));\n};\n}\n"
+    let ex_mk = s02_extract("mock_connection.h", mock_h)
+    assert(s02_count_nodes(ex_mk, "class", "") == 1u64 && s02_has_node(ex_mk, "class", "MockServiceConnection"))
+    assert(!s02_has_node_any_kind(ex_mk, "ServiceConnection"))
+    assert(s02_has_ref(ex_mk, "golden::ServiceConnection", 4u8))
+
+    // Template-argument commas respected
+    let ex_tpl = s02_extract("test.cc", "void g() {\n  ASSERT_OK_AND_ASSIGN(std::pair<int, int> p, MakePair(1, 2));\n  Use(p);\n}\n")
+    assert(s02_has_ref(ex_tpl, "MakePair", 1u8) && s02_has_node_any_kind(ex_tpl, "g"))
+}
+
+// ===========================================================================
+// 3. `mybatis-extractor-robustness.test.ts`
+// ===========================================================================
+
+test "port/s02: mybatis/attribute quoting, XML comments + CDATA + unterminated, duplicate-id databaseId collision (#1182), iBatis 2 sqlMap" {
+    // 1. Single-quoted & mixed attribute quoting
+    let ex_sq_ns = s02_extract("FooMapper.xml", "<mapper namespace='com.example.FooMapper'><select id=\"getById\">SELECT 1</select></mapper>")
+    assert(s02_has_qname(ex_sq_ns, "method", "com.example.FooMapper::getById"))
+
+    let ex_sq_id = s02_extract("FooMapper.xml", "<mapper namespace=\"com.example.FooMapper\"><select id='getById'>SELECT 1</select></mapper>")
+    assert(s02_has_qname(ex_sq_id, "method", "com.example.FooMapper::getById"))
+
+    let ex_sq_inc = s02_extract("FooMapper.xml", "<mapper namespace=\"com.example.FooMapper\"><sql id=\"cols\">id, name</sql><select id='getById'>SELECT <include refid='cols'/> FROM t</select></mapper>")
+    assert(s02_has_ref(ex_sq_inc, "com.example.FooMapper::cols", 255u8))
+
+    let ex_sq_sig = s02_extract("FooMapper.xml", "<mapper namespace='com.example.FooMapper'><select id='getById' resultType='User' parameterType='int'>SELECT 1</select></mapper>")
+    let .Some(m_sig) = s02_find_node(ex_sq_sig, "method", "getById") else { assert(false); return }
+    assert(m_sig.signature.contains("result=User") && m_sig.signature.contains("param=int"))
+
+    let ex_mix = s02_extract("FooMapper.xml", "<mapper namespace='com.example.FooMapper'><select id='getById' resultType='User'>SELECT 1</select><update id=\"touch\" parameterType=\"User\">UPDATE t SET x=1</update></mapper>")
+    assert(s02_has_qname(ex_mix, "method", "com.example.FooMapper::getById"))
+    assert(s02_has_qname(ex_mix, "method", "com.example.FooMapper::touch"))
+
+    // 2. XML comments, multi-line startLine, CDATA, unterminated comment
+    let ex_cmt = s02_extract("FooMapper.xml", "<mapper namespace=\"com.example.FooMapper\"><!-- <select id=\"dead\">SELECT 1</select> --><select id=\"live\">SELECT 2</select></mapper>")
+    assert(s02_has_node(ex_cmt, "method", "live") && !s02_has_node(ex_cmt, "method", "dead"))
+
+    let ex_inc_cmt = s02_extract("FooMapper.xml", "<mapper namespace=\"com.example.FooMapper\"><select id=\"getById\">SELECT 1 <!-- <include refid=\"cols\"/> --></select></mapper>")
+    assert(!s02_has_ref(ex_inc_cmt, "com.example.FooMapper::cols", 255u8))
+
+    let ex_ml_cmt = s02_extract("FooMapper.xml", "<mapper namespace=\"com.example.FooMapper\">\n<!--\n  a commented-out block\n  spanning several lines\n-->\n<select id=\"getById\">SELECT 1</select>\n</mapper>\n")
+    let .Some(stmt6) = s02_find_node(ex_ml_cmt, "method", "getById") else { assert(false); return }
+    assert(stmt6.start_line == 6u32)
+
+    let ex_cdata = s02_extract("FooMapper.xml", "<mapper namespace=\"com.example.FooMapper\"><![CDATA[<!--]]><select id=\"live\">SELECT 1</select><![CDATA[-->]]></mapper>")
+    assert(s02_has_node(ex_cdata, "method", "live"))
+
+    let ex_unterm = s02_extract("FooMapper.xml", "<mapper namespace=\"com.example.FooMapper\"><select id=\"before\">SELECT 1</select><!-- unterminated, swallowing a <select id=\"after\">SELECT 2</select>")
+    assert(s02_has_node(ex_unterm, "method", "before") && !s02_has_node(ex_unterm, "method", "after"))
+
+    // 3. Duplicate-id same-line vendor-split databaseId collision (#1182 gap 4)
+    let ex_dup = s02_extract("FooMapper.xml", "<mapper namespace=\"com.example.FooMapper\"><select id=\"findUser\" databaseId=\"oracle\">SELECT 1 FROM dual</select><select id=\"findUser\" databaseId=\"mysql\">SELECT 1</select></mapper>")
+    let ids: Set<str> = Set.new()
+    let has_oracle = false
+    let has_mysql = false
+    let dup_cnt: u64 = 0u64
+    for i in 0..ex_dup.nodes.len() {
+        let nd = ex_dup.nodes[i]
+        if nd.kind == "method" && nd.name == "findUser" {
+            dup_cnt += 1u64
+            ids.insert(nd.id.clone())
+            assert(s02_qname_matches(nd.qualified_name, "com.example.FooMapper::findUser"))
+            if nd.signature == "SELECT databaseId=oracle" { has_oracle = true }
+            if nd.signature == "SELECT databaseId=mysql" { has_mysql = true }
+        }
+    }
+    assert(dup_cnt == 2u64 && ids.len() == 2u64 && has_oracle && has_mysql)
+
+    // 4. iBatis 2 `<sqlMap>` coverage (#1182 gap 3)
+    let ex_ib1 = s02_extract("Account.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE sqlMap PUBLIC \"-//iBATIS.com//DTD SQL Map 2.0//EN\" \"http://ibatis.apache.org/dtd/sql-map-2.dtd\">\n<sqlMap namespace=\"Account\">\n  <select id=\"getById\" resultClass=\"Account\">SELECT * FROM account WHERE id = #id#</select>\n  <insert id=\"insert\" parameterClass=\"Account\">INSERT INTO account (id) VALUES (#id#)</insert>\n</sqlMap>\n")
+    assert(s02_has_qname(ex_ib1, "method", "Account::getById") && s02_has_qname(ex_ib1, "method", "Account::insert"))
+
+    let ex_ib2 = s02_extract("Account.xml", "<sqlMap>\n  <select id=\"Account.getById\" resultClass=\"Account\">SELECT 1</select>\n</sqlMap>\n")
+    assert(s02_has_qname(ex_ib2, "method", "Account::getById"))
+
+    let ex_ib3 = s02_extract("Account.xml", "<sqlMap namespace=\"Account\"><statement id=\"runIt\">SELECT 1</statement><procedure id=\"callIt\">{ call do_it() }</procedure></sqlMap>")
+    assert(s02_has_qname(ex_ib3, "method", "Account::runIt") && s02_has_qname(ex_ib3, "method", "Account::callIt"))
+
+    let ex_ib4 = s02_extract("Account.xml", "<sqlMap namespace=\"Account\"><sql id=\"cols\">id, name</sql><select id=\"getById\">SELECT <include refid=\"cols\"/> FROM account</select></sqlMap>")
+    assert(s02_has_ref(ex_ib4, "Account::cols", 255u8))
+
+    let ex_ib_cfg = s02_extract("SqlMapConfig.xml", "<sqlMapConfig><sqlMap resource=\"com/example/Account.xml\"/></sqlMapConfig>")
+    assert(s02_count_nodes(ex_ib_cfg, "method", "") == 0u64)
+}
+
+// ===========================================================================
+// 4. `lombok.test.ts`
+// ===========================================================================
+
+test "port/s02: lombok/accessors + @Data/@Builder/@Slf4j call resolution, hand-written precedence, field-level + final, plain control (#912)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. @Data + @Builder + @Slf4j synthesis + call resolution + static-field precision
+    let tmp1 = p_mk_tmp("s02_lombok1")
+    p_mkdir_p("$tmp1/model")
+    p_mkdir_p("$tmp1/svc")
+    p_write("$tmp1/model/User.java", "package model;\nimport lombok.Data;\nimport lombok.Builder;\nimport lombok.extern.slf4j.Slf4j;\n\n@Data\n@Builder\n@Slf4j\npublic class User {\n    private String name;\n    private boolean active;\n    private static final int MAX = 10;\n}\n")
+    p_write("$tmp1/svc/UserService.java", "package svc;\nimport model.User;\n\nclass UserService {\n    String describe(User user) {\n        user.setActive(true);\n        return user.getName();\n    }\n    User make() {\n        return User.builder();\n    }\n}\n")
+    let ig1_opt = s02_index_and_build(tmp1)
+    p_rm_rf(tmp1)
+    let .Some(ig1) = ig1_opt else { assert(false); return }
+    let want_methods: Vec<str> = ["getName", "setName", "isActive", "setActive", "builder", "equals", "hashCode", "toString"]
+    for wi in 0..want_methods.len() {
+        let wn = want_methods[wi]
+        let found_lb = false
+        for ni in 0..ig1.data.nodes.len() {
+            let nd = ig1.data.nodes[ni]
+            if nd.name == wn && s02_has_decorator(nd, "lombok") {
+                found_lb = true
+                if wn == "getName" {
+                    assert(nd.docstring.contains("Lombok-generated"))
+                    assert(nd.signature == "String getName()")
+                } else if wn == "isActive" {
+                    assert(nd.signature == "boolean isActive()")
+                } else if wn == "builder" {
+                    assert(nd.signature.contains("static "))
+                }
+            }
+        }
+        assert(found_lb)
+    }
+    let has_log_field = false
+    for ni in 0..ig1.data.nodes.len() {
+        let nd = ig1.data.nodes[ni]
+        if nd.name == "log" && nd.kind == "field" && s02_has_decorator(nd, "lombok") { has_log_field = true }
+        assert(nd.name != "getMAX" && nd.name != "getMax")
+    }
+    assert(has_log_field)
+    assert(s02_ig_has_edge_by_names(ig1, "describe", "getName", "", 1u8))
+    assert(s02_ig_has_edge_by_names(ig1, "describe", "setActive", "", 1u8))
+    assert(s02_ig_has_edge_by_names(ig1, "make", "builder", "", 1u8))
+
+    // 2. Hand-written accessor never overridden; field-level @Getter/@Setter & final rules; plain control
+    let tmp2 = p_mk_tmp("s02_lombok2")
+    p_mkdir_p("$tmp2/model")
+    p_write("$tmp2/model/Account.java", "package model;\nimport lombok.Getter;\n\n@Getter\npublic class Account {\n    private int balance;\n    private String owner;\n    public int getBalance() { return balance < 0 ? 0 : balance; }\n}\n")
+    p_write("$tmp2/model/Box.java", "package model;\nimport lombok.Getter;\nimport lombok.Setter;\n\npublic class Box {\n    @Getter @Setter private String label;\n    @Getter private final long id;\n    private int hidden;\n}\n")
+    p_write("$tmp2/model/Plain.java", "package model;\n\npublic class Plain {\n    private int value;\n    public int getValue() { return value; }\n    public void setValue(int v) { this.value = v; }\n}\n")
+    let ig2_opt = s02_index_and_build(tmp2)
+    p_rm_rf(tmp2)
+    let .Some(ig2) = ig2_opt else { assert(false); return }
+    let bal_cnt: u64 = 0u64
+    let has_get_owner = false; let has_get_label = false; let has_set_label = false; let has_get_id = false
+    for ni in 0..ig2.data.nodes.len() {
+        let nd = ig2.data.nodes[ni]
+        if nd.name == "getBalance" {
+            bal_cnt += 1u64
+            assert(!s02_has_decorator(nd, "lombok"))
+        }
+        if nd.name == "getOwner" && s02_has_decorator(nd, "lombok") { has_get_owner = true }
+        if nd.name == "getLabel" && s02_has_decorator(nd, "lombok") { has_get_label = true }
+        if nd.name == "setLabel" && s02_has_decorator(nd, "lombok") { has_set_label = true }
+        if nd.name == "getId" && s02_has_decorator(nd, "lombok") { has_get_id = true }
+        assert(nd.name != "setId" && nd.name != "getHidden")
+        if nd.file_path.ends_with("Plain.java") { assert(!s02_has_decorator(nd, "lombok")) }
+    }
+    assert(bal_cnt == 1u64 && has_get_owner && has_get_label && has_set_label && has_get_id)
+    }
+}
+
+// ===========================================================================
+// 5. `arkts-resolution.test.ts`
+// ===========================================================================
+
+test "port/s02: arkts-resolution/attribute-chain precision, ohpm workspace + custom main, ArkUI state/emitter/router bridges" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Attribute-chain precision: `.titleStyle()` -> @Extend helper, NEVER `.width()`/`.height()` -> decoys
+    let tmp1 = p_mk_tmp("s02_ark_attr")
+    p_mkdir_p("$tmp1/pages")
+    p_mkdir_p("$tmp1/decoy")
+    p_write("$tmp1/decoy/Decoy.ets", "export class Decoy {\n  width: number = 0;\n}\nexport function height(v: number): number {\n  return v * 2;\n}\n")
+    p_write("$tmp1/pages/Home.ets", "@Extend(Text) function titleStyle(size: number) {\n  .fontSize(size)\n}\n\n@Component\nstruct Home {\n  build() {\n    Column() {\n      Text(\"hello\")\n        .titleStyle(24)\n        .width(100)\n    }\n    .height(50)\n  }\n}\n")
+    let ig1_opt = s02_index_and_build(tmp1)
+    p_rm_rf(tmp1)
+    let .Some(ig1) = ig1_opt else { assert(false); return }
+    let .Some(ts_idx) = s02_ig_find_idx(ig1, "function", "titleStyle", "") else { assert(false); return }
+    assert(s02_has_decorator(ig1.data.nodes[ts_idx], "Extend"))
+    let .Some(bld_idx) = s02_ig_find_idx_by_qn(ig1, "method", "Home::build") else { assert(false); return }
+    assert(s02_ig_has_edge(ig1, bld_idx, ts_idx, 255u8))
+    let .Some(dw_idx) = s02_ig_find_idx(ig1, "property", "width", "Decoy.ets") else { assert(false); return }
+    let .Some(dh_idx) = s02_ig_find_idx(ig1, "function", "height", "Decoy.ets") else { assert(false); return }
+    assert(!s02_ig_has_edge(ig1, bld_idx, dw_idx, 1u8))
+    assert(!s02_ig_has_edge(ig1, bld_idx, dh_idx, 1u8))
+
+    // 2. ohpm workspace import resolution (Index.ets barrel + custom main + .ts consumer)
+    let tmp2 = p_mk_tmp("s02_ark_ohpm")
+    p_mkdir_p("$tmp2/core/data/src")
+    p_mkdir_p("$tmp2/feature/goods/src")
+    p_write("$tmp2/core/data/oh-package.json5", "{\n  \"name\": \"data\",\n  \"main\": \"src/entry.ets\",\n}\n")
+    p_write("$tmp2/core/data/src/entry.ets", "export { CartRepository } from './CartRepository';\n")
+    p_write("$tmp2/core/data/src/CartRepository.ets", "export class CartRepository {\n  addToCart(id: string): void {\n    console.log(id);\n  }\n}\n")
+    p_write("$tmp2/feature/goods/oh-package.json5", "{\n  \"name\": \"goods\",\n  \"dependencies\": {\n    \"data\": \"file:../../core/data\",\n  },\n}\n")
+    p_write("$tmp2/feature/goods/src/GoodsVm.ets", "import { CartRepository } from \"data\";\nexport class GoodsVm {\n  private cart: CartRepository = new CartRepository();\n  add(id: string): void {\n    this.cart.addToCart(id);\n  }\n}\n")
+    p_write("$tmp2/feature/goods/src/report.ts", "import { CartRepository } from \"data\";\nexport function report(cart: CartRepository): string {\n  return typeof cart;\n}\n")
+    let ig2_opt = s02_index_and_build(tmp2)
+    p_rm_rf(tmp2)
+    let .Some(ig2) = ig2_opt else { assert(false); return }
+    let .Some(repo_idx) = s02_ig_find_idx(ig2, "class", "CartRepository", "") else { assert(false); return }
+    let .Some(add_idx) = s02_ig_find_idx_by_qn(ig2, "method", "GoodsVm::add") else { assert(false); return }
+    let .Some(atc_idx) = s02_ig_find_idx_by_qn(ig2, "method", "CartRepository::addToCart") else { assert(false); return }
+    let .Some(rep_idx) = s02_ig_find_idx(ig2, "function", "report", "") else { assert(false); return }
+    assert(s02_ig_has_edge(ig2, add_idx, atc_idx, 255u8))
+    assert(s02_ig_has_edge(ig2, rep_idx, repo_idx, 255u8))
+
+    // 3. ArkUI @State -> build() bridge (assignment-gated), emitter bridge + numeric guard, router pushUrl bridge
+    let tmp3 = p_mk_tmp("s02_ark_bridges")
+    p_mkdir_p("$tmp3/entry/src/main/ets/pages")
+    p_write("$tmp3/Page.ets", "@Entry\n@Component\nstruct Page {\n  @State todos: string[] = [];\n  @State count: number = 0;\n  addTodo(t: string): void { this.todos.push(t); }\n  reset(): void { this.count = 0; }\n  describeCount(): string { return `count is $${this.count}`; }\n  build() { Column() { Text(this.describeCount()) } }\n}\n")
+    p_write("$tmp3/Bus.ets", "import emitter from '@ohos.events.emitter';\nexport class EmitterConst { static readonly ADD_EVENT_ID: number = 2; }\nclass EventsId { eventId: number; constructor(eventId: number) { this.eventId = eventId; } }\nexport class Bus {\n  subscribeCart(callback: Function): void {\n    let addGoodDataId: EventsId = new EventsId(EmitterConst.ADD_EVENT_ID);\n    emitter.on(addGoodDataId, (eventData) => { callback(eventData); });\n  }\n  publishAdd(goodId: number): void {\n    let addToCartId: EventsId = new EventsId(EmitterConst.ADD_EVENT_ID);\n    emitter.emit(addToCartId);\n  }\n}\n")
+    p_write("$tmp3/A.ets", "import emitter from '@ohos.events.emitter';\nexport function fireA(): void { emitter.emit({ eventId: 1 }); }\n")
+    p_write("$tmp3/B.ets", "import emitter from '@ohos.events.emitter';\nexport function listenB(): void { emitter.on({ eventId: 1 }, () => {}); }\n")
+    p_write("$tmp3/entry/src/main/ets/pages/Detail.ets", "@Entry\n@Component\nstruct Detail { build() { Column() { Text(\"detail\") } } }\n")
+    p_write("$tmp3/entry/src/main/ets/pages/Home.ets", "import router from '@ohos.router';\n@Entry\n@Component\nstruct Home {\n  openDetail(id: string): void { router.pushUrl({ url: 'pages/Detail', params: { id: id } }); }\n  build() { Column() { Button('go').onClick(this.openDetail) } }\n}\n")
+    let ig3_opt = s02_index_and_build(tmp3)
+    p_rm_rf(tmp3)
+    let .Some(ig3) = ig3_opt else { assert(false); return }
+    let .Some(p_bld) = s02_ig_find_idx_by_qn(ig3, "method", "Page::build") else { assert(false); return }
+    let .Some(p_add) = s02_ig_find_idx_by_qn(ig3, "method", "Page::addTodo") else { assert(false); return }
+    let .Some(p_rst) = s02_ig_find_idx_by_qn(ig3, "method", "Page::reset") else { assert(false); return }
+    let .Some(p_dsc) = s02_ig_find_idx_by_qn(ig3, "method", "Page::describeCount") else { assert(false); return }
+    assert(s02_ig_has_edge(ig3, p_add, p_bld, 255u8))
+    assert(s02_ig_has_edge(ig3, p_rst, p_bld, 255u8))
+    assert(!s02_ig_has_edge(ig3, p_dsc, p_bld, 255u8))
+    let .Some(pub_idx) = s02_ig_find_idx_by_qn(ig3, "method", "Bus::publishAdd") else { assert(false); return }
+    let .Some(sub_idx) = s02_ig_find_idx_by_qn(ig3, "method", "Bus::subscribeCart") else { assert(false); return }
+    assert(s02_ig_has_edge(ig3, pub_idx, sub_idx, 255u8))
+    let .Some(fa_idx) = s02_ig_find_idx(ig3, "function", "fireA", "") else { assert(false); return }
+    let .Some(lb_idx) = s02_ig_find_idx(ig3, "function", "listenB", "") else { assert(false); return }
+    assert(!s02_ig_has_edge(ig3, fa_idx, lb_idx, 255u8))
+    let .Some(od_idx) = s02_ig_find_idx_by_qn(ig3, "method", "Home::openDetail") else { assert(false); return }
+    let .Some(dt_idx) = s02_ig_find_idx(ig3, "struct", "Detail", "") else { assert(false); return }
+    assert(s02_ig_has_edge(ig3, od_idx, dt_idx, 255u8))
+    }
+}
+
+// ===========================================================================
+// 6. `cfml-inheritance-resolution.test.ts` (#1152)
+// ===========================================================================
+
+test "port/s02: cfml-inheritance/ColdBox dotted, disambiguation, case-insensitive, uncorroborated/tie rejection, FW/1 relative, implements, tag, lowercase, dotted calls guard (#1152)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s02_cfml_inh")
+    p_mkdir_p("$tmp/system/web")
+    p_mkdir_p("$tmp/other")
+    p_mkdir_p("$tmp/handlers")
+    p_mkdir_p("$tmp/lib")
+    p_mkdir_p("$tmp/tests")
+    p_mkdir_p("$tmp/a/models")
+    p_mkdir_p("$tmp/b/models")
+    p_mkdir_p("$tmp/examples/sub")
+    p_mkdir_p("$tmp/app/interfaces")
+    p_mkdir_p("$tmp/app/services")
+    p_mkdir_p("$tmp/legacy")
+    p_mkdir_p("$tmp/framework")
+    p_mkdir_p("$tmp/util")
+    p_mkdir_p("$tmp/svc")
+
+    // ColdBox dotted + disambiguation + case-insensitive
+    p_write("$tmp/system/web/Controller.cfc", "component {\n  function handle() { return 1; }\n}\n")
+    p_write("$tmp/other/Controller.cfc", "component {}\n")
+    p_write("$tmp/handlers/Main.cfc", "component extends=\"coldbox.system.web.Controller\" {\n  function index() { return 1; }\n}\n")
+    p_write("$tmp/handlers/CaseMain.cfc", "component extends=\"COLDBOX.System.Web.Controller\" {}\n")
+    // Uncorroborated external supertype -> NO edge
+    p_write("$tmp/lib/TestCase.cfc", "component {}\n")
+    p_write("$tmp/tests/MyTest.cfc", "component extends=\"mxunit.framework.TestCase\" {}\n")
+    // Corroboration tie -> NO edge
+    p_write("$tmp/a/models/User.cfc", "component {}\n")
+    p_write("$tmp/b/models/User.cfc", "component {}\n")
+    p_write("$tmp/handlers/TieMain.cfc", "component extends=\"models.User\" {}\n")
+    // FW/1 relative paths
+    p_write("$tmp/examples/base.cfc", "component {\n  function shared() { return 1; }\n}\n")
+    p_write("$tmp/examples/sub/app.cfc", "component extends=\"../base\" {}\n")
+    p_write("$tmp/examples/sub/sibling.cfc", "component extends=\"./app\" {}\n")
+    // Dotted implements
+    p_write("$tmp/app/interfaces/IService.cfc", "interface {\n  public string function getName();\n}\n")
+    p_write("$tmp/app/services/Greeter.cfc", "component implements=\"app.interfaces.IService\" {\n  public string function getName() { return \"hi\"; }\n}\n")
+    // Tag-based extends
+    p_write("$tmp/system/Base.cfc", "component {}\n")
+    p_write("$tmp/legacy/Old.cfc", "<cfcomponent extends=\"app.system.Base\">\n<cffunction name=\"run\"><cfreturn 1></cffunction>\n</cfcomponent>\n")
+    // Lowercase dotted path (framework.one)
+    p_write("$tmp/framework/one.cfc", "component {\n  function onRequest() { return 1; }\n}\n")
+    p_write("$tmp/Application.cfc", "component extends=\"framework.one\" {}\n")
+    // Dotted calls reference guard
+    p_write("$tmp/util/getName.cfc", "component {}\n")
+    p_write("$tmp/svc/Caller.cfc", "component {\n  function go() { return variables.dsn.getName(); }\n}\n")
+
+    let ig_opt = s02_index_and_build(tmp)
+    p_rm_rf(tmp)
+    let .Some(ig) = ig_opt else { assert(false); return }
+    assert(s02_ig_has_edge_by_names(ig, "Main", "Controller", "system/web/Controller.cfc", 4u8))
+    assert(!s02_ig_has_edge_by_names(ig, "Main", "Controller", "other/Controller.cfc", 4u8))
+    assert(s02_ig_has_edge_by_names(ig, "CaseMain", "Controller", "system/web/Controller.cfc", 4u8))
+    assert(!s02_ig_has_edge_by_names(ig, "MyTest", "TestCase", "", 4u8))
+    assert(!s02_ig_has_edge_by_names(ig, "TieMain", "User", "", 4u8))
+    assert(s02_ig_has_edge_by_names(ig, "app", "base", "examples/base.cfc", 4u8))
+    assert(s02_ig_has_edge_by_names(ig, "sibling", "app", "examples/sub/app.cfc", 4u8))
+    assert(s02_ig_has_edge_by_names(ig, "Greeter", "IService", "app/interfaces/IService.cfc", 5u8))
+    assert(s02_ig_has_edge_by_names(ig, "Old", "Base", "system/Base.cfc", 4u8))
+    assert(s02_ig_has_edge_by_names(ig, "Application", "one", "framework/one.cfc", 4u8))
+    assert(!s02_ig_has_edge_by_names(ig, "Caller", "getName", "util/getName.cfc", 4u8))
+    assert(!s02_ig_has_edge_by_names(ig, "go", "getName", "util/getName.cfc", 4u8))
+    }
+}
+
+// ===========================================================================
+// 7. `cfml-receiver-inference.test.ts`
+// ===========================================================================
+
+test "port/s02: cfml-receiver/component-scoped QNs, new, createObject, typed param, cfargument, variables init-below, WireBox DI, missing method guard" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s02_cfml_recv")
+    p_mkdir_p("$tmp/svc")
+    p_mkdir_p("$tmp/tag")
+    p_mkdir_p("$tmp/mod")
+    p_mkdir_p("$tmp/handlers")
+
+    p_write("$tmp/svc/UserService.cfc", "component {\n  function save(any u) { return u; }\n}\n")
+    p_write("$tmp/svc/OrderService.cfc", "component {\n  function save(any o) { return o; }\n}\n")
+    p_write("$tmp/tag/TagService.cfc", "<cfcomponent>\n<cffunction name=\"save\"><cfreturn 1></cffunction>\n</cfcomponent>\n")
+    p_write("$tmp/mod/ModuleConfig.cfc", "<cfcomponent>\n<cfscript>\nfunction configure() { return 1; }\n</cfscript>\n</cfcomponent>\n")
+    p_write("$tmp/handlers/Main.cfc", "component {\n  function bare() {\n    var svc = new UserService();\n    return svc.save(1);\n  }\n  function dotted() {\n    var svc2 = new svc.UserService();\n    return svc2.save(2);\n  }\n}\n")
+    p_write("$tmp/handlers/Legacy.cfc", "component {\n  function classic() {\n    var svc = createObject(\"component\", \"svc.UserService\");\n    return svc.save(1);\n  }\n  function modern() {\n    var svc2 = CreateObject(\"svc.OrderService\");\n    return svc2.save(2);\n  }\n}\n")
+    p_write("$tmp/handlers/Typed.cfc", "component {\n  function processTyped(required UserService svc) {\n    return svc.save(1);\n  }\n}\n")
+    p_write("$tmp/handlers/TagTyped.cfc", "<cfcomponent>\n<cffunction name=\"processTag\">\n  <cfargument name=\"svc\" type=\"svc.UserService\">\n  <cfscript>\n    return svc.save(1);\n  </cfscript>\n</cffunction>\n</cfcomponent>\n")
+    p_write("$tmp/handlers/Fielded.cfc", "component {\n  function handleFielded() {\n    return variables.svc.save(1);\n  }\n  function init() {\n    variables.svc = new UserService();\n    return this;\n  }\n}\n")
+    p_write("$tmp/handlers/Injected.cfc", "component {\n  property name=\"svc\" inject=\"UserService\";\n  function handleInjected() {\n    return variables.svc.save(1);\n  }\n}\n")
+    p_write("$tmp/handlers/Wrong.cfc", "component {\n  function goWrong() {\n    var svc = new UserService();\n    return svc.destroyEverything();\n  }\n}\n")
+
+    let ig_opt = s02_index_and_build(tmp)
+    p_rm_rf(tmp)
+    let .Some(ig) = ig_opt else { assert(false); return }
+    assert(s02_ig_find_idx_by_qn(ig, "method", "UserService::save") is .Some(_))
+    assert(s02_ig_find_idx_by_qn(ig, "method", "TagService::save") is .Some(_))
+    assert(s02_ig_find_idx_by_qn(ig, "method", "ModuleConfig::configure") is .Some(_))
+    assert(s02_ig_has_call_to_qn(ig, "bare", "UserService::save"))
+    assert(!s02_ig_has_call_to_qn(ig, "bare", "OrderService::save"))
+    assert(s02_ig_has_call_to_qn(ig, "dotted", "UserService::save"))
+    assert(s02_ig_has_call_to_qn(ig, "classic", "UserService::save"))
+    assert(s02_ig_has_call_to_qn(ig, "modern", "OrderService::save"))
+    assert(s02_ig_has_call_to_qn(ig, "processTyped", "UserService::save"))
+    assert(!s02_ig_has_call_to_qn(ig, "processTyped", "OrderService::save"))
+    assert(s02_ig_has_call_to_qn(ig, "processTag", "UserService::save"))
+    assert(s02_ig_has_call_to_qn(ig, "handleFielded", "UserService::save"))
+    assert(!s02_ig_has_call_to_qn(ig, "handleFielded", "OrderService::save"))
+    assert(s02_ig_has_call_to_qn(ig, "handleInjected", "UserService::save"))
+    // Missing method on inferred type -> zero method call edges from goWrong
+    let wrong_has_call = false
+    for ei in 0..ig.data.edges.len() {
+        let e = ig.data.edges[ei]
+        if e.kind_code == 1u8 && ig.data.nodes[e.src_idx.to_u64()].name == "goWrong" && ig.data.nodes[e.dst_idx.to_u64()].kind == "method" {
+            wrong_has_call = true
+        }
+    }
+    assert(!wrong_has_call)
+    }
+}
+
+// ===========================================================================
+// 8. `vue-store-extraction.test.ts`
+// ===========================================================================
+
+test "port/s02: vue-store/Vuex module + Pinia options + Pinia setup action/mutation/getter extraction, call attribution & non-store gate" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s02_vue_store")
+    p_write("$tmp/userModule.js", "import { persistToken } from './auth-utils';\nconst state = { token: '' };\nconst mutations = {\n  SET_TOKEN: (state, token) => { state.token = token; },\n};\nconst actions = {\n  login({ commit }, info) {\n    persistToken(info.token);\n  },\n  async logout({ commit }) {\n    commit('SET_TOKEN', '');\n  },\n};\nexport default { namespaced: true, state, mutations, actions };\n")
+    p_write("$tmp/auth-utils.js", "export function persistToken(token) { return token; }\n")
+    p_write("$tmp/authStore.ts", "import { defineStore } from 'pinia';\nexport const useAuthStore = defineStore({\n  id: 'auth',\n  state: () => ({ name: '' }),\n  getters: {\n    upperName: state => state.name.toUpperCase(),\n  },\n  actions: {\n    async fetchMenu() { return loadMenu(); },\n    setName(n: string) { this.name = n; },\n  },\n});\n")
+    p_write("$tmp/chatStore.ts", "import { defineStore } from 'pinia';\nexport const useChatStore = defineStore('chat', () => {\n  const list = reactive([]);\n  const getList = async () => { return fetchList(); };\n  function pushItem(x) { list.push(x); }\n  return { list, getList, pushItem };\n});\n")
+    // Precision gate: non-store file with non-exported `const actions = {...}`
+    p_write("$tmp/commands.js", "const actions = {\n  doThing() { return 1; },\n  doOther() { return 2; },\n};\nexport function run(key) { return actions[key](); }\n")
+
+    let ig_opt = s02_index_and_build(tmp)
+    p_rm_rf(tmp)
+    let .Some(ig) = ig_opt else { assert(false); return }
+    assert(s02_ig_find_idx(ig, "function", "login", "") is .Some(_))
+    assert(s02_ig_find_idx(ig, "function", "logout", "") is .Some(_))
+    assert(s02_ig_find_idx(ig, "function", "SET_TOKEN", "") is .Some(_))
+    assert(s02_ig_find_idx(ig, "function", "fetchMenu", "") is .Some(_))
+    assert(s02_ig_find_idx(ig, "function", "setName", "") is .Some(_))
+    assert(s02_ig_find_idx(ig, "function", "upperName", "") is .Some(_))
+    assert(s02_ig_find_idx(ig, "function", "getList", "") is .Some(_))
+    assert(s02_ig_find_idx(ig, "function", "pushItem", "") is .Some(_))
+    assert(s02_ig_has_edge_by_names(ig, "login", "persistToken", "", 1u8))
+    // Non-store precision gate
+    assert(s02_ig_find_idx(ig, "", "doThing", "") is .None)
+    assert(s02_ig_find_idx(ig, "", "doOther", "") is .None)
+    assert(s02_ig_find_idx(ig, "function", "run", "commands.js") is .Some(_))
+    }
+}
+
+// ===========================================================================
+// 9. `unparseable-file-tracking.test.ts`
+// ===========================================================================
+
+test "port/s02: unparseable-file-tracking/oversized >1MiB file tracked with 0 symbols, later syncs see 0 changes, edit re-detects once then converges" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s02_unparseable")
+    p_write("$tmp/good.ts", "export function ok(): number { return 1; }\n")
+    let idx_r = run_index(tmp, [], false)
+    assert(idx_r is .Ok(_))
+
+    // Add a >1MiB scanner-admitted .ts file (~1.5MB of comment padding)
+    let line_b = std.bytes.Bytes.with_capacity(1032u64)
+    line_b.push_str("// ")
+    for _ in 0..1024u64 { line_b.push_byte('x') }
+    line_b.push_byte('\n')
+    let one_line = std.text.from_utf8_lossy(line_b.view_of())
+    let big_b = std.bytes.Bytes.with_capacity(1_550_000u64)
+    for _ in 0..1500u64 { big_b.push_str(one_line) }
+    let huge_src = std.text.from_utf8_lossy(big_b.view_of())
+    p_write("$tmp/huge.ts", huge_src)
+
+    // Sync 1: scanner admitted huge.ts -> added_files == 1
+    let s1_r = run_sync_delta(tmp, [], false)
+    let .Ok(s1) = s1_r else { p_rm_rf(tmp); assert(false); return }
+    assert(s1.added_files == 1u32)
+
+    // File is tracked in graph with 0 symbol nodes
+    let bcg = "$tmp/.spannercg-blood/graph.bcg"
+    let lk_r = lookup_file_cold(bcg, "huge.ts")
+    let .Ok(lk) = lk_r else { p_rm_rf(tmp); assert(false); return }
+    assert(lk.symbols.is_empty())
+
+    // Sync 2 (THE regression): subsequent sync MUST see 0 added and 0 changed
+    let s2_r = run_sync_delta(tmp, [], false)
+    let .Ok(s2) = s2_r else { p_rm_rf(tmp); assert(false); return }
+    assert(s2.added_files == 0u32 && s2.changed_files == 0u32)
+
+    // Edit huge.ts (appending changes size & hash): re-detects once, then converges again
+    p_write("$tmp/huge.ts", "${huge_src}// edit\n")
+    let s3_r = run_sync_delta(tmp, [], false)
+    let .Ok(s3) = s3_r else { p_rm_rf(tmp); assert(false); return }
+    assert(s3.changed_files == 1u32)
+
+    let s4_r = run_sync_delta(tmp, [], false)
+    p_rm_rf(tmp)
+    let .Ok(s4) = s4_r else { assert(false); return }
+    assert(s4.added_files == 0u32 && s4.changed_files == 0u32)
+    }
+}

@@ -1,6 +1,19 @@
 /// SpannerCG-Blood CLI entrypoint (mirrors `src/bin/codegraph.ts`).
 namespace spannercg_blood
 
+/// Normalizes CLI file paths (`./src/util.ts`, `/abs/root/src/util.ts`, `src\util.ts` -> `src/util.ts`).
+pub fn normalize_repo_rel_path(root: str, raw: str) -> str {
+    let s = raw.trim().replace("\\", "/")
+    let norm_root = std.path.normalize(root).replace("\\", "/")
+    let stripped = if !norm_root.is_empty() && norm_root != "." && s.starts_with("$norm_root/") {
+        s[(norm_root.len() + 1u64)..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    while stripped.starts_with("./") { stripped = stripped[2..stripped.len()].clone() }
+    stripped
+}
+
 priv fn write_line(s: str) needs { std.sys.Stdio } {
     let _ = stdio_write_quiet("$s\n")
 }
@@ -682,13 +695,21 @@ pub fn main() -> u8 {
                     return 1u8
                 }
             }
-            let lock = match acquire_repo_lock(resolve_data_dir(root)) {
+            let data_dir_i = resolve_data_dir(root)
+            if scip_paths.is_empty() && !no_scip_guard {
+                if status_cold("$data_dir_i/graph.bcg") is .Ok(prev_h) {
+                    if check_scip_downgrade_guard(prev_h.scip_covered_files > 0u32, false, no_scip_guard) is .Err(e) {
+                        std.sys.Stdio.eprintln("error: $e")
+                        return 1u8
+                    }
+                }
+            }
+            let lock = match acquire_repo_lock(data_dir_i) {
                 .Ok(lk) => lk
                 .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
             }
             let idx_res = run_index(root, scip_paths, use_sqlite)
             release_repo_lock(mut lock)
-            let _ = no_scip_guard
             match idx_res {
                 .Ok(st) => {
                     if as_json {
@@ -781,18 +802,77 @@ pub fn main() -> u8 {
 
         if cmd == "mcp" || cmd == "serve" {
             let root = "."
+            let remote = false
+            let use_cache = false
+            let project = ""
+            let instance = ""
+            let database = ""
             let i: u64 = 1u64
             while i < args.len() {
                 let a = args[i]
                 if (a == "-p" || a == "--path") && i + 1u64 < args.len() {
                     root = args[i + 1u64].clone(); i += 2u64
+                } else if a == "--remote" {
+                    remote = true; i += 1u64
+                } else if a == "--cache" || a == "--csr" {
+                    use_cache = true; i += 1u64
+                } else if a == "--project" && i + 1u64 < args.len() {
+                    project = args[i + 1u64].clone(); i += 2u64
+                } else if a == "--instance" && i + 1u64 < args.len() {
+                    instance = args[i + 1u64].clone(); i += 2u64
+                } else if a == "--database" && i + 1u64 < args.len() {
+                    database = args[i + 1u64].clone(); i += 2u64
                 } else if !a.starts_with("-") {
                     root = a.clone(); i += 1u64
                 } else {
                     i += 1u64
                 }
             }
+            if remote {
+                let prof = match resolve_connection_profile(root, project, instance, database) {
+                    .Ok(p) => p
+                    .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                }
+                return provide { http.DnsLookup } { run_remote_mcp_server(prof, use_cache) }
+            }
             return run_mcp_server(root)
+        }
+
+        if cmd == "push-v1" || cmd == "sync-push-v1" {
+            let root = "."
+            let project = ""
+            let instance = ""
+            let database = ""
+            let store_source = (std.sys.Env.var("SPANNERCG_STORE_SOURCE") ?? "") == "1"
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--project" && i + 1u64 < args.len() { project = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--instance" && i + 1u64 < args.len() { instance = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--database" && i + 1u64 < args.len() { database = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--store-source" { store_source = true; i += 1u64 }
+                else if a == "--json" || a == "-j" { i += 1u64 }
+                else if !a.starts_with("-") { root = a.clone(); i += 1u64 }
+                else { i += 1u64 }
+            }
+            if cmd == "sync-push-v1" {
+                let lock = match acquire_repo_lock(resolve_data_dir(root)) {
+                    .Ok(lk) => lk
+                    .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+                }
+                let sr = run_sync_delta(root, [], false)
+                release_repo_lock(mut lock)
+                if sr is .Err(e) { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let prof = match resolve_connection_profile(root, project, instance, database) {
+                .Ok(p) => p
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let res = provide { http.DnsLookup } { spanner_v1_push_graph(prof, root, store_source) }
+            match res {
+                .Ok(st) => { write_line(std.json.encode(st)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
         }
 
         if cmd == "connect" || cmd == "setup" {
@@ -1190,6 +1270,8 @@ pub fn main() -> u8 {
         let depth: u32 = if cmd == "impact" { 2u32 } else if cmd == "affected" { 5u32 } else { 1u32 }
         let limit: u64 = 15u64
         let kind_f = ""
+        let file_f = ""
+        let repo_f = ""
         let force_fuzzy = args.contains("--fuzzy")
         let want_html = args.contains("--html")
         let want_dash = args.contains("--dashboard")
@@ -1200,6 +1282,8 @@ pub fn main() -> u8 {
             let a = args[i]
             if (a == "-p" || a == "--path") && i + 1u64 < args.len() {
                 root = args[i + 1u64].clone(); i += 2u64
+            } else if (a == "-f" || a == "--file") && i + 1u64 < args.len() {
+                file_f = args[i + 1u64].clone(); i += 2u64
             } else if (a == "-d" || a == "--depth") && i + 1u64 < args.len() {
                 depth = parse_u32_flag(args[i + 1u64], depth); i += 2u64
             } else if (a == "-l" || a == "--limit") && i + 1u64 < args.len() {
@@ -1209,7 +1293,7 @@ pub fn main() -> u8 {
             } else if a == "--port" && i + 1u64 < args.len() {
                 dash_port = parse_u32_flag(args[i + 1u64], 8099u32).to_u16(); i += 2u64
             } else if a == "--repo" && i + 1u64 < args.len() {
-                i += 2u64
+                repo_f = args[i + 1u64].clone(); i += 2u64
             } else if a == "--json" || a == "-j" || a == "--fuzzy" || a == "--html" || a == "--dashboard" || a == "--no-daemon" {
                 i += 1u64
             } else {
@@ -1219,6 +1303,10 @@ pub fn main() -> u8 {
 
         if (cmd == "status" || cmd == "dead-code" || cmd == "cycles") && root == "." && !pos.is_empty() {
             root = pos[0].clone()
+        }
+        if !repo_f.is_empty() && !has_shared_instance_configured(root) {
+            std.sys.Stdio.eprintln("error: No shared instance is configured for --repo '$repo_f'. Run `spannercg setup` or `spannercg-blood connect` to configure a shared instance.")
+            return 1u8
         }
         let bcg_path = "${resolve_data_dir(root)}/graph.bcg"
 
@@ -1276,8 +1364,12 @@ pub fn main() -> u8 {
             return 0u8
         }
 
-        if pos.is_empty() {
-            std.sys.Stdio.eprintln("missing argument for `$cmd`")
+        if pos.is_empty() && file_f.is_empty() {
+            if cmd == "node" {
+                std.sys.Stdio.eprintln("usage: spannercg-blood node <symbol> [-f <file>] | spannercg-blood node -f <file>")
+            } else {
+                std.sys.Stdio.eprintln("missing argument for `$cmd`")
+            }
             return 2u8
         }
 
@@ -1304,7 +1396,7 @@ pub fn main() -> u8 {
 
         if cmd == "callers" || cmd == "callees" {
             let dir = if cmd == "callers" { "incoming" } else { "outgoing" }
-            match traverse_cold(bcg_path, pos[0], dir, depth, limit) {
+            match traverse_call_edges_cold(bcg_path, pos[0], dir, depth, limit) {
                 .Ok(hops) => {
                     if as_json {
                         write_line(std.json.encode(hops))
@@ -1341,7 +1433,11 @@ pub fn main() -> u8 {
         }
 
         if cmd == "affected" {
-            match compute_affected_cold(bcg_path, pos, depth) {
+            let norm_paths: Vec<str> = []
+            for pi in 0..pos.len() {
+                norm_paths.push(normalize_repo_rel_path(root, pos[pi]))
+            }
+            match compute_affected_cold(bcg_path, norm_paths, depth) {
                 .Ok(tests) => {
                     if as_json { write_line(std.json.encode(tests)) }
                     else { for ti in 0..tests.len() { write_line(tests[ti]) } }
@@ -1353,7 +1449,7 @@ pub fn main() -> u8 {
 
         if cmd == "query" || cmd == "search" {
             let q = std.text.join(pos, " ")
-            let has_field_op = q.contains("kind:") || q.contains("lang:") || q.contains("path:") || q.contains("name:") || q.contains("*")
+            let has_field_op = q.contains("kind:") || q.contains("lang:") || q.contains("language:") || q.contains("path:") || q.contains("name:") || q.contains("*")
             let k_norm = normalize_kind_alias(kind_f)
             // Fast O(log N) exact + `#173` qualified + O(log S) sorted `seg_idx` prose lookup via `mmap`!
             if !force_fuzzy && !has_field_op {
@@ -1365,7 +1461,7 @@ pub fn main() -> u8 {
                             let out = std.bytes.Bytes.with_capacity(1024u64)
                             for hi in 0..mmap_hits.len() {
                                 let h = mmap_hits[hi]
-                                out.push_str("${h.kind} ${h.name} (${h.file_path}:${h.start_line}) score=${h.score}\n")
+                                out.push_str("${h.kind} ${h.name} (${h.file_path}:${h.start_line})\n")
                             }
                             let _ = stdio_write_quiet(bytes_to_str_opt(out) ?? "")
                         }
@@ -1385,7 +1481,7 @@ pub fn main() -> u8 {
                 let out = std.bytes.Bytes.with_capacity(1024u64)
                 for hi in 0..hits.len() {
                     let h = hits[hi]
-                    out.push_str("${h.kind} ${h.name} (${h.file_path}:${h.start_line}) score=${h.score}\n")
+                    out.push_str("${h.kind} ${h.name} (${h.file_path}:${h.start_line})\n")
                 }
                 let _ = stdio_write_quiet(bytes_to_str_opt(out) ?? "")
             }
@@ -1398,7 +1494,12 @@ pub fn main() -> u8 {
                 .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
             }
             let g = build_indexed_graph(move loaded)
-            write_line(build_task_context(g, std.text.join(pos, " "), 20u64, 5u64, 1500u64))
+            let q = std.text.join(pos, " ")
+            if as_json {
+                write_line(build_task_context_json(g, q, 20u64, 5u64, 1500u64))
+            } else {
+                write_line(build_task_context(g, q, 20u64, 5u64, 1500u64))
+            }
             return 0u8
         }
 
@@ -1431,7 +1532,7 @@ pub fn main() -> u8 {
             }
         }
 
-        if cmd == "metrics" || cmd == "node" {
+        if cmd == "metrics" {
             let loaded = match load_binary_graph(bcg_path) {
                 .Ok(g) => g
                 .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
@@ -1441,6 +1542,64 @@ pub fn main() -> u8 {
                 .Ok(m) => { write_line(std.json.encode(m)); return 0u8 }
                 .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
             }
+        }
+
+        if cmd == "node" {
+            let sym_arg = if !pos.is_empty() { pos[0].clone() } else { "" }
+            let eff_file = normalize_repo_rel_path(root, file_f)
+            // File mode: `node -f src/util.ts` OR `node src/util.ts` when arg resolves as a file
+            let check_fp = if sym_arg.is_empty() { eff_file.clone() } else if eff_file.is_empty() && (sym_arg.contains("/") || sym_arg.contains(".")) { normalize_repo_rel_path(root, sym_arg) } else { "" }
+            if !check_fp.is_empty() {
+                if lookup_file_cold(bcg_path, check_fp) is .Ok(rep) {
+                    let out = std.bytes.Bytes.with_capacity(4096u64)
+                    out.push_str("# File: ${rep.path} (${rep.language}, ${rep.node_count} nodes)\n")
+                    for si in 0..rep.symbols.len() {
+                        let s = rep.symbols[si]
+                        out.push_str("  - ${s.kind} ${s.name} (L${s.start_line}-${s.end_line})\n")
+                    }
+                    if validate_path_within_root(root, check_fp, false) is .Some(real_p) {
+                        if read_text_opt(real_p) is .Some(src) {
+                            let ls = src.lines()
+                            let cap = if ls.len() > 200u64 { 200u64 } else { ls.len() }
+                            out.push_str("\n")
+                            for li in 0..cap { out.push_str("${li + 1u64}: ${ls[li]}\n") }
+                        }
+                    }
+                    let _ = stdio_write_quiet(bytes_to_str_opt(out) ?? "")
+                    return 0u8
+                }
+            }
+            let loaded = match load_binary_graph(bcg_path) {
+                .Ok(g) => g
+                .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 1u8 }
+            }
+            let g = build_indexed_graph(move loaded)
+            let hits = search_symbols_qualified(g, sym_arg, "", 50u64)
+            let chosen_idx: u64 = std.u64.MAX
+            for hi in 0..hits.len() {
+                let h = hits[hi]
+                if eff_file.is_empty() || h.file_path == eff_file || h.file_path.ends_with(eff_file) {
+                    chosen_idx = hi; break
+                }
+            }
+            if chosen_idx == std.u64.MAX {
+                std.sys.Stdio.eprintln("error: symbol not found: $sym_arg")
+                return 1u8
+            }
+            let h0 = hits[chosen_idx]
+            let out = std.bytes.Bytes.with_capacity(2048u64)
+            out.push_str("${h0.kind} ${h0.name}\nLocation: ${h0.file_path}:${h0.start_line}-${h0.end_line}\n")
+            if !h0.signature.is_empty() { out.push_str("Signature: ${h0.signature}\n") }
+            if validate_path_within_root(root, h0.file_path, false) is .Some(real_p) {
+                if read_text_opt(real_p) is .Some(src) {
+                    let ls = src.lines()
+                    let s0 = if h0.start_line > 1u32 { (h0.start_line - 1u32).to_u64() } else { 0u64 }
+                    let e0 = if h0.end_line.to_u64() > s0 && h0.end_line.to_u64() <= ls.len() { h0.end_line.to_u64() } else if s0 + 40u64 < ls.len() { s0 + 40u64 } else { ls.len() }
+                    for li in s0..e0 { out.push_str("${li + 1u64}: ${ls[li]}\n") }
+                }
+            }
+            let _ = stdio_write_quiet(bytes_to_str_opt(out) ?? "")
+            return 0u8
         }
 
         if cmd == "explore" {

@@ -755,9 +755,10 @@ test "reg/semantic-diff: 28-line TS insert, intra-fn edit & fn delete with 100% 
     }
     let base_src = std.bytes.Bytes.into_vec(move base_b)
 
-    // Case 1: Insert EXACTLY 28 lines (comments/license header) at top of file!
+    // Case 1: Insert EXACTLY 28 lines (comments/license header + blank separator) at top of file!
     let shift28_b = std.bytes.Bytes.with_capacity(base_src.len() + 2048u64)
-    for l in 1..29u32 { shift28_b.push_str("// header line $l\n") }
+    for l in 1..28u32 { shift28_b.push_str("// header line $l\n") }
+    shift28_b.push_str("\n")
     shift28_b.push_bytes(base_src.view_of())
     let shift28_src = std.bytes.Bytes.into_vec(move shift28_b)
 
@@ -1076,10 +1077,10 @@ test "reg/spanner-wire: BatchWriteRequest wire walk (all op types, KeySet, neg r
     assert(mut_ops[0].0 == 3u32 && mut_ops[0].1 == "files" && mut_ops[0].2 == 9u32)
     assert(mut_ops[1].0 == 3u32 && mut_ops[1].1 == "file_spans" && mut_ops[1].2 == 6u32)
     assert(mut_ops[2].0 == 5u32 && mut_ops[2].1 == "nodes" && mut_ops[2].2 == 3u32) // PK arity = 3!
-    assert(mut_ops[3].0 == 1u32 && mut_ops[3].1 == "nodes" && mut_ops[3].2 == 14u32)
+    assert(mut_ops[3].0 == 3u32 && mut_ops[3].1 == "nodes" && mut_ops[3].2 == 14u32)
     assert(mut_ops[4].0 == 2u32 && mut_ops[4].1 == "nodes" && mut_ops[4].2 == 14u32)
     assert(mut_ops[5].0 == 5u32 && mut_ops[5].1 == "edges" && mut_ops[5].2 == 6u32) // PK arity = 6!
-    assert(mut_ops[6].0 == 1u32 && mut_ops[6].1 == "edges" && mut_ops[6].2 == 10u32)
+    assert(mut_ops[6].0 == 3u32 && mut_ops[6].1 == "edges" && mut_ops[6].2 == 10u32)
     assert(mut_ops[7].0 == 2u32 && mut_ops[7].1 == "edges" && mut_ops[7].2 == 9u32)
     assert(saw_files_ts && saw_neg2 && saw_fs01_b64)
 

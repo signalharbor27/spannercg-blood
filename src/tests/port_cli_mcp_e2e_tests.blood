@@ -1,0 +1,2306 @@
+/// Phase 1 TDD Port — Shard S10: CLI Commands, Index Command, All 12 MCP Protocol/Tool/Safety Suites,
+/// Integration Full Pipeline & LRU/Scratch Churn, Installer Targets & Installer Config Writer.
+///
+/// Faithfully ports all 23 assigned upstream test files 1:1 from `spannercg-orig/__tests__/`:
+///  1. cli-query-command.test.ts (#1045)
+///  2. cli-node-command.test.ts (#1044, #1284)
+///  3. cli-affected-paths.test.ts (#825)
+///  4. cli-version.test.ts
+///  5. cli-no-color.test.ts (#1281)
+///  6. cli-repo-flag.test.ts
+///  7. index-command.test.ts (#874, #1067)
+///  8. mcp-initialize.test.ts (#172, #621)
+///  9. mcp-files-path-normalization.test.ts (#426)
+/// 10. mcp-tool-allowlist.test.ts
+/// 11. mcp-tool-annotations.test.ts (#1018)
+/// 12. mcp-unindexed.test.ts (#964)
+/// 13. mcp-stale-slice.test.ts (#1474)
+/// 14. mcp-staleness-banner.test.ts (#403, #876)
+/// 15. mcp-require-project-path.test.ts (#993)
+/// 16. mcp-roots.test.ts (#196)
+/// 17. mcp-catchup-gate.test.ts (#905)
+/// 18. mcp-debounce-env.test.ts (#403)
+/// 19. integration/mcp-input-limits.test.ts
+/// 20. integration/full-pipeline.test.ts
+/// 21. integration/lru-cache.test.ts
+/// 22. installer-targets.test.ts
+/// 23. installer.test.ts
+namespace spannercg_blood
+
+// ===========================================================================
+// S10 Shared Helpers (`priv fn s10_*`)
+// ===========================================================================
+
+priv fn s10_parse_json_opt(raw: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn s10_json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn s10_join_lines(lines: Vec<str>) -> str {
+    std.text.join(lines, "")
+}
+
+priv fn s10_repeat_byte(ch: u8, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count { b.push_byte(ch) }
+    bytes_into_str_opt(move b) ?? ""
+}
+
+priv fn s10_basename(p: str) -> str {
+    let norm = p.replace("\\", "/")
+    let trimmed = if norm.ends_with("/") && norm.len() > 1u64 {
+        norm[0..(norm.len() - 1u64)].clone()
+    } else {
+        norm
+    }
+    let slash = try { trimmed.rfind("/")? } catch { std.NotFound => return trimmed }
+    trimmed[(slash + 1u64)..trimmed.len()].clone()
+}
+
+priv fn s10_has_ansi(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 2u64 { return false }
+    for i in 0..(b.len() - 1u64) {
+        if b[i] == 27u8 && b[i + 1u64] == 91u8 { return true }
+    }
+    false
+}
+
+priv fn s10_has_percent_score(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 40u8 {
+            let j = i + 1u64
+            let digits: u64 = 0u64
+            while j < n && b[j] >= 48u8 && b[j] <= 57u8 {
+                digits += 1u64
+                j += 1u64
+            }
+            if digits > 0u64 && j + 1u64 < n && b[j] == 37u8 && b[j + 1u64] == 41u8 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn s10_mcp_init_line(id: u64, root_uri: str, with_roots_cap: bool) -> str {
+    let caps = if with_roots_cap { "{\"roots\":{}}" } else { "{}" }
+    let root_field = if root_uri.is_empty() {
+        ""
+    } else {
+        let rq = s10_json_quote(root_uri)
+        ",\"rootUri\":$rq"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":$caps,\"clientInfo\":{\"name\":\"test\",\"version\":\"0.0.0\"}$root_field}}\n"
+}
+
+priv fn s10_mcp_initialized_line() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+}
+
+priv fn s10_mcp_req_line(id: u64, method: str, params_json: str) -> str {
+    let mq = s10_json_quote(method)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":$mq,\"params\":$params_json}\n"
+}
+
+priv fn s10_mcp_call_line(id: u64, tool_name: str, args_json: str) -> str {
+    let tq = s10_json_quote(tool_name)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":$tq,\"arguments\":$args_json}}\n"
+}
+
+priv fn s10_run_mcp_captured(repo_root: str, stdin_lines: str) -> (u8, str, str) needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env
+} {
+    std.sys.Stdio.Capture.feed_text(stdin_lines)
+    let rc = run_mcp_server(repo_root)
+    let out_opt: Option<str> = try { .Some(std.sys.Stdio.Capture.stdout_text()?) } catch { std.Malformed { .. } => .None }
+    let err_opt: Option<str> = try { .Some(std.sys.Stdio.Capture.stderr_text()?) } catch { std.Malformed { .. } => .None }
+    (rc, out_opt ?? "", err_opt ?? "")
+}
+
+priv fn s10_find_rpc_by_id(stdout: str, want_id: u64) -> Option<std.json.Value> {
+    let ls = stdout.lines()
+    for i in 0..ls.len() {
+        let line = ls[i].trim()
+        if line.is_empty() { continue }
+        if s10_parse_json_opt(line) is .Some(v) {
+            let hit = if v.get_view("id") is .Some(idv) {
+                idv.as_u64() == .Some(want_id)
+            } else { false }
+            if hit { return .Some(v) }
+        }
+    }
+    .None
+}
+
+priv fn s10_has_rpc_method(stdout: str, method: str) -> bool {
+    let ls = stdout.lines()
+    for i in 0..ls.len() {
+        let line = ls[i].trim()
+        if line.is_empty() { continue }
+        if s10_parse_json_opt(line) is .Some(v) {
+            if v.get_view("method") is .Some(mv) {
+                if mv.as_str() is .Some(s) && s == method { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn s10_rpc_tool_text(resp: std.json.Value) -> str {
+    if resp.get_view("result") is .Some(res) {
+        if res.get_view("content") is .Some(cnt) {
+            if cnt.at_view(0u64) is .Some(c0) {
+                if c0.get_view("text") is .Some(tv) {
+                    return tv.as_str() ?? ""
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn s10_rpc_tool_is_error(resp: std.json.Value) -> bool {
+    if resp.get_view("result") is .Some(res) {
+        if res.get_view("isError") is .Some(ev) {
+            return ev.as_bool() ?? false
+        }
+    }
+    false
+}
+
+priv fn s10_rpc_has_error_obj(resp: std.json.Value) -> bool {
+    resp.get_view("error") is .Some(_)
+}
+
+priv fn s10_rpc_tool_names(resp: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if resp.get_view("result") is .Some(res) {
+        if res.get_view("tools") is .Some(tv) {
+            let n = tv.len()
+            for i in 0..n {
+                if tv.at_view(i) is .Some(item) {
+                    if item.get_view("name") is .Some(nv) {
+                        if nv.as_str() is .Some(nm) { names.push(nm) }
+                    }
+                }
+            }
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn s10_json_str_list_has(arr: std.json.Value, want: str) -> bool {
+    let n = arr.len()
+    for i in 0..n {
+        if arr.at_view(i) is .Some(el) {
+            if el.as_str() is .Some(s) && s == want { return true }
+        }
+    }
+    false
+}
+
+priv fn s10_assert_tool_readonly_annotations(tool: std.json.Value) {
+    let ann_opt = tool.get_view("annotations")
+    assert(ann_opt is .Some(_))
+    if ann_opt is .Some(ann) {
+        let ro = if ann.get_view("readOnlyHint") is .Some(v) { v.as_bool() == .Some(true) } else { false }
+        let de = if ann.get_view("destructiveHint") is .Some(v) { v.as_bool() == .Some(false) } else { false }
+        let id = if ann.get_view("idempotentHint") is .Some(v) { v.as_bool() == .Some(true) } else { false }
+        let ow = if ann.get_view("openWorldHint") is .Some(v) { v.as_bool() == .Some(false) } else { false }
+        assert(ro && de && id && ow)
+    }
+}
+
+priv fn s10_big_file_content() -> str {
+    let out = std.bytes.Bytes.with_capacity(32768u64)
+    for h in 0u32..80u32 {
+        out.push_str("/** handler number $h */\n")
+        out.push_str("export function handler$h(input: string): string {\n")
+        for s in 0u32..8u32 {
+            out.push_str("  const v$s = input + \"-step$s-h$h\";\n")
+        }
+        out.push_str("  return v7;\n")
+        out.push_str("}\n\n")
+    }
+    out.push_str("export function orchestrate(input: string): string {\n")
+    out.push_str("  handler0(input);\n")
+    out.push_str("  handler1(input);\n")
+    out.push_str("  handler2(input);\n")
+    out.push_str("  handler3(input);\n")
+    out.push_str("  return input;\n")
+    out.push_str("}\n")
+    bytes_into_str_opt(move out) ?? ""
+}
+
+priv fn s10_inserted_prelude() -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    for h in 0u32..4u32 {
+        out.push_str("/** inserted helper $h */\n")
+        out.push_str("export function insertedHelper$h(x: number): number {\n")
+        for s in 0u32..7u32 {
+            out.push_str("  x = x + $s;\n")
+        }
+        out.push_str("  return x;\n")
+        out.push_str("}\n")
+    }
+    out.push_str("\n")
+    bytes_into_str_opt(move out) ?? ""
+}
+
+priv fn s10_gen_synthetic_project(root: str, module_count: u32) needs { std.sys.Fs } {
+    p_mkdir_p("$root/src")
+    p_write(
+        "$root/src/mod0.ts",
+        "export function fn0(x: number): number { return x + 1; }\nexport class Mod0 { ping(): string { return 'mod0'; } }\n",
+    )
+    let i: u32 = 1u32
+    while i < module_count {
+        let prev = i - 1u32
+        p_write(
+            "$root/src/mod$i.ts",
+            "import { fn$prev, Mod$prev } from './mod$prev';\nexport function fn$i(x: number): number { return fn$prev(x) + 1; }\nexport class Mod$i extends Mod$prev {\n  call$i(): number { return fn$i($i); }\n}\n",
+        )
+        i += 1u32
+    }
+    let last = module_count - 1u32
+    p_write(
+        "$root/src/index.ts",
+        "import { fn$last, Mod$last } from './mod$last';\nexport function entry(): number {\n  const m = new Mod$last();\n  return fn$last(0) + m.call$last();\n}\n",
+    )
+}
+
+// ===========================================================================
+// 1. `cli-query-command.test.ts` (#1045)
+// ===========================================================================
+
+test "port/s10: cli-query-command (#1045) ranked results without percentage score and numeric score in JSON" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_cli_query")
+        p_mkdir_p("$tmp/src")
+        p_write(
+            "$tmp/src/auth.ts",
+            "export function parseToken(t: string){ return t.trim(); }\nexport function parseTokenExpiry(t: string){ return Date.parse(t); }\n",
+        )
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // Cold mmap query returns ranked hits and JSON carries numeric `score`
+        let qres = query_cold_mmap(bcg, "parseToken", "", 5u64)
+        assert(qres is .Ok(_))
+        if qres is .Ok((hits, _)) {
+            assert(!hits.is_empty())
+            assert(hits[0].name == "parseToken")
+            let enc = std.json.encode(hits)
+            let parsed = s10_parse_json_opt(enc)
+            assert(parsed is .Some(_))
+            if parsed is .Some(arr) {
+                assert(arr.is_array() && arr.len() > 0u64)
+                if arr.at_view(0u64) is .Some(first) {
+                    let has_num_score = if first.get_view("score") is .Some(sv) { sv.is_number() } else { false }
+                    assert(has_num_score)
+                }
+            }
+        }
+
+        // Human-readable output lists parseToken without rendering bogus `(12042%)`-style score
+        let exp = explore_cold_mmap(bcg, tmp, "parseToken")
+        assert(exp is .Ok(.Some(_)))
+        if exp is .Ok(.Some(out)) {
+            assert(out.contains("parseToken"))
+            assert(!s10_has_percent_score(out))
+            assert(!out.contains("%"))
+        }
+
+        // Warm IndexedGraph search also ranks exact match first with positive numeric score
+        if load_binary_graph(bcg) is .Ok(gd) {
+            let ig = build_indexed_graph(move gd)
+            let sh = search_symbols(ig, "parseToken", "", 5u64)
+            assert(!sh.is_empty())
+            assert(sh[0].name == "parseToken")
+            assert(sh[0].score > 0i32)
+            let human = format_explore(ig, "parseToken")
+            assert(human.contains("parseToken"))
+            assert(!s10_has_percent_score(human))
+        } else {
+            assert(false)
+        }
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 2. `cli-node-command.test.ts` (#1044 & #1284)
+// ===========================================================================
+
+test "port/s10: cli-node-command (#1044) file mode via -f / path, bare symbol mode, and empty usage error" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_cli_node")
+        let tmp_home = p_mk_tmp("s10_cli_node_home")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/util.ts", "export function util(x: number){ return x + 1; }\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+
+        let payload = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_node", "{\"file\":\"src/util.ts\"}"),
+            s10_mcp_call_line(2u64, "spannercg_node", "{\"path\":\"src/util.ts\"}"),
+            s10_mcp_call_line(3u64, "spannercg_node", "{\"symbol\":\"util\"}"),
+            s10_mcp_call_line(4u64, "spannercg_node", "{}"),
+        ])
+
+        let (rc, out, _err) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, payload)
+        }
+        assert(rc == 0u8)
+
+        // 1. File mode via `file` (-f): reads file with line-numbered Read-parity shape
+        let r1 = s10_find_rpc_by_id(out, 1u64)
+        assert(r1 is .Some(_))
+        if r1 is .Some(v1) {
+            assert(!s10_rpc_tool_is_error(v1))
+            let t1 = s10_rpc_tool_text(v1)
+            assert(t1.contains("src/util.ts"))
+            assert(t1.contains("export function util"))
+            assert(t1.contains("1: export function util"))
+        }
+
+        // 2. Path-like argument routes to file mode
+        let r2 = s10_find_rpc_by_id(out, 2u64)
+        assert(r2 is .Some(_))
+        if r2 is .Some(v2) {
+            assert(!s10_rpc_tool_is_error(v2))
+            let t2 = s10_rpc_tool_text(v2)
+            assert(t2.contains("src/util.ts"))
+            assert(t2.contains("export function util"))
+        }
+
+        // 3. Bare symbol routes to symbol mode
+        let r3 = s10_find_rpc_by_id(out, 3u64)
+        assert(r3 is .Some(_))
+        if r3 is .Some(v3) {
+            assert(!s10_rpc_tool_is_error(v3))
+            let t3 = s10_rpc_tool_text(v3)
+            assert(t3.contains("util"))
+            assert(t3.contains("Location:"))
+        }
+
+        // 4. Neither symbol nor file gives a usage error (not commander's "missing required argument")
+        let r4 = s10_find_rpc_by_id(out, 4u64)
+        assert(r4 is .Some(_))
+        if r4 is .Some(v4) {
+            assert(s10_rpc_tool_is_error(v4))
+            let t4 = ascii_lower(s10_rpc_tool_text(v4))
+            assert(t4.contains("symbol") || t4.contains("file"))
+            assert(!t4.contains("missing required argument"))
+        }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+test "port/s10: cli-node-command (#1284) symbol pinned to file disambiguates and includes source body" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_cli_node_pin")
+        let tmp_home = p_mk_tmp("s10_cli_node_pin_home")
+        p_mkdir_p("$tmp/a")
+        p_mkdir_p("$tmp/b")
+        p_write("$tmp/a/state.ts", "export function setState(x: number): void {\n  console.log(\"A\", x);\n}\n")
+        p_write("$tmp/b/state.ts", "export function setState(y: string): void {\n  console.log(\"B\", y);\n}\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+
+        let payload = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_node", "{\"symbol\":\"setState\",\"file\":\"a/state.ts\",\"includeCode\":true}"),
+        ])
+
+        let (rc, out, _err) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, payload)
+        }
+        assert(rc == 0u8)
+
+        let r1 = s10_find_rpc_by_id(out, 1u64)
+        assert(r1 is .Some(_))
+        if r1 is .Some(v1) {
+            assert(!s10_rpc_tool_is_error(v1))
+            let t1 = s10_rpc_tool_text(v1)
+            assert(t1.contains("a/state.ts"))
+            assert(t1.contains("1: export function setState(x: number)"))
+            assert(t1.contains("console.log(\"A\", x)"))
+            assert(!t1.contains("console.log(\"B\", y)"))
+        }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 3. `cli-affected-paths.test.ts` (#825)
+// ===========================================================================
+
+test "port/s10: cli-affected-paths (#825) bare-relative, ./-prefixed, backslash, and absolute paths resolve same affected test" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_affected")
+        let tmp_home = p_mk_tmp("s10_affected_home")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/util.ts", "export function util(x: number){ return x + 1; }\n")
+        p_write("$tmp/src/helper.ts", "import { util } from './util';\nexport function helper(){ return util(1); }\n")
+        p_write("$tmp/src/helper.test.ts", "import { helper } from './helper';\ntest('t', () => helper());\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // Direct CLI normalization + cold affected query
+        let inputs: Vec<str> = [
+            "src/util.ts",
+            "./src/util.ts",
+            "src\\util.ts",
+            "$tmp/src/util.ts",
+        ]
+        for i in 0..inputs.len() {
+            let norm = normalize_repo_rel_path(tmp, inputs[i])
+            assert(norm == "src/util.ts")
+            let aff = compute_affected_cold(bcg, [norm], 5u32)
+            assert(aff is .Ok(_))
+            if aff is .Ok(tests) {
+                assert(tests.len() == 1u64)
+                assert(tests[0] == "src/helper.test.ts")
+            }
+        }
+
+        // MCP `spannercg_affected` must ALSO normalize `./`-prefixed and absolute paths (#825)
+        let abs_q = s10_json_quote("$tmp/src/util.ts")
+        let payload = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_affected", "{\"files\":[\"src/util.ts\"]}"),
+            s10_mcp_call_line(2u64, "spannercg_affected", "{\"files\":[\"./src/util.ts\"]}"),
+            s10_mcp_call_line(3u64, "spannercg_affected", "{\"files\":[$abs_q]}"),
+        ])
+
+        let (rc, out, _err) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, payload)
+        }
+        assert(rc == 0u8)
+        for id in 1u64..4u64 {
+            let ro = s10_find_rpc_by_id(out, id)
+            assert(ro is .Some(_))
+            if ro is .Some(rv) {
+                assert(!s10_rpc_tool_is_error(rv))
+                let txt = s10_rpc_tool_text(rv)
+                assert(txt.contains("src/helper.test.ts"))
+            }
+        }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 4. `cli-version.test.ts`
+// ===========================================================================
+
+test "port/s10: cli-version semver constant, upgrade check, and index verbose timing flag isolation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // APP_VERSION is a valid semver string (X.Y.Z)
+        assert(!APP_VERSION.is_empty())
+        let parts = APP_VERSION.split(".")
+        assert(parts.len() == 3u64)
+        for pi in 0..parts.len() {
+            assert(!parts[pi].is_empty())
+            assert(parse_u64_opt(parts[pi]) is .Some(_))
+        }
+        assert(EXTRACTION_VERSION > 0u32 && SCHEMA_VERSION > 0u32)
+
+        // Upgrade check surfaces APP_VERSION
+        let up_chk = run_upgrade_check(true)
+        let up_full = run_upgrade_check(false)
+        assert(up_chk.contains(APP_VERSION))
+        assert(up_full.contains(APP_VERSION))
+
+        // `-v` / `--verbose` timing gate under clean vs env-overridden Env.Test
+        let (t_off, t_verb, t_env_v, t_env_t) = provide { std.sys.Env.Test } {
+            let off = should_emit_timing(false)
+            let verb = should_emit_timing(true)
+            std.sys.Env.Test.set("SPANNERCG_VERBOSE", "1")
+            let env_v = should_emit_timing(false)
+            std.sys.Env.Test.unset("SPANNERCG_VERBOSE")
+            std.sys.Env.Test.set("SPANNERCG_TIMING", "true")
+            let env_t = should_emit_timing(false)
+            (off, verb, env_v, env_t)
+        }
+        assert(!t_off && t_verb && t_env_v && t_env_t)
+
+        // Fresh temp dir self-bootstraps `.spannercg-blood` on `run_index` (mirrors `index -v` onboarding #58)
+        let tmp = p_mk_tmp("s10_version_idx")
+        p_write("$tmp/hello.ts", "export function hello(): number { return 1; }\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+        assert(fs_exists_quiet("$tmp/.spannercg-blood/graph.bcg"))
+        assert(fs_exists_quiet("$tmp/.spannercg-blood/.gitignore"))
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 5. `cli-no-color.test.ts` (#1281)
+// ===========================================================================
+
+test "port/s10: cli-no-color (#1281) plain non-TTY output emits zero ANSI escapes or carriage returns" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_no_color")
+        let tmp_home = p_mk_tmp("s10_no_color_home")
+        p_write(
+            "$tmp/a.ts",
+            "export function alpha(): number { return beta(); }\nexport function beta(): number { return 1; }\n",
+        )
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // Explore & prompt-hook produce plain text: no ANSI codes, no `\r` rewrites
+        if explore_cold_mmap(bcg, tmp, "alpha") is .Ok(.Some(ex_txt)) {
+            assert(ex_txt.contains("alpha"))
+            assert(!s10_has_ansi(ex_txt))
+            assert(!ex_txt.contains("\r"))
+        } else {
+            assert(false)
+        }
+        let ph = run_prompt_hook(tmp)
+        assert(!ph.is_empty() && !s10_has_ansi(ph) && !ph.contains("\r"))
+
+        // Piped/non-TTY status, query, callers, files over MCP under NO_COLOR=1 + FORCE_COLOR=1 emit zero ANSI
+        let payload = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_status", "{}"),
+            s10_mcp_call_line(2u64, "spannercg_search", "{\"query\":\"alpha\"}"),
+            s10_mcp_call_line(3u64, "spannercg_callers", "{\"symbol\":\"beta\"}"),
+            s10_mcp_call_line(4u64, "spannercg_files", "{}"),
+        ])
+
+        let (rc, out, err) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("NO_COLOR", "1")
+            std.sys.Env.Test.set("FORCE_COLOR", "1")
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, payload)
+        }
+        assert(rc == 0u8)
+        assert(!s10_has_ansi(out) && !out.contains("\r"))
+        assert(!s10_has_ansi(err) && !err.contains("\r"))
+        if s10_find_rpc_by_id(out, 2u64) is .Some(v2) {
+            assert(s10_rpc_tool_text(v2).contains("alpha"))
+        } else {
+            assert(false)
+        }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 6. `cli-repo-flag.test.ts`
+// ===========================================================================
+
+test "port/s10: cli-repo-flag unconfigured shared instance rejects --repo / MCP repo routing with actionable guidance" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_repo_flag")
+        let tmp_home = p_mk_tmp("s10_repo_flag_home")
+        let tmp_xdg = p_mk_tmp("s10_repo_flag_xdg")
+
+        // Hermetic unconfigured state: no registry/spanner coordinates resolve
+        let (prof_ok, gcfg_empty) = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp_xdg)
+            let gc = load_global_config()
+            let ge = gc.project.is_empty() && gc.instance.is_empty() && gc.database.is_empty() && gc.omni_endpoint.is_empty()
+            let po = match resolve_connection_profile(tmp, "", "", "") {
+                .Ok(p) => p.project_id.is_empty() && p.instance_id.is_empty() && p.database_id.is_empty()
+                .Err(_) => true
+            }
+            (po, ge)
+        }
+        assert(gcfg_empty && prof_ok)
+
+        // Every read tool targeted with `repo: "intellij"` when no shared instance is configured
+        // MUST fail fast with "No shared instance is configured" + setup guidance (not silent empty success!)
+        let payload = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_search", "{\"query\":\"FooBar\",\"repo\":\"intellij\"}"),
+            s10_mcp_call_line(2u64, "spannercg_callers", "{\"symbol\":\"FooBar\",\"repo\":\"intellij\"}"),
+            s10_mcp_call_line(3u64, "spannercg_callees", "{\"symbol\":\"FooBar\",\"repo\":\"intellij\"}"),
+            s10_mcp_call_line(4u64, "spannercg_impact", "{\"symbol\":\"FooBar\",\"repo\":\"intellij\"}"),
+            s10_mcp_call_line(5u64, "spannercg_files", "{\"repo\":\"intellij\"}"),
+            s10_mcp_call_line(6u64, "spannercg_node", "{\"symbol\":\"FooBar\",\"repo\":\"intellij\"}"),
+            s10_mcp_call_line(7u64, "spannercg_affected", "{\"files\":[\"src/a.ts\"],\"repo\":\"intellij\"}"),
+        ])
+
+        let (rc, out, _err) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp_xdg)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, payload)
+        }
+        assert(rc == 0u8)
+
+        for id in 1u64..8u64 {
+            let ro = s10_find_rpc_by_id(out, id)
+            assert(ro is .Some(_))
+            if ro is .Some(rv) {
+                let txt = s10_rpc_tool_text(rv)
+                assert(txt.contains("No shared instance is configured"))
+                assert(txt.contains("spannercg setup") || txt.contains("connect"))
+            }
+        }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+        p_rm_rf(tmp_xdg)
+    }
+}
+
+// ===========================================================================
+// 7. `index-command.test.ts` (#874 & #1067)
+// ===========================================================================
+
+test "port/s10: index-command (#874) full re-index reproduces node/edge counts and is idempotent without edge growth" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_index_874")
+        p_write(
+            "$tmp/a.ts",
+            "export function greet(name: string) { return hello(name); }\nexport function hello(n: string) { return 'hi ' + n; }\n",
+        )
+        p_write(
+            "$tmp/b.ts",
+            "import { greet } from './a';\nexport function main() { return greet('world'); }\n",
+        )
+
+        let r1 = run_index(tmp, [], false)
+        assert(r1 is .Ok(_))
+        let st1 = match r1 { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(st1.nodes_count > 0u32)
+        assert(st1.edges_count > 0u32)
+
+        // Second full index MUST rebuild to the exact same counts (never wipe to 0!)
+        let r2 = run_index(tmp, [], false)
+        assert(r2 is .Ok(_))
+        let st2 = match r2 { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(st2.nodes_count == st1.nodes_count)
+        assert(st2.edges_count == st1.edges_count)
+
+        // Third full index MUST stay idempotent — zero duplicate edge accumulation
+        let r3 = run_index(tmp, [], false)
+        assert(r3 is .Ok(_))
+        let st3 = match r3 { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(st3.nodes_count == st2.nodes_count)
+        assert(st3.edges_count == st2.edges_count)
+
+        let hdr = status_cold("$tmp/.spannercg-blood/graph.bcg")
+        assert(hdr is .Ok(_))
+        if hdr is .Ok(h) {
+            assert(h.n_nodes == st1.nodes_count)
+            assert(h.n_edges == st1.edges_count)
+        }
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s10: index-command (#1067) full re-index discards deleted corpus and rebuilds fresh snapshot matching cold index" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_index_1067")
+        let fresh = p_mk_tmp("s10_index_1067_fresh")
+        let a_src = "export function greet(name: string) { return hello(name); }\nexport function hello(n: string) { return 'hi ' + n; }\n"
+        p_write("$tmp/a.ts", a_src)
+        p_mkdir_p("$tmp/junk")
+        for i in 0u32..12u32 {
+            p_write("$tmp/junk/j$i.ts", "export function j$i() { return $i; }\n")
+        }
+
+        let with_junk_r = run_index(tmp, [], true)
+        assert(with_junk_r is .Ok(_))
+        let with_junk = match with_junk_r { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(fresh); assert(false); return } }
+        assert(with_junk.files_indexed == 13u32)
+
+        // Delete junk corpus from disk and corrupt/poison old snapshot file before full rebuild
+        p_rm_rf("$tmp/junk")
+        p_write("$tmp/.spannercg-blood/graph.bcg", "CORRUPTED_POISON_HEADER_1067")
+
+        let rec_r = run_index(tmp, [], true)
+        assert(rec_r is .Ok(_))
+        let recovered = match rec_r { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); p_rm_rf(fresh); assert(false); return } }
+        assert(recovered.nodes_count < with_junk.nodes_count)
+        assert(recovered.files_indexed == 1u32)
+
+        // Compare against fresh init of the exact same single-file tree
+        p_write("$fresh/a.ts", a_src)
+        let fresh_r = run_index(fresh, [], true)
+        assert(fresh_r is .Ok(_))
+        if fresh_r is .Ok(fc) {
+            assert(recovered.nodes_count == fc.nodes_count)
+            assert(recovered.edges_count == fc.edges_count)
+        }
+
+        let st_chk = status_cold("$tmp/.spannercg-blood/graph.bcg")
+        assert(st_chk is .Ok(_))
+        if st_chk is .Ok(h) {
+            assert(h.n_files == 1u32 && h.n_nodes > 0u32 && h.n_edges > 0u32)
+        }
+
+        p_rm_rf(tmp)
+        p_rm_rf(fresh)
+    }
+}
+
+// ===========================================================================
+// 8. `mcp-initialize.test.ts` (#172, #621)
+// ===========================================================================
+
+test "port/s10: mcp-initialize (#172, #621) handshake returns protocolVersion, serverInfo, tools capability, and empty resources/prompts lists" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_mcp_init")
+        let tmp_home = p_mk_tmp("s10_mcp_init_home")
+
+        // Unindexed dir: initialize + resources/list + prompts/list (#172, #621)
+        let payload = s10_join_lines([
+            s10_mcp_init_line(0u64, "file://$tmp", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_req_line(1u64, "resources/list", "{}"),
+            s10_mcp_req_line(2u64, "prompts/list", "{}"),
+        ])
+
+        let (rc, out, _err) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            s10_run_mcp_captured(tmp, payload)
+        }
+        assert(rc == 0u8)
+
+        let r0 = s10_find_rpc_by_id(out, 0u64)
+        assert(r0 is .Some(_))
+        if r0 is .Some(v0) {
+            let jrpc = if v0.get_view("jsonrpc") is .Some(jv) { jv.as_str() == .Some("2.0") } else { false }
+            assert(jrpc)
+            assert(v0.get_view("result") is .Some(_))
+            if v0.get_view("result") is .Some(res) {
+                assert(res.get_view("protocolVersion") is .Some(_))
+                let has_tools_cap = if res.get_view("capabilities") is .Some(caps) {
+                    caps.get_view("tools") is .Some(_)
+                } else { false }
+                assert(has_tools_cap)
+                let srv_name = if res.get_view("serverInfo") is .Some(si) {
+                    if si.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                } else { "" }
+                assert(srv_name == "spannercg")
+            }
+        }
+
+        // #621: resources/list and prompts/list MUST answer with empty arrays, NOT -32601!
+        let r1 = s10_find_rpc_by_id(out, 1u64)
+        assert(r1 is .Some(_))
+        if r1 is .Some(v1) {
+            assert(!s10_rpc_has_error_obj(v1))
+            let ok_res = if v1.get_view("result") is .Some(res) {
+                if res.get_view("resources") is .Some(arr) { arr.is_array() && arr.len() == 0u64 } else { false }
+            } else { false }
+            assert(ok_res)
+        }
+
+        let r2 = s10_find_rpc_by_id(out, 2u64)
+        assert(r2 is .Some(_))
+        if r2 is .Some(v2) {
+            assert(!s10_rpc_has_error_obj(v2))
+            let ok_pr = if v2.get_view("result") is .Some(res) {
+                if res.get_view("prompts") is .Some(arr) { arr.is_array() && arr.len() == 0u64 } else { false }
+            } else { false }
+            assert(ok_pr)
+        }
+
+        // Indexed dir handshake also succeeds with serverInfo.name == "spannercg"
+        p_write("$tmp/a.ts", "export function ping(): number { return 1; }\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let p_idx = s10_join_lines([
+            s10_mcp_init_line(0u64, "file://$tmp", false),
+            s10_mcp_initialized_line(),
+        ])
+        let (rc2, out2, _err2) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            s10_run_mcp_captured(tmp, p_idx)
+        }
+        assert(rc2 == 0u8)
+        let r0_idx = s10_find_rpc_by_id(out2, 0u64)
+        assert(r0_idx is .Some(_))
+        if r0_idx is .Some(v0) {
+            if v0.get_view("result") is .Some(res) {
+                let srv = if res.get_view("serverInfo") is .Some(si) {
+                    if si.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                } else { "" }
+                assert(srv == "spannercg")
+            }
+        }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 9. `mcp-files-path-normalization.test.ts` (#426)
+// ===========================================================================
+
+test "port/s10: mcp-files-path-normalization (#426) root-ish filters, slash/dot/backslash variants, and sibling prefix boundary" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Direct unit coverage for all 7 root-ish filters
+        let rootish: Vec<str> = ["/", ".", "./", "", "\\", "//", ".//"]
+        for ri in 0..rootish.len() {
+            assert(normalize_mcp_dir_filter(rootish[ri]) == "")
+            assert(mcp_path_matches_dir("src/index.ts", normalize_mcp_dir_filter(rootish[ri])))
+        }
+        assert(normalize_mcp_dir_filter("/src") == "src")
+        assert(normalize_mcp_dir_filter("./src") == "src")
+        assert(normalize_mcp_dir_filter("src/") == "src")
+        assert(normalize_mcp_dir_filter("src\\components") == "src/components")
+        assert(mcp_path_matches_dir("src/index.ts", "src"))
+        assert(!mcp_path_matches_dir("src-utils/helper.ts", "src"))
+
+        // Full E2E via `run_mcp_server` + `spannercg_files`
+        let tmp = p_mk_tmp("s10_mcp_files_norm")
+        let tmp_home = p_mk_tmp("s10_mcp_files_norm_home")
+        p_mkdir_p("$tmp/src/components")
+        p_mkdir_p("$tmp/src-utils")
+        p_mkdir_p("$tmp/tests")
+        p_write("$tmp/src/index.ts", "export const x = 1;\n")
+        p_write("$tmp/src/components/Button.ts", "export const Button = () => 1;\n")
+        p_write("$tmp/tests/a.test.ts", "export const t = 1;\n")
+        p_write("$tmp/src-utils/helper.ts", "export const h = 1;\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+
+        let b = std.bytes.Bytes.with_capacity(4096u64)
+        b.push_str(s10_mcp_init_line(0u64, "", false))
+        b.push_str(s10_mcp_initialized_line())
+        for ri in 0..rootish.len() {
+            let cid = ri + 1u64
+            let rq = s10_json_quote(rootish[ri])
+            b.push_str(s10_mcp_call_line(cid, "spannercg_files", "{\"path\":$rq}"))
+        }
+        b.push_str(s10_mcp_call_line(20u64, "spannercg_files", "{\"path\":\"src\"}"))
+        b.push_str(s10_mcp_call_line(21u64, "spannercg_files", "{\"path\":\"/src\"}"))
+        b.push_str(s10_mcp_call_line(22u64, "spannercg_files", "{\"path\":\"./src\"}"))
+        b.push_str(s10_mcp_call_line(23u64, "spannercg_files", "{\"path\":\"src/\"}"))
+        b.push_str(s10_mcp_call_line(24u64, "spannercg_files", "{\"path\":\"src\\\\components\"}"))
+        let payload = bytes_into_str_opt(move b) ?? ""
+
+        let (rc, out, _err) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, payload)
+        }
+        assert(rc == 0u8)
+
+        // All 7 root-ish filters return all project files
+        for ri in 0..rootish.len() {
+            let cid = ri + 1u64
+            let ro = s10_find_rpc_by_id(out, cid)
+            assert(ro is .Some(_))
+            if ro is .Some(rv) {
+                assert(!s10_rpc_tool_is_error(rv))
+                let txt = s10_rpc_tool_text(rv)
+                assert(txt.contains("src/index.ts"))
+                assert(txt.contains("src/components/Button.ts"))
+                assert(txt.contains("tests/a.test.ts"))
+            }
+        }
+
+        // `src`, `/src`, `./src`, `src/`: include src/, exclude tests/ and sibling src-utils/
+        for id in 20u64..24u64 {
+            let ro = s10_find_rpc_by_id(out, id)
+            assert(ro is .Some(_))
+            if ro is .Some(rv) {
+                assert(!s10_rpc_tool_is_error(rv))
+                let txt = s10_rpc_tool_text(rv)
+                assert(txt.contains("src/index.ts"))
+                assert(txt.contains("src/components/Button.ts"))
+                assert(!txt.contains("tests/a.test.ts"))
+                assert(!txt.contains("src-utils/helper.ts"))
+            }
+        }
+
+        // Backslash `src\components` matches Button.ts only
+        let r24 = s10_find_rpc_by_id(out, 24u64)
+        assert(r24 is .Some(_))
+        if r24 is .Some(v24) {
+            assert(!s10_rpc_tool_is_error(v24))
+            let txt = s10_rpc_tool_text(v24)
+            assert(txt.contains("src/components/Button.ts"))
+            assert(!txt.contains("src/index.ts"))
+        }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 10. `mcp-tool-allowlist.test.ts`
+// ===========================================================================
+
+test "port/s10: mcp-tool-allowlist default explore-only list, short/full CSV filtering, whitespace, and execute defense-in-depth" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_mcp_allowlist")
+        let tmp_home = p_mk_tmp("s10_mcp_allowlist_home")
+        let list_payload = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_req_line(1u64, "tools/list", "{}"),
+        ])
+
+        // 1. Unset SPANNERCG_MCP_TOOLS exposes ONLY spannercg_explore by default
+        let (_, out_def, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            s10_run_mcp_captured(tmp, list_payload)
+        }
+        if s10_find_rpc_by_id(out_def, 1u64) is .Some(rv) {
+            let names = s10_rpc_tool_names(rv)
+            assert(names.len() == 1u64 && names[0] == "spannercg_explore")
+        } else { assert(false) }
+
+        // 2. Re-enable unlisted tool via allowlist: `explore,impact`
+        let (_, out_imp, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "explore,impact")
+            s10_run_mcp_captured(tmp, list_payload)
+        }
+        if s10_find_rpc_by_id(out_imp, 1u64) is .Some(rv) {
+            let names = s10_rpc_tool_names(rv)
+            assert(names.len() == 2u64 && names[0] == "spannercg_explore" && names[1] == "spannercg_impact")
+        } else { assert(false) }
+
+        // 3. Filter ListTools to short names: `explore,search,node`
+        let (_, out_3, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "explore,search,node")
+            s10_run_mcp_captured(tmp, list_payload)
+        }
+        if s10_find_rpc_by_id(out_3, 1u64) is .Some(rv) {
+            let names = s10_rpc_tool_names(rv)
+            assert(names.len() == 3u64 && names[0] == "spannercg_explore" && names[1] == "spannercg_node" && names[2] == "spannercg_search")
+        } else { assert(false) }
+
+        // 4. Fully-qualified names + whitespace: ` spannercg_explore , search `
+        let (_, out_fq, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", " spannercg_explore , search ")
+            s10_run_mcp_captured(tmp, list_payload)
+        }
+        if s10_find_rpc_by_id(out_fq, 1u64) is .Some(rv) {
+            let names = s10_rpc_tool_names(rv)
+            assert(names.len() == 2u64 && names[0] == "spannercg_explore" && names[1] == "spannercg_search")
+        } else { assert(false) }
+
+        // 5. Whitespace-only value treated as unset (default explore-only surface)
+        let (_, out_ws, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "   ")
+            s10_run_mcp_captured(tmp, list_payload)
+        }
+        if s10_find_rpc_by_id(out_ws, 1u64) is .Some(rv) {
+            let names = s10_rpc_tool_names(rv)
+            assert(names.len() == 1u64 && names[0] == "spannercg_explore")
+        } else { assert(false) }
+
+        // 6. Rejects disabled tool on execute (defense in depth)
+        let call_dis = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(2u64, "spannercg_explore", "{\"query\":\"x\"}"),
+        ])
+        let (_, out_dis, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "node")
+            s10_run_mcp_captured(tmp, call_dis)
+        }
+        if s10_find_rpc_by_id(out_dis, 2u64) is .Some(rv) {
+            let is_err = s10_rpc_tool_is_error(rv) || s10_rpc_has_error_obj(rv)
+            assert(is_err)
+            let txt = s10_rpc_tool_text(rv)
+            if !txt.is_empty() {
+                assert(txt.contains("SPANNERCG_MCP_TOOLS") && txt.contains("disabled"))
+            }
+        } else { assert(false) }
+
+        // 7. Lets an allowlisted tool past the guard
+        let call_ok = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(3u64, "spannercg_search", "{\"query\":\"x\"}"),
+        ])
+        let (_, out_ok, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "search")
+            s10_run_mcp_captured(tmp, call_ok)
+        }
+        if s10_find_rpc_by_id(out_ok, 3u64) is .Some(rv) {
+            let txt = s10_rpc_tool_text(rv)
+            assert(!txt.contains("disabled"))
+            assert(!txt.contains("SPANNERCG_MCP_TOOLS"))
+        } else { assert(false) }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 11. `mcp-tool-annotations.test.ts` (#1018)
+// ===========================================================================
+
+test "port/s10: mcp-tool-annotations (#1018) read-only annotations on every tool across unindexed and indexed surfaces" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_mcp_annot")
+        let tmp_home = p_mk_tmp("s10_mcp_annot_home")
+        let list_payload = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_req_line(1u64, "tools/list", "{}"),
+        ])
+
+        // 1. No-default-project surface: every tool has readOnly annotations + required projectPath (except list_repos)
+        let (_, out_un, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, list_payload)
+        }
+        if s10_find_rpc_by_id(out_un, 1u64) is .Some(rv) {
+            if rv.get_view("result") is .Some(res) {
+                if res.get_view("tools") is .Some(tv) {
+                    assert(tv.len() > 0u64)
+                    for i in 0..tv.len() {
+                        if tv.at_view(i) is .Some(tool) {
+                            s10_assert_tool_readonly_annotations(tool)
+                            let tname = if tool.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                            if tname == "spannercg_list_repos" { continue }
+                            let req_has_pp = if tool.get_view("inputSchema") is .Some(sc) {
+                                if sc.get_view("required") is .Some(req) { s10_json_str_list_has(req, "projectPath") } else { false }
+                            } else { false }
+                            assert(req_has_pp)
+                        }
+                    }
+                } else { assert(false) }
+            } else { assert(false) }
+        } else { assert(false) }
+
+        // 2. Indexed project surface: every tool keeps readOnly annotations, incl. spannercg_explore with budget suffix
+        p_write("$tmp/pay.ts", "export function processPayment(amount: number): boolean { return amount > 0; }\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+
+        let (_, out_idx, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, list_payload)
+        }
+        if s10_find_rpc_by_id(out_idx, 1u64) is .Some(rv) {
+            if rv.get_view("result") is .Some(res) {
+                if res.get_view("tools") is .Some(tv) {
+                    assert(tv.len() > 0u64)
+                    let saw_explore = false
+                    for i in 0..tv.len() {
+                        if tv.at_view(i) is .Some(tool) {
+                            s10_assert_tool_readonly_annotations(tool)
+                            let tname = if tool.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                            if tname == "spannercg_explore" {
+                                saw_explore = true
+                                let desc = if tool.get_view("description") is .Some(dv) { dv.as_str() ?? "" } else { "" }
+                                assert(desc.contains("Budget: make at most"))
+                            }
+                        }
+                    }
+                    assert(saw_explore)
+                } else { assert(false) }
+            } else { assert(false) }
+        } else { assert(false) }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 12. `mcp-unindexed.test.ts` (#964)
+// ===========================================================================
+
+test "port/s10: mcp-unindexed (#964) per-project instructions, tools exposed on unindexed root, monorepo projectPath query, and indexed playbook" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_mcp_unindexed")
+        let tmp_home = p_mk_tmp("s10_mcp_unindexed_home")
+        p_write("$tmp/index.ts", "export const x = 1;\n")
+
+        // 1 & 2. Unindexed root: per-project instructions + tools/list exposes spannercg_explore
+        let p_un = s10_join_lines([
+            s10_mcp_init_line(0u64, "file://$tmp", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_req_line(1u64, "tools/list", "{}"),
+        ])
+        let (_, out_un, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            s10_run_mcp_captured(tmp, p_un)
+        }
+        if s10_find_rpc_by_id(out_un, 0u64) is .Some(v0) {
+            let instr = if v0.get_view("result") is .Some(res) {
+                if res.get_view("instructions") is .Some(iv) { iv.as_str() ?? "" } else { "" }
+            } else { "" }
+            assert(!ascii_lower(instr).contains("inactive"))
+            assert(instr.contains("projectPath"))
+            assert(instr.contains("spannercg_explore"))
+            assert(instr.contains("spannercg index") || instr.contains("spannercg-blood index"))
+            assert(!instr.contains("## How to query"))
+        } else { assert(false) }
+
+        if s10_find_rpc_by_id(out_un, 1u64) is .Some(v1) {
+            let names = s10_rpc_tool_names(v1)
+            assert(names.len() >= 1u64)
+            assert(names.contains("spannercg_explore"))
+        } else { assert(false) }
+
+        // 3. Monorepo sub-project: unindexed root, indexed `service_a` reached via `projectPath`
+        let svc = "$tmp/service_a"
+        p_mkdir_p(svc)
+        p_write("$svc/auth.ts", "export function validateToken(t: string): boolean { return !!t; }\n")
+        assert(run_index(svc, [], false) is .Ok(_))
+
+        let svc_q = s10_json_quote(svc)
+        let p_mono = s10_join_lines([
+            s10_mcp_init_line(0u64, "file://$tmp", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_search", "{\"query\":\"validateToken\",\"projectPath\":$svc_q}"),
+        ])
+        let (_, out_mono, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, p_mono)
+        }
+        if s10_find_rpc_by_id(out_mono, 1u64) is .Some(v1) {
+            assert(!s10_rpc_tool_is_error(v1))
+            let txt = s10_rpc_tool_text(v1)
+            assert(txt.contains("validateToken"))
+            assert(!txt.contains("not indexed") && !txt.contains("isn't indexed"))
+        } else { assert(false) }
+
+        // 4. Indexed workspace: full playbook + tools exposed
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let (_, out_idx, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            s10_run_mcp_captured(tmp, p_un)
+        }
+        if s10_find_rpc_by_id(out_idx, 0u64) is .Some(v0) {
+            let instr = if v0.get_view("result") is .Some(res) {
+                if res.get_view("instructions") is .Some(iv) { iv.as_str() ?? "" } else { "" }
+            } else { "" }
+            assert(instr.contains("How to query"))
+            assert(!ascii_lower(instr).contains("inactive"))
+        } else { assert(false) }
+        if s10_find_rpc_by_id(out_idx, 1u64) is .Some(v1) {
+            let names = s10_rpc_tool_names(v1)
+            assert(names.len() >= 1u64 && names.contains("spannercg_explore"))
+        } else { assert(false) }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+test "port/s10: mcp-unindexed no-error guidance on unindexed/no-default, hard error on /etc, and search kind='type'" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp_un = p_mk_tmp("s10_noerr_un")
+        let tmp_target = p_mk_tmp("s10_noerr_target")
+        let tmp_kind = p_mk_tmp("s10_noerr_kind")
+        let tmp_home = p_mk_tmp("s10_noerr_home")
+
+        // 5, 6, 7: unindexed cross-project guidance, no-default guidance, hard error on `/etc`
+        let target_q = s10_json_quote(tmp_target)
+        let p_ne = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_search", "{\"query\":\"anything\",\"projectPath\":$target_q}"),
+            s10_mcp_call_line(2u64, "spannercg_search", "{\"query\":\"anything\"}"),
+            s10_mcp_call_line(3u64, "spannercg_search", "{\"query\":\"anything\",\"projectPath\":\"/etc\"}"),
+        ])
+
+        let (_, out_ne, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp_un, p_ne)
+        }
+
+        // Cross-project unindexed -> SUCCESS-shaped guidance (isError false/absent)
+        if s10_find_rpc_by_id(out_ne, 1u64) is .Some(v1) {
+            assert(!s10_rpc_tool_is_error(v1))
+            let txt = s10_rpc_tool_text(v1)
+            assert(txt.contains("not indexed") || txt.contains("isn't indexed"))
+            assert(txt.contains("index"))
+        } else { assert(false) }
+
+        // No default project -> SUCCESS-shaped guidance mentioning projectPath
+        if s10_find_rpc_by_id(out_ne, 2u64) is .Some(v2) {
+            assert(!s10_rpc_tool_is_error(v2))
+            let txt = s10_rpc_tool_text(v2)
+            assert(txt.contains("projectPath"))
+        } else { assert(false) }
+
+        // Sensitive path `/etc` -> HARD error (`isError: true`), no retry encouragement
+        if s10_find_rpc_by_id(out_ne, 3u64) is .Some(v3) {
+            assert(s10_rpc_tool_is_error(v3))
+            let txt = s10_rpc_tool_text(v3)
+            assert(!txt.contains("retry the call once"))
+        } else { assert(false) }
+
+        // 8. `kind: 'type'` finds TypeScript type aliases
+        p_write("$tmp_kind/types.ts", "export type PaymentMethod = { id: string };\nexport function pay(): void {}\n")
+        assert(run_index(tmp_kind, [], false) is .Ok(_))
+        let p_k = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_search", "{\"query\":\"PaymentMethod\",\"kind\":\"type\"}"),
+        ])
+        let (_, out_k, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp_kind, p_k)
+        }
+        if s10_find_rpc_by_id(out_k, 1u64) is .Some(vk) {
+            assert(!s10_rpc_tool_is_error(vk))
+            let txt = s10_rpc_tool_text(vk)
+            assert(txt.contains("PaymentMethod"))
+            assert(txt != "[]" && !txt.contains("No results found"))
+        } else { assert(false) }
+
+        p_rm_rf(tmp_un)
+        p_rm_rf(tmp_target)
+        p_rm_rf(tmp_kind)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 13. `mcp-stale-slice.test.ts` (#1474)
+// ===========================================================================
+
+test "port/s10: mcp-stale-slice (#1474) disk-drift guard on spannercg_node and spannercg_explore across cross-project, small fallback, identical rewrite, resync, and default" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let fx_dir = p_mk_tmp("s10_stale_fx")
+        let other_dir = p_mk_tmp("s10_stale_other")
+        let tmp_home = p_mk_tmp("s10_stale_home")
+        p_mkdir_p("$fx_dir/src")
+        p_mkdir_p("$other_dir/src")
+        let big_orig = s10_big_file_content()
+        let small_orig = "export function smallTarget(n: number): number {\n  return n * 2;\n}\n"
+        p_write("$fx_dir/src/big.ts", big_orig)
+        p_write("$fx_dir/src/small.ts", small_orig)
+        p_write("$other_dir/src/unrelated.ts", "export function unrelated() { return 0; }\n")
+        assert(run_index(fx_dir, [], false) is .Ok(_))
+        assert(run_index(other_dir, [], false) is .Ok(_))
+
+        let fx_q = s10_json_quote(fx_dir)
+
+        // 3. Identical rewrite (mtime churn, same bytes) must NOT trip the guard
+        p_write("$fx_dir/src/big.ts", big_orig)
+        let p_same = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_node", "{\"symbol\":\"orchestrate\",\"includeCode\":true,\"projectPath\":$fx_q}"),
+        ])
+        let (_, out_same, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(other_dir, p_same)
+        }
+        if s10_find_rpc_by_id(out_same, 1u64) is .Some(vs) {
+            let txt = s10_rpc_tool_text(vs)
+            assert(!txt.contains("changed on disk"))
+            assert(txt.contains("export function orchestrate"))
+        } else { assert(false) }
+
+        // Now shift `big.ts` (+45 lines at top) and `small.ts` (+2 lines at top) without syncing
+        let prelude = s10_inserted_prelude()
+        p_write("$fx_dir/src/big.ts", "$prelude$big_orig")
+        p_write("$fx_dir/src/small.ts", "/** new first line */\nexport const shift = 1;\n$small_orig")
+
+        // 1, 2, 4: Cross-project queries via `other_dir` server with `projectPath: fx_dir`
+        let p_drift = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_node", "{\"symbol\":\"orchestrate\",\"includeCode\":true,\"projectPath\":$fx_q}"),
+            s10_mcp_call_line(2u64, "spannercg_node", "{\"symbol\":\"smallTarget\",\"includeCode\":true,\"projectPath\":$fx_q}"),
+            s10_mcp_call_line(3u64, "spannercg_explore", "{\"query\":\"orchestrate handler3\",\"projectPath\":$fx_q}"),
+        ])
+        let (_, out_d, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(other_dir, p_drift)
+        }
+
+        // Case 1: big drifted file NEVER serves handler76/handler77 under `orchestrate`
+        if s10_find_rpc_by_id(out_d, 1u64) is .Some(v1) {
+            assert(!s10_rpc_tool_is_error(v1))
+            let txt = s10_rpc_tool_text(v1)
+            assert(!txt.contains("-h76"))
+            assert(!txt.contains("handler77"))
+            assert(txt.contains("changed on disk after it was last indexed"))
+            assert(txt.contains("orchestrate"))
+        } else { assert(false) }
+
+        // Case 2: small drifted file falls back to full CURRENT source
+        if s10_find_rpc_by_id(out_d, 2u64) is .Some(v2) {
+            assert(!s10_rpc_tool_is_error(v2))
+            let txt = s10_rpc_tool_text(v2)
+            assert(txt.contains("full CURRENT source"))
+            assert(txt.contains("new first line"))
+            assert(txt.contains("smallTarget"))
+        } else { assert(false) }
+
+        // Case 4: spannercg_explore omits (never mis-slices) big drifted file and flags shifted lines
+        if s10_find_rpc_by_id(out_d, 3u64) is .Some(v3) {
+            assert(!s10_rpc_tool_is_error(v3))
+            let txt = s10_rpc_tool_text(v3)
+            assert(txt.contains("changed on disk after the last index sync"))
+            assert(!txt.contains("-step0-h"))
+            assert(txt.contains("may be shifted"))
+        } else { assert(false) }
+
+        // Case 6: guard also fires on the default project when no watcher is running
+        let p_def = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_node", "{\"symbol\":\"orchestrate\",\"includeCode\":true}"),
+        ])
+        let (_, out_def, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(fx_dir, p_def)
+        }
+        if s10_find_rpc_by_id(out_def, 1u64) is .Some(vd) {
+            let txt = s10_rpc_tool_text(vd)
+            assert(!txt.contains("handler77"))
+            assert(txt.contains("changed on disk after it was last indexed"))
+        } else { assert(false) }
+
+        // Case 5: re-syncing restores normal output with no drift markers
+        assert(run_sync_delta(fx_dir, [], false) is .Ok(_))
+        let (_, out_ok, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(other_dir, p_same)
+        }
+        if s10_find_rpc_by_id(out_ok, 1u64) is .Some(vok) {
+            let txt = s10_rpc_tool_text(vok)
+            assert(!txt.contains("changed on disk"))
+            assert(txt.contains("export function orchestrate"))
+            assert(txt.contains("src/big.ts:"))
+        } else { assert(false) }
+
+        p_rm_rf(fx_dir)
+        p_rm_rf(other_dir)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 14. `mcp-staleness-banner.test.ts` (#403, #876)
+// ===========================================================================
+
+test "port/s10: mcp-staleness-banner (#403, #876) pending edit banner vs footer, post-sync clear, and watch loop reconciliation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_stale_banner")
+        let tmp_home = p_mk_tmp("s10_stale_banner_home")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/alpha-only.ts", "export function alphaOnly() { return 1; }\n")
+        p_write("$tmp/src/bravo-only.ts", "export function bravoOnly() { return 2; }\n")
+        p_write("$tmp/src/charlie-only.ts", "export function charlieOnly() { return 3; }\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+
+        // 1. Edit alpha-only.ts without syncing -> search referencing alpha-only.ts prepends stale banner
+        p_write("$tmp/src/alpha-only.ts", "export function alphaOnly() { return 99; }\n")
+        let p_alpha = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_search", "{\"query\":\"alphaOnly\"}"),
+        ])
+        let (_, out1, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, p_alpha)
+        }
+        if s10_find_rpc_by_id(out1, 1u64) is .Some(v1) {
+            assert(!s10_rpc_tool_is_error(v1))
+            let txt = s10_rpc_tool_text(v1)
+            assert(txt.starts_with("⚠️"))
+            assert(txt.contains("src/alpha-only.ts"))
+            assert(txt.contains("alphaOnly"))
+        } else { assert(false) }
+
+        // 2. Sync alpha, then edit bravo-only.ts while querying alphaOnly -> footer (not banner)
+        assert(run_sync_delta(tmp, [], false) is .Ok(_))
+        p_write("$tmp/src/bravo-only.ts", "export function bravoOnly() { return 22; }\n")
+        let (_, out2, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, p_alpha)
+        }
+        if s10_find_rpc_by_id(out2, 1u64) is .Some(v2) {
+            let txt = s10_rpc_tool_text(v2)
+            assert(!txt.starts_with("⚠️"))
+            assert(txt.contains("elsewhere in this project are pending index sync"))
+            assert(txt.contains("src/bravo-only.ts"))
+        } else { assert(false) }
+
+        // 3. Single watch cycle syncs pending edit and drops banner/footer
+        let wres = provide { std.sys.Stdio.Capture } { run_watch_loop(tmp, false, 1u32) }
+        assert(wres is .Ok(_))
+        if wres is .Ok(syncs) { assert(syncs >= 1u32) }
+
+        let p_clean = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_search", "{\"query\":\"alphaOnly\"}"),
+            s10_mcp_call_line(2u64, "spannercg_status", "{}"),
+        ])
+        let (_, out3, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, p_clean)
+        }
+        if s10_find_rpc_by_id(out3, 1u64) is .Some(v3) {
+            let txt = s10_rpc_tool_text(v3)
+            assert(!txt.starts_with("⚠️"))
+            assert(!txt.contains("elsewhere in this project are pending index sync"))
+        } else { assert(false) }
+        if s10_find_rpc_by_id(out3, 2u64) is .Some(vs) {
+            assert(!s10_rpc_tool_text(vs).starts_with("⚠️"))
+        } else { assert(false) }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 15. `mcp-require-project-path.test.ts` (#993)
+// ===========================================================================
+
+test "port/s10: mcp-require-project-path (#993) unindexed server requires projectPath on all project tools while indexed keeps it optional" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp_un = p_mk_tmp("s10_reqpp_un")
+        let tmp_idx = p_mk_tmp("s10_reqpp_idx")
+        let tmp_home = p_mk_tmp("s10_reqpp_home")
+        let list_payload = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_req_line(1u64, "tools/list", "{}"),
+        ])
+
+        // 1. Unindexed server marks projectPath required on spannercg_explore while keeping `query`
+        let (_, out_ex, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "explore")
+            s10_run_mcp_captured(tmp_un, list_payload)
+        }
+        if s10_find_rpc_by_id(out_ex, 1u64) is .Some(rv) {
+            if rv.get_view("result") is .Some(res) {
+                if res.get_view("tools") is .Some(tv) {
+                    assert(tv.len() == 1u64)
+                    if tv.at_view(0u64) is .Some(tool) {
+                        if tool.get_view("inputSchema") is .Some(sc) {
+                            if sc.get_view("required") is .Some(req) {
+                                assert(s10_json_str_list_has(req, "projectPath"))
+                                assert(s10_json_str_list_has(req, "query"))
+                            } else { assert(false) }
+                        } else { assert(false) }
+                    }
+                } else { assert(false) }
+            }
+        } else { assert(false) }
+
+        // 2. Requires projectPath on EVERY exposed tool incl. `status` (which has no other required arg!)
+        let (_, out_3, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "explore,node,status")
+            s10_run_mcp_captured(tmp_un, list_payload)
+        }
+        if s10_find_rpc_by_id(out_3, 1u64) is .Some(rv) {
+            let names = s10_rpc_tool_names(rv)
+            assert(names.len() == 3u64 && names[0] == "spannercg_explore" && names[1] == "spannercg_node" && names[2] == "spannercg_status")
+            if rv.get_view("result") is .Some(res) {
+                if res.get_view("tools") is .Some(tv) {
+                    for i in 0..tv.len() {
+                        if tv.at_view(i) is .Some(tool) {
+                            let ok_pp = if tool.get_view("inputSchema") is .Some(sc) {
+                                if sc.get_view("required") is .Some(req) { s10_json_str_list_has(req, "projectPath") } else { false }
+                            } else { false }
+                            assert(ok_pp)
+                        }
+                    }
+                }
+            }
+        } else { assert(false) }
+
+        // 3. Runtime backstop: missing projectPath with no default is still SUCCESS-shaped guidance
+        let p_miss = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_explore", "{\"query\":\"anything\"}"),
+        ])
+        let (_, out_miss, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            s10_run_mcp_captured(tmp_un, p_miss)
+        }
+        if s10_find_rpc_by_id(out_miss, 1u64) is .Some(vm) {
+            assert(!s10_rpc_tool_is_error(vm))
+            assert(s10_rpc_tool_text(vm).contains("projectPath"))
+        } else { assert(false) }
+
+        // 4 & 5. Indexed project keeps projectPath OPTIONAL and bare call falls back to default project
+        p_write("$tmp_idx/pay.ts", "export function processPayment(amount: number): boolean { return amount > 0; }\n")
+        assert(run_index(tmp_idx, [], false) is .Ok(_))
+        let p_idx = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_req_line(1u64, "tools/list", "{}"),
+            s10_mcp_call_line(2u64, "spannercg_explore", "{\"query\":\"processPayment\"}"),
+        ])
+        let (_, out_idx, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "explore")
+            s10_run_mcp_captured(tmp_idx, p_idx)
+        }
+        if s10_find_rpc_by_id(out_idx, 1u64) is .Some(rv) {
+            if rv.get_view("result") is .Some(res) {
+                if res.get_view("tools") is .Some(tv) {
+                    if tv.at_view(0u64) is .Some(tool) {
+                        if tool.get_view("inputSchema") is .Some(sc) {
+                            if sc.get_view("required") is .Some(req) {
+                                assert(req.len() == 1u64 && s10_json_str_list_has(req, "query"))
+                                assert(!s10_json_str_list_has(req, "projectPath"))
+                            } else { assert(false) }
+                        }
+                    }
+                }
+            }
+        } else { assert(false) }
+        if s10_find_rpc_by_id(out_idx, 2u64) is .Some(v2) {
+            assert(!s10_rpc_tool_is_error(v2))
+            let txt = s10_rpc_tool_text(v2)
+            assert(txt.contains("processPayment"))
+            assert(!txt.contains("not indexed"))
+        } else { assert(false) }
+
+        p_rm_rf(tmp_un)
+        p_rm_rf(tmp_idx)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 16. `mcp-roots.test.ts` (#196)
+// ===========================================================================
+
+test "port/s10: mcp-roots (#196) explicit rootUri resolution, actionable no-root guidance naming cwd, and roots/list protocol" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let cwd_dir = p_mk_tmp("s10_roots_cwd")
+        let proj_dir = p_mk_tmp("s10_roots_proj")
+        let tmp_home = p_mk_tmp("s10_roots_home")
+        p_write("$proj_dir/app.ts", "export function bootApp(): number { return 1; }\n")
+        assert(run_index(proj_dir, [], false) is .Ok(_))
+
+        // 1. Explicit rootUri resolves projectDir without asking for roots/list
+        let p_uri = s10_join_lines([
+            s10_mcp_init_line(0u64, "file://$proj_dir", true),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_status", "{}"),
+        ])
+        let (_, out_uri, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(cwd_dir, p_uri)
+        }
+        assert(!s10_has_rpc_method(out_uri, "roots/list"))
+        if s10_find_rpc_by_id(out_uri, 1u64) is .Some(v1) {
+            let txt = s10_rpc_tool_text(v1)
+            assert(txt.contains("files=1") || txt.contains("SpannerCG Status"))
+            assert(!txt.contains("not indexed") && !txt.contains("No SpannerCG project is loaded"))
+        } else { assert(false) }
+
+        // 2. No rootUri and no roots capability -> actionable error naming cwdDir basename and no roots/list request
+        let p_none = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_status", "{}"),
+        ])
+        let (_, out_none, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(cwd_dir, p_none)
+        }
+        assert(!s10_has_rpc_method(out_none, "roots/list"))
+        if s10_find_rpc_by_id(out_none, 1u64) is .Some(v1) {
+            let txt = s10_rpc_tool_text(v1)
+            assert(txt.contains("projectPath"))
+            assert(txt.contains(s10_basename(cwd_dir)))
+        } else { assert(false) }
+
+        // 3. No rootUri + roots capability advertised -> server requests `roots/list`
+        let p_roots = s10_join_lines([
+            s10_mcp_init_line(0u64, "", true),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_status", "{}"),
+        ])
+        let (_, out_roots, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(cwd_dir, p_roots)
+        }
+        assert(s10_has_rpc_method(out_roots, "roots/list"))
+
+        p_rm_rf(cwd_dir)
+        p_rm_rf(proj_dir)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 17. `mcp-catchup-gate.test.ts` (#905)
+// ===========================================================================
+
+test "port/s10: mcp-catchup-gate (#905) deleted-file reconciliation before first MCP search and zero-file drain" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_catchup")
+        let tmp_home = p_mk_tmp("s10_catchup_home")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/survivor.ts", "export function survivor() { return 1; }\n")
+        p_write("$tmp/src/deleted-later.ts", "export function deletedLater() { return 2; }\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+
+        // Delete `deleted-later.ts` while no MCP server is running; first MCP search MUST NOT serve deleted file
+        let _ = fs_remove_quiet("$tmp/src/deleted-later.ts")
+        let p_del = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_search", "{\"query\":\"deletedLater\"}"),
+            s10_mcp_call_line(2u64, "spannercg_search", "{\"query\":\"survivor\"}"),
+        ])
+        let (_, out_del, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, p_del)
+        }
+        if s10_find_rpc_by_id(out_del, 1u64) is .Some(v1) {
+            assert(!s10_rpc_tool_is_error(v1))
+            assert(!s10_rpc_tool_text(v1).contains("src/deleted-later.ts"))
+        } else { assert(false) }
+        if s10_find_rpc_by_id(out_del, 2u64) is .Some(v2) {
+            assert(!s10_rpc_tool_is_error(v2))
+            assert(s10_rpc_tool_text(v2).contains("survivor"))
+        } else { assert(false) }
+
+        // Drain project to 0 files: delete survivor.ts and reconcile -> file count converges to 0
+        let _ = fs_remove_quiet("$tmp/src/survivor.ts")
+        let s_drain = run_sync_delta(tmp, [], false)
+        assert(s_drain is .Ok(_))
+        if status_cold("$tmp/.spannercg-blood/graph.bcg") is .Ok(hdr) {
+            assert(hdr.n_files == 0u32)
+        } else { assert(false) }
+
+        let p_zero = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_search", "{\"query\":\"survivor\"}"),
+        ])
+        let (_, out_zero, _) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, p_zero)
+        }
+        if s10_find_rpc_by_id(out_zero, 1u64) is .Some(vz) {
+            assert(!s10_rpc_tool_is_error(vz))
+            assert(!s10_rpc_tool_text(vz).contains("src/survivor.ts"))
+        } else { assert(false) }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 18. `mcp-debounce-env.test.ts` (#403)
+// ===========================================================================
+
+test "port/s10: mcp-debounce-env (#403) watcher debounce constants and env override safety bounds" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Default watcher debounce (2000ms) and quick debounce within [100ms, 60000ms]
+        assert(WATCH_DEFAULT_DEBOUNCE_MS == 2000u64)
+        assert(WATCH_QUICK_DEBOUNCE_MS >= 100u64 && WATCH_QUICK_DEBOUNCE_MS <= 60_000u64)
+        assert(WATCH_MAX_DIR_LIMIT == 50_000u64)
+
+        let tmp = p_mk_tmp("s10_debounce_env")
+        p_write("$tmp/a.ts", "export function tick() { return 1; }\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+
+        // Valid and invalid SPANNERCG_WATCH_DEBOUNCE_MS values never crash watch loop
+        let env_vals: Vec<str> = ["", "   ", "100", "2000", "60000", "0", "50", "99", "60001", "-500", "abc", "500.5", "NaN", "Infinity", "1e3"]
+        for i in 0..env_vals.len() {
+            let val = env_vals[i]
+            let r = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                if !val.is_empty() { std.sys.Env.Test.set("SPANNERCG_WATCH_DEBOUNCE_MS", val) }
+                run_watch_loop(tmp, false, 1u32)
+            }
+            assert(r is .Ok(_))
+        }
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 19. `integration/mcp-input-limits.test.ts`
+// ===========================================================================
+
+test "port/s10: integration/mcp-input-limits rejects oversize query/symbol/projectPath/path/pattern and non-string projectPath" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_mcp_limits")
+        let tmp_home = p_mk_tmp("s10_mcp_limits_home")
+        p_mkdir_p("$tmp/src")
+        p_write("$tmp/src/a.ts", "export function alpha(): number { return 1; }\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+
+        // Direct guard checks
+        assert(validate_mcp_input_limit("query", "alpha", 4096u64, true) is .Ok(()))
+        assert(validate_mcp_input_limit("query", "", 4096u64, true) is .Err(_))
+        let huge_q = s10_repeat_byte('a', 20_000u64)
+        let huge_e = s10_repeat_byte('b', 50_000u64)
+        let huge_c = s10_repeat_byte('c', 15_000u64)
+        let huge_i = s10_repeat_byte('d', 11_000u64)
+        let xs_5k = s10_repeat_byte('x', 5_000u64)
+        let ys_5k = s10_repeat_byte('y', 5_000u64)
+        let huge_pp = "/tmp/$xs_5k"
+        let huge_path = "src/$ys_5k"
+        let huge_pat = s10_repeat_byte('*', 5_000u64)
+        assert(validate_mcp_input_limit("query", huge_q, 4096u64, true) is .Err(_))
+
+        // E2E through `run_mcp_server` for all 9 upstream cases
+        let q_hq = s10_json_quote(huge_q)
+        let q_he = s10_json_quote(huge_e)
+        let q_hc = s10_json_quote(huge_c)
+        let q_hi = s10_json_quote(huge_i)
+        let q_hpp = s10_json_quote(huge_pp)
+        let q_hp = s10_json_quote(huge_path)
+        let q_hpat = s10_json_quote(huge_pat)
+        let payload = s10_join_lines([
+            s10_mcp_init_line(0u64, "", false),
+            s10_mcp_initialized_line(),
+            s10_mcp_call_line(1u64, "spannercg_search", "{\"query\":\"alpha\"}"),
+            s10_mcp_call_line(2u64, "spannercg_search", "{\"query\":$q_hq}"),
+            s10_mcp_call_line(3u64, "spannercg_explore", "{\"query\":$q_he}"),
+            s10_mcp_call_line(4u64, "spannercg_callers", "{\"symbol\":$q_hc}"),
+            s10_mcp_call_line(5u64, "spannercg_impact", "{\"symbol\":$q_hi}"),
+            s10_mcp_call_line(6u64, "spannercg_search", "{\"query\":\"alpha\",\"projectPath\":$q_hpp}"),
+            s10_mcp_call_line(7u64, "spannercg_files", "{\"path\":$q_hp}"),
+            s10_mcp_call_line(8u64, "spannercg_files", "{\"pattern\":$q_hpat}"),
+            s10_mcp_call_line(9u64, "spannercg_search", "{\"query\":\"alpha\",\"projectPath\":12345}"),
+        ])
+
+        let (rc, out, _err) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            std.sys.Env.Test.set("SPANNERCG_MCP_TOOLS", "*")
+            s10_run_mcp_captured(tmp, payload)
+        }
+        assert(rc == 0u8)
+
+        // 1. Normal query succeeds
+        if s10_find_rpc_by_id(out, 1u64) is .Some(v1) {
+            assert(!s10_rpc_tool_is_error(v1))
+        } else { assert(false) }
+
+        // 2..5: oversize query/symbol rejected with "maximum length"
+        for id in 2u64..6u64 {
+            if s10_find_rpc_by_id(out, id) is .Some(rv) {
+                assert(s10_rpc_tool_is_error(rv))
+                assert(ascii_lower(s10_rpc_tool_text(rv)).contains("maximum length"))
+            } else { assert(false) }
+        }
+
+        // 6: oversize projectPath rejected mentioning projectPath
+        if s10_find_rpc_by_id(out, 6u64) is .Some(v6) {
+            assert(s10_rpc_tool_is_error(v6))
+            assert(s10_rpc_tool_text(v6).contains("projectPath"))
+        } else { assert(false) }
+
+        // 7: oversize path rejected mentioning path
+        if s10_find_rpc_by_id(out, 7u64) is .Some(v7) {
+            assert(s10_rpc_tool_is_error(v7))
+            assert(s10_rpc_tool_text(v7).contains("path"))
+        } else { assert(false) }
+
+        // 8: oversize pattern rejected mentioning pattern
+        if s10_find_rpc_by_id(out, 8u64) is .Some(v8) {
+            assert(s10_rpc_tool_is_error(v8))
+            assert(s10_rpc_tool_text(v8).contains("pattern"))
+        } else { assert(false) }
+
+        // 9: non-string projectPath (12345) rejected mentioning projectPath
+        if s10_find_rpc_by_id(out, 9u64) is .Some(v9) {
+            assert(s10_rpc_tool_is_error(v9))
+            assert(s10_rpc_tool_text(v9).contains("projectPath"))
+        } else { assert(false) }
+
+        p_rm_rf(tmp)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 20. `integration/full-pipeline.test.ts`
+// ===========================================================================
+
+test "port/s10: integration/full-pipeline 120-file synthetic TS repo init -> index -> search -> callers -> context -> multi-op sync" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s10_full_pipe")
+        let mod_count: u32 = 120u32
+        s10_gen_synthetic_project(tmp, mod_count)
+
+        let idx_r = run_index(tmp, [], false)
+        assert(idx_r is .Ok(_))
+        let st = match idx_r { .Ok(s) => s, .Err(_) => { p_rm_rf(tmp); assert(false); return } }
+        assert(st.files_indexed >= mod_count)
+        assert(st.nodes_count > mod_count * 2u32)
+
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        if load_binary_graph(bcg) is .Ok(gd) {
+            let ig = build_indexed_graph(move gd)
+
+            // searchNodes: entry & fn50
+            let entry_hits = search_symbols(ig, "entry", "", 10u64)
+            let found_entry = false
+            for i in 0..entry_hits.len() { if entry_hits[i].name == "entry" { found_entry = true } }
+            assert(found_entry)
+
+            let mid_hits = search_symbols(ig, "fn50", "", 10u64)
+            let found_mid = false
+            for i in 0..mid_hits.len() { if mid_hits[i].name == "fn50" { found_mid = true } }
+            assert(found_mid)
+
+            // getCallers of fn0 includes fn1
+            let callers_r = traverse_call_edges_cold(bcg, "fn0", "incoming", 1u32, 20u64)
+            assert(callers_r is .Ok(_))
+            if callers_r is .Ok(cs) {
+                let saw_fn1 = false
+                for i in 0..cs.len() { if cs[i].name == "fn1" { saw_fn1 = true } }
+                assert(saw_fn1)
+            }
+
+            // buildContext returns non-empty markdown
+            let ctx = build_task_context(ig, "entry function chain", 10u64, 5u64, 1500u64)
+            assert(!ctx.is_empty())
+        } else {
+            assert(false)
+        }
+
+        // Single-pass sync: add + modify + remove simultaneously
+        p_write("$tmp/src/consumer.ts", "import { entry } from './index';\nexport const result = entry();\n")
+        p_write(
+            "$tmp/src/mod0.ts",
+            "export function fn0(x: number): number { return x + 2; }\nexport function newHelper(): string { return 'new'; }\nexport class Mod0 { ping(): string { return 'mod0v2'; } }\n",
+        )
+        let _ = fs_remove_quiet("$tmp/src/mod1.ts")
+
+        let sync_r = run_sync_delta(tmp, [], false)
+        assert(sync_r is .Ok(_))
+        if sync_r is .Ok(sr) {
+            assert(sr.added_files >= 1u32)
+            assert(sr.changed_files >= 1u32)
+            assert(sr.deleted_files >= 1u32)
+        }
+
+        // New symbol findable; removed file gone
+        if query_cold_mmap(bcg, "newHelper", "", 10u64) is .Ok((nh, _)) {
+            assert(!nh.is_empty())
+        } else {
+            assert(false)
+        }
+        assert(lookup_file_cold(bcg, "src/mod1.ts") is .Err(_))
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s10: integration/full-pipeline parse-error tolerance, repeated no-op sync, and edges_count includes resolution edges" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Parse-error tolerance: broken.ts does not abort good1.ts / good2.ts
+        let tmp_err = p_mk_tmp("s10_pipe_err")
+        p_mkdir_p("$tmp_err/src")
+        p_write("$tmp_err/src/good1.ts", "export function good1(): number { return 1; }\n")
+        p_write("$tmp_err/src/good2.ts", "export function good2(): number { return 2; }\n")
+        p_write("$tmp_err/src/broken.ts", "export function broken(\n  this is { not valid typescript at all\n")
+
+        let r_err = run_index(tmp_err, [], false)
+        assert(r_err is .Ok(_))
+        if r_err is .Ok(st) { assert(st.files_indexed >= 2u32) }
+        let bcg_err = "$tmp_err/.spannercg-blood/graph.bcg"
+        if query_cold_mmap(bcg_err, "good1", "", 10u64) is .Ok((h1, _)) {
+            let ok1 = false
+            for i in 0..h1.len() { if h1[i].name == "good1" { ok1 = true } }
+            assert(ok1)
+        } else { assert(false) }
+        if query_cold_mmap(bcg_err, "good2", "", 10u64) is .Ok((h2, _)) {
+            let ok2 = false
+            for i in 0..h2.len() { if h2[i].name == "good2" { ok2 = true } }
+            assert(ok2)
+        } else { assert(false) }
+        p_rm_rf(tmp_err)
+
+        // 2. Repeated sync with no changes is a strict no-op
+        let tmp_noop = p_mk_tmp("s10_pipe_noop")
+        s10_gen_synthetic_project(tmp_noop, 10u32)
+        let st_b = match run_index(tmp_noop, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp_noop); assert(false); return }
+        }
+        if run_sync_delta(tmp_noop, [], false) is .Ok(s1) {
+            assert(s1.added_files + s1.changed_files + s1.deleted_files == 0u32)
+            assert(s1.total_files == st_b.files_indexed)
+            assert(s1.nodes_count == st_b.nodes_count)
+        } else { assert(false) }
+        if run_sync_delta(tmp_noop, [], false) is .Ok(s2) {
+            assert(s2.added_files + s2.changed_files + s2.deleted_files == 0u32)
+            assert(s2.total_files == st_b.files_indexed)
+            assert(s2.nodes_count == st_b.nodes_count)
+        } else { assert(false) }
+        p_rm_rf(tmp_noop)
+
+        // 3. edges_count includes cross-file resolution edges (beyond bare contains edges)
+        let tmp_30 = p_mk_tmp("s10_pipe_edges")
+        s10_gen_synthetic_project(tmp_30, 30u32)
+        let st30 = match run_index(tmp_30, [], false) {
+            .Ok(s) => s
+            .Err(_) => { p_rm_rf(tmp_30); assert(false); return }
+        }
+        if load_binary_graph("$tmp_30/.spannercg-blood/graph.bcg") is .Ok(gd) {
+            assert(st30.nodes_count == gd.nodes.len().to_u32())
+            assert(st30.edges_count == gd.edges.len().to_u32())
+            let contains_only: u32 = 0u32
+            for ei in 0..gd.edges.len() {
+                if gd.edges[ei].kind_code == 0u8 { contains_only += 1u32 }
+            }
+            assert(st30.edges_count > contains_only)
+        } else { assert(false) }
+        p_rm_rf(tmp_30)
+    }
+}
+
+// ===========================================================================
+// 21. `integration/lru-cache.test.ts` (Bounded Scratch & Zero-Copy Churn)
+// ===========================================================================
+
+test "port/s10: integration/lru-cache bounded ExtractScratch reuse and mmap query churn stability" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Blood replaces TS's in-memory file LRU with reusable `ExtractScratch` + zero-copy `mmap`.
+        // Verify heavy churn (1,000 files extracted via one reused scratch) stays clean with zero cross-file state bleed!
+        let sc = ExtractScratch.new()
+        for i in 0u32..1000u32 {
+            let src = "export function churnFn$i(x: number): number { return helper$i(x) + 1; }\n"
+            let raw: [u8] = src
+            let chash = blake3_hex(raw)
+            let ex = extract_file_source_with_scratch("src/f$i.ts", "typescript", raw, move chash, raw.len(), mut sc)
+            let saw_fn = false
+            for ni in 0..ex.nodes.len() {
+                if ex.nodes[ni].name == "churnFn$i" { saw_fn = true }
+            }
+            assert(saw_fn)
+            // Must never bleed symbols from previous iterations!
+            if i > 0u32 {
+                let prev = i - 1u32
+                for ni in 0..ex.nodes.len() {
+                    assert(ex.nodes[ni].name != "churnFn$prev")
+                }
+            }
+        }
+
+        // Verify repeated zero-copy mmap point lookups over 40 files stay deterministic under churn
+        let tmp = p_mk_tmp("s10_lru_churn")
+        s10_gen_synthetic_project(tmp, 40u32)
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+        if open_mmap_ro(bcg) is .Ok(m) {
+            if parse_bcg_header(m.view_of()) is .Ok(hdr) {
+                for round in 0u32..200u32 {
+                    let idx = round % 40u32
+                    let (hits, _) = query_mmap(m.view_of(), hdr, "fn$idx", "", 5u64, false)
+                    assert(!hits.is_empty() && hits[0].name == "fn$idx")
+                }
+            } else { assert(false) }
+            close_mmap_ro(move m)
+        } else { assert(false) }
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 22. `installer-targets.test.ts` (All 8 Agent/IDE Targets)
+// ===========================================================================
+
+test "port/s10: installer-targets all 8 targets contract, idempotency, sibling preservation, uninstall reversal, and printConfig purity" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Registry check: all 8 targets + unknown target rejection
+        let targets = all_installer_targets()
+        assert(targets.len() == 8u64)
+        assert(targets.contains("claude") && targets.contains("cursor") && targets.contains("codex") && targets.contains("opencode"))
+        assert(targets.contains("hermes") && targets.contains("gemini") && targets.contains("antigravity") && targets.contains("kiro"))
+        assert(installer_config_path("not-a-real-target", "/tmp/h") is .Err(_))
+
+        for ti in 0..targets.len() {
+            let t = targets[ti]
+            let tmp_home = p_mk_tmp("s10_inst_$t")
+            let cfg_p = match installer_config_path(t, tmp_home) {
+                .Ok(p) => p
+                .Err(_) => { p_rm_rf(tmp_home); assert(false); return }
+            }
+
+            // 1. printConfig (`render_agent_mcp_snippet`) is non-empty and writes NOTHING to disk
+            let snip = render_agent_mcp_snippet(t, "spannercg")
+            assert(!snip.is_empty() && snip.contains("spannercg"))
+            assert(!fs_exists_quiet(cfg_p))
+
+            // 2. Clean slate detect -> install -> file created -> detect finds target -> idempotent re-run
+            let (before_det, ins1_ok, after_det, ins2_ok) = provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME", tmp_home)
+                let bdet = detect_installed_agent_targets().contains(t)
+                let r1 = install_agent_target(t, "spannercg") is .Ok(_)
+                let adet = detect_installed_agent_targets().contains(t)
+                let first_bytes = read_text_opt(cfg_p) ?? ""
+                let r2 = install_agent_target(t, "spannercg") is .Ok(_)
+                let second_bytes = read_text_opt(cfg_p) ?? ""
+                assert(!first_bytes.is_empty() && first_bytes == second_bytes)
+                (bdet, r1, adet, r2)
+            }
+            assert(!before_det && ins1_ok && after_det && ins2_ok)
+            assert(fs_exists_quiet(cfg_p))
+
+            // 3. Uninstall reverses install (removes spannercg from config!)
+            let un_ok = provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME", tmp_home)
+                uninstall_agent_target(t) is .Ok(_)
+            }
+            assert(un_ok)
+            let after_un = read_text_opt(cfg_p) ?? ""
+            assert(!after_un.contains("spannercg"))
+
+            // 4. Sibling MCP server preservation for JSON targets (in-place merge, NOT sidecar!)
+            if cfg_p.ends_with(".json") {
+                p_rm_rf(tmp_home)
+                p_mkdir_p(tmp_home)
+                if path_parent_opt(cfg_p) is .Some(par) { p_mkdir_p(par) }
+                let seed = if t == "opencode" {
+                    "{\n  \"mcp\": {\n    \"other\": { \"type\": \"local\", \"command\": [\"x\"], \"enabled\": true }\n  }\n}\n"
+                } else {
+                    "{\n  \"mcpServers\": {\n    \"other\": { \"command\": \"x\" }\n  }\n}\n"
+                }
+                p_write(cfg_p, seed)
+
+                let m_ok = provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.set("HOME", tmp_home)
+                    install_agent_target(t, "spannercg") is .Ok(_)
+                }
+                assert(m_ok)
+                let raw_after = read_text_opt(cfg_p) ?? ""
+                let parsed = s10_parse_json_opt(raw_after)
+                assert(parsed is .Some(_))
+                if parsed is .Some(obj) {
+                    let key = if t == "opencode" { "mcp" } else { "mcpServers" }
+                    let has_both = if obj.get_view(key) is .Some(ms) {
+                        (ms.get_view("other") is .Some(_)) && (ms.get_view("spannercg") is .Some(_))
+                    } else { false }
+                    assert(has_both)
+                }
+
+                // Uninstall removes ONLY spannercg while preserving sibling `other`!
+                let u_ok = provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.set("HOME", tmp_home)
+                    uninstall_agent_target(t) is .Ok(_)
+                }
+                assert(u_ok)
+                let raw_un = read_text_opt(cfg_p) ?? ""
+                if s10_parse_json_opt(raw_un) is .Some(obj2) {
+                    let key = if t == "opencode" { "mcp" } else { "mcpServers" }
+                    let kept_other = if obj2.get_view(key) is .Some(ms) {
+                        (ms.get_view("other") is .Some(_)) && (ms.get_view("spannercg") is .None)
+                    } else { false }
+                    assert(kept_other)
+                } else { assert(false) }
+            }
+
+            p_rm_rf(tmp_home)
+        }
+    }
+}
+
+test "port/s10: installer-targets per-target Codex TOML, OpenCode XDG/mcp key, Gemini+Antigravity coexistence/migration, Hermes YAML, Kiro, and Claude prompt-hook" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp_home = p_mk_tmp("s10_inst_per_target")
+
+        // 1. Codex TOML preserves trailing [[history]] array-of-tables siblings on install + uninstall
+        p_mkdir_p("$tmp_home/.codex")
+        let history_toml = "[[history]]\nid = 1\nnote = \"keep first\"\n\n[[history]]\nid = 2\nnote = \"keep second\"\n"
+        p_write("$tmp_home/.codex/config.toml", "[other_table]\nfoo = \"bar\"\n\n$history_toml")
+        let codex_ok = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            install_agent_target("codex", "spannercg") is .Ok(_)
+        }
+        assert(codex_ok)
+        let toml_after = read_text_opt("$tmp_home/.codex/config.toml") ?? ""
+        assert(toml_after.contains("[mcp_servers.spannercg]"))
+        assert(toml_after.contains("command = \"spannercg\""))
+        assert(toml_after.contains("[other_table]"))
+        assert(toml_after.contains("[[history]]"))
+        let codex_un = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            uninstall_agent_target("codex") is .Ok(_)
+        }
+        assert(codex_un)
+        let toml_un = read_text_opt("$tmp_home/.codex/config.toml") ?? ""
+        assert(!toml_un.contains("[mcp_servers.spannercg]"))
+        assert(toml_un.contains("[[history]]"))
+
+        // 2. OpenCode uses XDG `~/.config/opencode` and `"mcp"` schema (never `"mcpServers"`) (#535)
+        let oc_path = match installer_config_path("opencode", tmp_home) {
+            .Ok(p) => p
+            .Err(_) => { p_rm_rf(tmp_home); assert(false); return }
+        }
+        assert(oc_path.starts_with("$tmp_home/.config/opencode/"))
+        let oc_snip = render_agent_mcp_snippet("opencode", "spannercg")
+        assert(oc_snip.contains("\"mcp\"") && !oc_snip.contains("\"mcpServers\""))
+
+        // 3. Gemini + Antigravity coexist in separate files; Antigravity entry has NO `type` field
+        let ag_snip = render_agent_mcp_snippet("antigravity", "spannercg")
+        if s10_parse_json_opt(ag_snip) is .Some(ag_obj) {
+            let no_type = if ag_obj.get_view("mcpServers") is .Some(ms) {
+                if ms.get_view("spannercg") is .Some(sc) {
+                    (sc.get_view("type") is .None) && (sc.get_view("command") is .Some(_))
+                } else { false }
+            } else { false }
+            assert(no_type)
+        } else { assert(false) }
+
+        let (g_ok, a_ok) = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            let g1 = install_agent_target("gemini", "spannercg") is .Ok(_)
+            let a1 = install_agent_target("antigravity", "spannercg") is .Ok(_)
+            (g1, a1)
+        }
+        assert(g_ok && a_ok)
+        assert(fs_exists_quiet("$tmp_home/.gemini/settings.json"))
+        assert(fs_exists_quiet("$tmp_home/.gemini/antigravity/mcp_config.json"))
+        let a_un = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp_home)
+            uninstall_agent_target("antigravity") is .Ok(_)
+        }
+        assert(a_un)
+        // Uninstalling antigravity MUST leave gemini's settings.json intact
+        let gem_after = read_text_opt("$tmp_home/.gemini/settings.json") ?? ""
+        assert(gem_after.contains("spannercg"))
+
+        // 4. Hermes config path targets `config.yaml` (upstream YAML config)
+        let hermes_p = match installer_config_path("hermes", tmp_home) {
+            .Ok(p) => p
+            .Err(_) => { p_rm_rf(tmp_home); assert(false); return }
+        }
+        assert(hermes_p.ends_with("/.hermes/config.yaml"))
+
+        // 5. Claude prompt-hook emits nothing when unindexed, nudge when indexed
+        let tmp_repo = p_mk_tmp("s10_prompt_hook")
+        assert(run_prompt_hook(tmp_repo).is_empty())
+        p_write("$tmp_repo/a.ts", "export function f() { return 1; }\n")
+        assert(run_index(tmp_repo, [], false) is .Ok(_))
+        let hook_out = run_prompt_hook(tmp_repo)
+        assert(hook_out.contains("spannercg_explore"))
+
+        p_rm_rf(tmp_repo)
+        p_rm_rf(tmp_home)
+    }
+}
+
+// ===========================================================================
+// 23. `installer.test.ts` (Corrupted JSON Backup + Existing Config Preservation)
+// ===========================================================================
+
+test "port/s10: installer corrupted JSON creates .backup and writes valid config while preserving sibling servers and customField" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Non-existent file -> created with valid JSON containing mcpServers.spannercg
+        let h1 = p_mk_tmp("s10_inst_new")
+        let r1 = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", h1)
+            install_agent_target("claude", "spannercg")
+        }
+        assert(r1 is .Ok(_))
+        let p1 = "$h1/.claude.json"
+        assert(fs_exists_quiet(p1))
+        if s10_parse_json_opt(read_text_opt(p1) ?? "") is .Some(obj) {
+            let has_sc = if obj.get_view("mcpServers") is .Some(ms) { ms.get_view("spannercg") is .Some(_) } else { false }
+            assert(has_sc)
+        } else { assert(false) }
+        p_rm_rf(h1)
+
+        // 2. Corrupted JSON -> backs up corrupted bytes to `<file>.backup` and writes valid JSON with spannercg
+        let h2 = p_mk_tmp("s10_inst_corrupt")
+        let p2 = "$h2/.claude.json"
+        p_write(p2, "{ this is not valid json !!!")
+        let r2 = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", h2)
+            install_agent_target("claude", "spannercg")
+        }
+        assert(r2 is .Ok(_))
+        let bak = "$p2.backup"
+        assert(fs_exists_quiet(bak))
+        assert((read_text_opt(bak) ?? "").contains("this is not valid json"))
+        if s10_parse_json_opt(read_text_opt(p2) ?? "") is .Some(obj) {
+            let has_sc = if obj.get_view("mcpServers") is .Some(ms) { ms.get_view("spannercg") is .Some(_) } else { false }
+            assert(has_sc)
+        } else { assert(false) }
+        p_rm_rf(h2)
+
+        // 3. Existing valid config -> preserves sibling `other` server AND unrelated `customField`
+        let h3 = p_mk_tmp("s10_inst_preserve")
+        let p3 = "$h3/.claude.json"
+        p_write(p3, "{\n  \"mcpServers\": {\n    \"other\": { \"command\": \"other-tool\" }\n  },\n  \"customField\": \"preserved\"\n}\n")
+        let r3 = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", h3)
+            install_agent_target("claude", "spannercg")
+        }
+        assert(r3 is .Ok(_))
+        if s10_parse_json_opt(read_text_opt(p3) ?? "") is .Some(obj) {
+            let has_both = if obj.get_view("mcpServers") is .Some(ms) {
+                (ms.get_view("spannercg") is .Some(_)) && (ms.get_view("other") is .Some(_))
+            } else { false }
+            let has_custom = if obj.get_view("customField") is .Some(cf) { cf.as_str() == .Some("preserved") } else { false }
+            assert(has_both && has_custom)
+        } else { assert(false) }
+        p_rm_rf(h3)
+    }
+}

@@ -233,6 +233,95 @@ pub fn index_scip_boundaries(buf: [u8]) -> Vec<ScipDocSlice> {
     out
 }
 
+/// Validates protobuf3 wire framing for a single message slice `[s..e]`.
+/// Allows unknown fields with valid proto3 wire types (`0`, `1`, `2`, `5`) and
+/// rejects invalid wire types (`3`, `4`, `6`, `7`), field number `0`, and truncation.
+priv fn validate_pb_message(buf: [u8], s: u64, e: u64) -> Result<(), str> {
+    let c = WireCursor { pos: s, end: e, err: false }
+    while !c.done() {
+        let (f, w) = wire_tag(buf, mut c)
+        if c.err || f == 0u32 {
+            return .Err("corrupt SCIP protobuf: invalid tag or truncated varint")
+        }
+        wire_skip(buf, mut c, w)
+        if c.err {
+            return .Err("corrupt SCIP protobuf: invalid wire type $w or truncated field $f")
+        }
+    }
+    if c.err {
+        return .Err("corrupt SCIP protobuf: malformed message")
+    }
+    .Ok(())
+}
+
+/// Validates a `Document` message and its nested `Occurrence`/`SymbolInformation` messages.
+priv fn validate_scip_document_wire(buf: [u8], s: u64, e: u64) -> Result<(), str> {
+    let c = WireCursor { pos: s, end: e, err: false }
+    while !c.done() {
+        let (f, w) = wire_tag(buf, mut c)
+        if c.err || f == 0u32 {
+            return .Err("corrupt SCIP protobuf: invalid Document tag or truncated varint")
+        }
+        if (f == 2u32 || f == 3u32) && w == 2u8 {
+            let (ns, ne) = wire_bytes_range(buf, mut c)
+            if c.err {
+                return .Err("corrupt SCIP protobuf: truncated Document nested field $f")
+            }
+            match validate_pb_message(buf, ns, ne) {
+                .Ok(_) => {}
+                .Err(err) => return .Err(err)
+            }
+        } else {
+            wire_skip(buf, mut c, w)
+            if c.err {
+                return .Err("corrupt SCIP protobuf: invalid wire type $w or truncated Document field $f")
+            }
+        }
+    }
+    if c.err {
+        return .Err("corrupt SCIP protobuf: malformed Document")
+    }
+    .Ok(())
+}
+
+/// Strictly validates a raw `.scip` Index protobuf blob and returns its `Document` slices.
+/// Rejects corrupt wire types (e.g. deprecated group wire type 3 `0x0b`), field 0,
+/// and truncated payloads instead of silently breaking.
+pub fn validate_scip_wire(buf: [u8]) -> Result<Vec<ScipDocSlice>, str> {
+    let c = WireCursor.new(buf.len())
+    let out: Vec<ScipDocSlice> = []
+    while !c.done() {
+        let (f, w) = wire_tag(buf, mut c)
+        if c.err || f == 0u32 {
+            return .Err("corrupt SCIP protobuf: invalid top-level tag or truncated varint")
+        }
+        if f == 2u32 {
+            if w != 2u8 {
+                return .Err("corrupt SCIP protobuf: Document field 2 has invalid wire type $w")
+            }
+            let (ds, de) = wire_bytes_range(buf, mut c)
+            if c.err {
+                return .Err("corrupt SCIP protobuf: truncated Document payload")
+            }
+            match validate_scip_document_wire(buf, ds, de) {
+                .Ok(_) => {}
+                .Err(err) => return .Err(err)
+            }
+            let rp = peek_scip_relative_path(buf, ds, de)
+            out.push(ScipDocSlice { start: ds, end: de, rel_path: rp })
+        } else {
+            wire_skip(buf, mut c, w)
+            if c.err {
+                return .Err("corrupt SCIP protobuf: invalid wire type $w or truncated field $f")
+            }
+        }
+    }
+    if c.err {
+        return .Err("corrupt SCIP protobuf: malformed index stream")
+    }
+    .Ok(out)
+}
+
 /// Decodes one `Document` byte slice + computes its BLAKE3 document hash.
 pub fn decode_scip_document(buf: [u8], s: u64, e: u64) -> ScipDocument {
     let dhash = blake3_hex(buf[s..e])
@@ -290,17 +379,27 @@ pub fn parse_scip_symbol_name(symbol: str) -> (str, str) {
 
     if name_end == 0u64 { return ("", "") }
     if b[name_end - 1u64] == '`' {
-        // Backtick-escaped descriptor
+        // Backtick-escaped descriptor (handles doubled-backtick escapes: `` `a``b` `` -> ``a`b``)
         if name_end < 2u64 { return ("", "") }
         let open = name_end - 2u64
         let found = false
         while true {
-            if b[open] == '`' { found = true; break }
+            if b[open] == '`' {
+                if open > 0u64 && b[open - 1u64] == '`' {
+                    // Escaped doubled backtick inside identifier — skip both!
+                    if open < 2u64 { break }
+                    open -= 2u64
+                    continue
+                }
+                found = true
+                break
+            }
             if open == 0u64 { break }
             open -= 1u64
         }
         if !found || open + 1u64 >= name_end - 1u64 { return ("", "") }
-        return (symbol[(open + 1u64)..(name_end - 1u64)].clone(), shape)
+        let raw_esc = symbol[(open + 1u64)..(name_end - 1u64)].clone()
+        return (raw_esc.replace("``", "`"), shape)
     }
 
     let start = name_end
@@ -1104,6 +1203,32 @@ priv fn apply_scip_overlay_fast(
         for x in move r.ext_refs { ext_out.push(move x) }
     }
 
+    // SCIP-derived dispatch bridges: derive exact `base_method -> impl_method` (`calls`, prov 1)
+    // bridges from compiler-verified SCIP `overrides` edges (`impl_method -> base_method`, kind 10).
+    let base_e_len = edges_out.len()
+    let nn_sc = nodes.len()
+    for ei in 0..base_e_len {
+        let e = edges_out[ei]
+        if e.kind_code == 10u8 && e.prov_code == 1u8 && e.src_idx != e.dst_idx
+            && e.src_idx.to_u64() < nn_sc && e.dst_idx.to_u64() < nn_sc
+        {
+            let base_nd = nodes[e.dst_idx.to_u64()]
+            let bridge = CompactEdge {
+                src_idx: e.dst_idx,
+                dst_idx: e.src_idx,
+                line: base_nd.start_line.to_i32(),
+                col: 0u16,
+                kind_code: 1u8,
+                prov_code: 1u8,
+            }
+            let bk = compact_edge_exact_key(bridge)
+            if !seen_edges.contains(bk) {
+                seen_edges.insert(bk)
+                edges_out.push(bridge)
+            }
+        }
+    }
+
     (covered, doc_hashes, edges_out, defs_out, ext_out, corpus_hash)
 }
 
@@ -1222,6 +1347,32 @@ priv fn bind_and_merge_decoded_scip(
         }
         for d in move r.defs { defs_out.push(move d) }
         for x in move r.ext_refs { ext_out.push(move x) }
+    }
+
+    // SCIP-derived dispatch bridges: derive exact `base_method -> impl_method` (`calls`, prov 1)
+    // bridges from compiler-verified SCIP `overrides` edges (`impl_method -> base_method`, kind 10).
+    let base_e_len = edges_out.len()
+    let nn_sc = nodes.len()
+    for ei in 0..base_e_len {
+        let e = edges_out[ei]
+        if e.kind_code == 10u8 && e.prov_code == 1u8 && e.src_idx != e.dst_idx
+            && e.src_idx.to_u64() < nn_sc && e.dst_idx.to_u64() < nn_sc
+        {
+            let base_nd = nodes[e.dst_idx.to_u64()]
+            let bridge = CompactEdge {
+                src_idx: e.dst_idx,
+                dst_idx: e.src_idx,
+                line: base_nd.start_line.to_i32(),
+                col: 0u16,
+                kind_code: 1u8,
+                prov_code: 1u8,
+            }
+            let bk = compact_edge_exact_key(bridge)
+            if !seen_edges.contains(bk) {
+                seen_edges.insert(bk)
+                edges_out.push(bridge)
+            }
+        }
     }
 
     (covered, doc_hashes, edges_out, defs_out, ext_out, corpus_hash.clone())

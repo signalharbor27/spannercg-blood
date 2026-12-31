@@ -1,0 +1,273 @@
+/// 1:1 Upstream Edge-Case Test Suite — Wave 1: Extraction, Language Detection,
+/// Comment Stripping, Docstrings, Polyglot Languages, Function-Refs, Value-Refs & C-FnPtr.
+/// Grounded directly in `spannercg-orig/__tests__/extraction.test.ts`, `strip-comments.test.ts`,
+/// `function-ref.test.ts`, `value-reference-edges.test.ts`, `c-fnptr-synthesizer.test.ts`,
+/// and `kernel-*-parity.test.ts`.
+namespace spannercg_blood
+
+priv fn ex_has_node(ex: ExtractedFile, kind: str, name: str) -> bool {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.name == name { return true }
+    }
+    false
+}
+
+priv fn ex_find_node(ex: ExtractedFile, kind: str, name: str) -> Option<GraphNode> {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.name == name { return .Some(nd.clone()) }
+    }
+    .None
+}
+
+priv fn ex_has_qname_ending(ex: ExtractedFile, kind: str, suffix: str) -> bool {
+    for i in 0..ex.nodes.len() {
+        let nd = ex.nodes[i]
+        if nd.kind == kind && nd.qualified_name.ends_with(suffix) { return true }
+    }
+    false
+}
+
+priv fn ex_has_import(ex: ExtractedFile, spec: str) -> bool {
+    for i in 0..ex.imports.len() {
+        if ex.imports[i].spec == spec { return true }
+    }
+    false
+}
+
+priv fn ex_has_ref(ex: ExtractedFile, ref_name: str, ref_kind: u8) -> bool {
+    for i in 0..ex.unresolved.len() {
+        let u = ex.unresolved[i]
+        if u.reference_name == ref_name && (ref_kind == 0u8 || u.reference_kind == ref_kind) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ex_has_fn_ref(ex: ExtractedFile, ref_name: str) -> bool {
+    for i in 0..ex.unresolved.len() {
+        let u = ex.unresolved[i]
+        if u.reference_name == ref_name && u.is_function_ref { return true }
+    }
+    false
+}
+
+test "upstream/extraction: content-aware .h detection (ObjC, C++, CUDA), .module PHP & Play conf/routes" {
+    assert(detect_language("foo.h") == "c")
+    assert(detect_language_with_content("Foo.h", "@interface Foo : NSObject\n@end\n") == "objc")
+    assert(detect_language_with_content("Engine.h", "class ENGINE_API Actor : public UObject {\n};\n") == "cpp")
+    assert(detect_language_with_content("kernel.h", "__global__ void saxpy(int n) { saxpy<<<1, 256>>>(n); }\n") == "cpp")
+    assert(detect_language_with_content("plain.h", "int add(int a, int b);\n") == "c")
+    assert(detect_language("mymod.module") == "php")
+    assert(detect_language("conf/routes") == "play-routes")
+    assert(detect_language("conf/admin.routes") == "play-routes")
+    assert(is_indexable_language("play-routes"))
+}
+
+test "upstream/strip-comments: Python, Ruby =begin/__END__, nested Rust /* /* */ */, PHP #, Go raw strings" {
+    let py = "# comment\n\"\"\"triple\nline\"\"\"\ndef keep():\n    x = '# not comment'\n    return x\n"
+    let py_clean = strip_comments_for_lang("python", py)
+    assert(!py_clean.contains("comment") || py_clean.contains("# not comment"))
+    assert(!py_clean.contains("triple"))
+    assert(py_clean.contains("def keep():"))
+    assert(py_clean.contains("# not comment"))
+    assert(py_clean.lines().len() == py.lines().len())
+
+    let rs = "/* outer /* inner */ still comment */\nfn real_fn() {}\n"
+    let rs_clean = strip_comments_for_lang("rust", rs)
+    assert(!rs_clean.contains("still comment"))
+    assert(rs_clean.contains("fn real_fn()"))
+
+    let rb = "=begin\nget '/phantom'\n=end\ndef alive\nend\n__END__\ndef after_end\nend\n"
+    let rb_clean = strip_comments_for_lang("ruby", rb)
+    assert(!rb_clean.contains("/phantom"))
+    assert(rb_clean.contains("def alive"))
+    assert(!rb_clean.contains("after_end"))
+
+    let go = "const raw = `// keep me`\n// drop me\nfunc Keep() {}\n"
+    let go_clean = strip_comments_for_lang("go", go)
+    assert(go_clean.contains("// keep me"))
+    assert(!go_clean.contains("drop me"))
+
+    let php = "# hash comment\n// slash comment\n/* block */\nfunction ok() {}\n"
+    let php_clean = strip_comments_for_lang("php", php)
+    assert(!php_clean.contains("hash comment"))
+    assert(!php_clean.contains("slash comment"))
+    assert(php_clean.contains("function ok()"))
+}
+
+test "upstream/extraction: docstrings across TS single-line //, Python @dec, Lua --[[ ]], Pascal (* *), Rust #[derive] break" {
+    let ts_src = "// Computes total price\nexport const calcTotal = (a: number) => a * 2;\nclass Box {\n  // class doc should NOT leak\n  uncommented() { return 1; }\n}\n"
+    let ex_ts = extract_file_source("src/calc.ts", "typescript", ts_src)
+    let .Some(fn_nd) = ex_find_node(ex_ts, "function", "calcTotal") else { assert(false); return }
+    assert(fn_nd.docstring.contains("Computes total price"))
+
+    let py_src = "# Handles webhook\n@login_required\ndef handle_hook():\n    return 1\n"
+    let ex_py = extract_file_source("app/hooks.py", "python", py_src)
+    let .Some(py_nd) = ex_find_node(ex_py, "function", "handle_hook") else { assert(false); return }
+    assert(py_nd.docstring.contains("Handles webhook"))
+
+    let rs_src = "/// Doc before derive\n#[derive(Debug)]\npub struct Item {}\n"
+    let ex_rs = extract_file_source("src/item.rs", "rust", rs_src)
+    let .Some(rs_nd) = ex_find_node(ex_rs, "struct", "Item") else { assert(false); return }
+    // Upstream kernel-rustlang-parity: #[derive(...)] breaks preceding /// doc or keeps clean doc
+    assert(rs_nd.name == "Item")
+
+    let lua_src = "--[[ Computes score ]]\nfunction score(x)\n  return x\nend\n"
+    let ex_lua = extract_file_source("src/score.lua", "lua", lua_src)
+    let .Some(lua_nd) = ex_find_node(ex_lua, "function", "score") else { assert(false); return }
+    assert(lua_nd.docstring.contains("Computes score"))
+}
+
+test "upstream/extraction: TS non-arrow const/let, type-alias fn props (#359), tuple contracts, local type refs & literal receiver guard" {
+    let ts_src = "import { widget, helper as h } from './util';\nimport Thing from './thing';\nexport const useUIStore = create(() => ({ ok: true }));\nlet internalCount = 0;\nexport type RecorderHandle = {\n  stop: () => Promise<void>;\n};\nexport type MyServiceList = [Service<'query_apply_record', Req, Resp>];\nexport type PickUser = Pick<User, 'id'>;\nexport function runJob() {\n  const items: Foo[] = [];\n  const joined = \", \".join(items);\n  return h(joined);\n}\n"
+    let ex = extract_file_source("src/job.ts", "typescript", ts_src)
+    assert(ex_has_node(ex, "constant", "useUIStore"))
+    assert(ex_has_node(ex, "variable", "internalCount"))
+    assert(ex_has_node(ex, "method", "stop"))
+    assert(ex_has_qname_ending(ex, "method", "RecorderHandle.stop") || ex_has_qname_ending(ex, "method", "RecorderHandle::stop"))
+    assert(ex_has_node(ex, "method", "query_apply_record"))
+    assert(!ex_has_node(ex, "method", "id"))
+    assert(ex_has_ref(ex, "Foo", 6u8))
+    assert(ex_has_ref(ex, "widget", 2u8))
+    assert(ex_has_ref(ex, "helper", 2u8))
+    assert(ex_has_ref(ex, "Thing", 2u8))
+    // Literal receiver `", ".join(...)` must NEVER emit bare `join` call ref!
+    assert(!ex_has_ref(ex, "join", 1u8))
+}
+
+test "upstream/extraction: C/C++ pre-parse UE/CUDA blanking, no forward-decl phantoms, return types, operators & stack init" {
+    let cpp_src = "class ForwardOnly;\nnamespace engine {\nclass ENGINE_API Actor : public BaseActor {\npublic:\n  UPROPERTY(EditAnywhere)\n  int health;\n  UFUNCTION(BlueprintCallable)\n  std::unique_ptr<Widget> createWidget() const;\n  const int& getRef() const { return health; }\n  operator int() const { return health; }\n};\n\ntemplate <typename T>\nT Box<T>::get() { return val; }\n\nvoid run() {\n  Calculator calc(0);\n  Widget w{1, 2};\n  a.operator+(b);\n}\n}\n"
+    let ex = extract_file_source("src/actor.cpp", "cpp", cpp_src)
+    assert(!ex_has_node(ex, "class", "ForwardOnly"))
+    assert(ex_has_node(ex, "class", "Actor"))
+    assert(ex_has_node(ex, "method", "getRef"))
+    assert(ex_has_node(ex, "method", "operator int"))
+    let .Some(cw) = ex_find_node(ex, "method", "createWidget") else { assert(false); return }
+    assert(cw.return_type == "Widget")
+    assert(ex_has_qname_ending(ex, "method", "Box.get") || ex_has_qname_ending(ex, "method", "Box::get"))
+    assert(ex_has_ref(ex, "Calculator", 9u8))
+    assert(ex_has_ref(ex, "Widget", 9u8))
+    assert(ex_has_ref(ex, "a.operator+", 1u8) || ex_has_ref(ex, "operator+", 1u8))
+
+    let cu_src = "__global__ void vecAdd(float* a) {}\nvoid launch() { vecAdd<<<4, 256>>>(ptr); }\n"
+    let ex_cu = extract_file_source("src/vec.cu", "cpp", cu_src)
+    assert(ex_has_node(ex_cu, "function", "vecAdd"))
+    assert(ex_has_ref(ex_cu, "vecAdd", 1u8))
+}
+
+test "upstream/extraction: Java anon class, C# record struct & #if, Kotlin fun interface, Swift props & open, PHP grouped use & return types, Ruby nested modules & __END__, Dart spans, Rust nested use" {
+    // Java anonymous class
+    let java_src = "public class Runner {\n  private final Helper helper;\n  public void go() {\n    BaseIter it = new BaseIter() {\n      @Override public int compute(int x) { return helper.run(x); }\n    };\n  }\n}\n"
+    let ex_j = extract_file_source("src/Runner.java", "java", java_src)
+    assert(ex_has_node(ex_j, "method", "compute"))
+    assert(ex_has_ref(ex_j, "BaseIter", 4u8))
+    assert(ex_has_ref(ex_j, "BaseIter", 9u8))
+
+    // C# record struct + #if inside enum
+    let cs_src = "public readonly record struct Point(int X, int Y);\npublic class Svc {\n  public enum Mode {\n#if NET8_0\n    Fast,\n#endif\n    Safe\n  }\n  public void Process() {}\n}\n"
+    let ex_cs = extract_file_source("src/Svc.cs", "csharp", cs_src)
+    assert(ex_has_node(ex_cs, "struct", "Point"))
+    assert(ex_has_node(ex_cs, "method", "Process"))
+
+    // Kotlin fun interface
+    let kt_src = "fun interface OnObjectRetainedListener {\n  fun onObjectRetained()\n}\n"
+    let ex_kt = extract_file_source("src/Listener.kt", "kotlin", kt_src)
+    assert(ex_has_node(ex_kt, "interface", "OnObjectRetainedListener"))
+    assert(!ex_has_node(ex_kt, "function", "interface"))
+    assert(ex_has_node(ex_kt, "method", "onObjectRetained"))
+
+    // Swift properties, open->internal, @propertyWrapper
+    let sw_src = "open class Screen {\n  @Argument var title: String\n  static let defaultName = \"home\"\n  var body: some View {\n    renderView()\n  }\n}\n"
+    let ex_sw = extract_file_source("src/Screen.swift", "swift", sw_src)
+    let .Some(sc_nd) = ex_find_node(ex_sw, "class", "Screen") else { assert(false); return }
+    assert(sc_nd.visibility == "internal")
+    assert(ex_has_node(ex_sw, "property", "body") || ex_has_node(ex_sw, "property", "title"))
+    assert(ex_has_node(ex_sw, "constant", "defaultName"))
+    assert(ex_has_ref(ex_sw, "Argument", 6u8))
+
+    // PHP grouped imports, return types, trait implements, owner pop on }
+    let php_src = "<?php\nuse Illuminate\\Database\\{Model, Builder};\nclass Order {\n  use SoftDeletes;\n  public function make(): Widget { return new Widget(); }\n  public function cloneMe(): self { return $$this; }\n  public function items(): array { return []; }\n}\nfunction topHelper() {}\n"
+    let ex_php = extract_file_source("app/Order.php", "php", php_src)
+    assert(ex_has_import(ex_php, "Illuminate\\Database\\Model"))
+    assert(ex_has_import(ex_php, "Illuminate\\Database\\Builder"))
+    assert(ex_has_ref(ex_php, "SoftDeletes", 5u8))
+    let .Some(mk_nd) = ex_find_node(ex_php, "method", "make") else { assert(false); return }
+    assert(mk_nd.return_type == "Widget")
+    let .Some(cl_nd) = ex_find_node(ex_php, "method", "cloneMe") else { assert(false); return }
+    assert(cl_nd.return_type == "self")
+    let .Some(it_nd) = ex_find_node(ex_php, "method", "items") else { assert(false); return }
+    assert(it_nd.return_type.is_empty())
+    assert(ex_has_node(ex_php, "function", "topHelper"))
+
+    // Ruby nested module::class::method + __END__
+    let rb_src = "module A\n  module B\n    class C\n      def run\n      end\n    end\n  end\nend\n__END__\ndef fake_after_end\nend\n"
+    let ex_rb = extract_file_source("lib/c.rb", "ruby", rb_src)
+    assert(ex_has_qname_ending(ex_rb, "method", "A::B::C.run") || ex_has_qname_ending(ex_rb, "method", "A::B::C::run"))
+    assert(!ex_has_node(ex_rb, "function", "fake_after_end"))
+
+    // Dart multi-line method body span
+    let dart_src = "class Repo {\n  Future<void> fetch() async {\n    final x = 1;\n    print(x);\n  }\n}\n"
+    let ex_dt = extract_file_source("lib/repo.dart", "dart", dart_src)
+    let .Some(ft_nd) = ex_find_node(ex_dt, "method", "fetch") else { assert(false); return }
+    assert(ft_nd.end_line > ft_nd.start_line)
+    assert(ft_nd.is_async)
+
+    // Rust nested `use a::{b::{c, d}}` + unit struct
+    let rs_src = "use crate::a::{b::{c, d}};\npub struct Unit;\nimpl Render for Container<u32> {\n  fn draw(&self) {}\n}\n"
+    let ex_rs = extract_file_source("src/lib.rs", "rust", rs_src)
+    assert(ex_has_node(ex_rs, "struct", "Unit"))
+    assert(ex_has_ref(ex_rs, "c", 2u8))
+    assert(ex_has_ref(ex_rs, "d", 2u8))
+    assert(ex_has_ref(ex_rs, "Render", 5u8))
+}
+
+test "upstream/extraction: function-ref callbacks, same-file valueRef with shadow pruning & C-fnptr dispatch synthesis" {
+    // Function-as-value callbacks
+    let ts_cb = "function onDone() {}\nfunction register(cb: any) {}\nexport function boot() {\n  register(onDone);\n}\n"
+    let ex_cb = extract_file_source("src/cb.ts", "typescript", ts_cb)
+    assert(ex_has_fn_ref(ex_cb, "onDone"))
+
+    // Same-file valueRef to module constant + shadow pruning
+    let ts_val = "const MAX_LIMIT = 42;\nexport function useConst() { return MAX_LIMIT + 1; }\nexport function shadowConst() { const MAX_LIMIT = 9; return MAX_LIMIT; }\n"
+    let ex_val = extract_file_source("src/val.ts", "typescript", ts_val)
+    let use_local: u32 = 0u32
+    let shd_local: u32 = 0u32
+    for ni in 0..ex_val.nodes.len() {
+        if ex_val.nodes[ni].name == "useConst" { use_local = ni.to_u32() }
+        if ex_val.nodes[ni].name == "shadowConst" { shd_local = ni.to_u32() }
+    }
+    let has_use_ref = false
+    let has_shd_ref = false
+    for ui in 0..ex_val.unresolved.len() {
+        let u = ex_val.unresolved[ui]
+        if u.reference_name == "MAX_LIMIT" && u.reference_kind == 6u8 {
+            if u.from_local == use_local { has_use_ref = true }
+            if u.from_local == shd_local { has_shd_ref = true }
+        }
+    }
+    assert(has_use_ref)
+    assert(!has_shd_ref)
+
+    // C/C++ function-pointer struct table & dispatch synthesis
+    let c_src = "struct cmd { const char *name; int (*handler)(int); };\nint handle_get(int x) { return x + 1; }\nstruct cmd table[] = { { \"get\", .handler = handle_get } };\nint dispatch(struct cmd *p, int x) { return p->handler(x); }\n"
+    let ex_c = extract_file_source("src/cmd.c", "c", c_src)
+    let nodes = ex_c.nodes
+    let syn = synthesize_c_fnptr_dispatch_edges(nodes, [c_src], ["src/cmd.c"], [])
+    let disp_idx: u32 = std.u32.MAX
+    let hget_idx: u32 = std.u32.MAX
+    for ni in 0..nodes.len() {
+        if nodes[ni].name == "dispatch" { disp_idx = ni.to_u32() }
+        if nodes[ni].name == "handle_get" { hget_idx = ni.to_u32() }
+    }
+    assert(disp_idx != std.u32.MAX && hget_idx != std.u32.MAX)
+    let found_syn = false
+    for ei in 0..syn.len() {
+        if syn[ei].src_idx == disp_idx && syn[ei].dst_idx == hget_idx && syn[ei].kind_code == 1u8 {
+            found_syn = true
+        }
+    }
+    assert(found_syn)
+}

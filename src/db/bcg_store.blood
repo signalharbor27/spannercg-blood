@@ -78,7 +78,7 @@ priv const BCG_HEADER_LEN: u64 = 112u64
     }
 }
 
-priv fn decode_file_at(d: [u8], off: u64) -> FileRecord {
+priv fn decode_file_at_bounded(d: [u8], off: u64, end_off: u64) -> FileRecord {
     let p = off
     let fp = read_len_str(d, mut p)
     let ch = read_len_str(d, mut p)
@@ -87,7 +87,14 @@ priv fn decode_file_at(d: [u8], off: u64) -> FileRecord {
     let mt = read_u64_le(d, mut p)
     let nc = read_u32_le(d, mut p)
     let sh = read_len_str(d, mut p)
-    FileRecord { path: fp, content_hash: ch, language: lg, size: sz, node_count: nc, scip_doc_hash: sh, mtime_ns: mt }
+    let ia: i64 = if p + 8u64 <= end_off {
+        read_u64_le(d, mut p).to_i64()
+    } else if mt > 0u64 {
+        (mt / 1_000_000u64).to_i64()
+    } else {
+        1i64
+    }
+    FileRecord { path: fp, content_hash: ch, language: lg, size: sz, node_count: nc, scip_doc_hash: sh, mtime_ns: mt, indexed_at: ia }
 }
 
 @inline priv fn push_u16_str(mut b: std.bytes.Bytes, s: str) {
@@ -146,6 +153,7 @@ priv fn decode_node_compact_with_files(d: [u8], h: BcgHeader, off: u64, files: V
     let vis = if is_exp { "public" } else { "private" }
     let tparams = ""
     let decs: Vec<str> = []
+    let custom_qn = ""
     if (flags & 128u8) != 0u8 {
         let eflags = if p < d.len() { let v = d[p]; p += 1u64; v } else { 0u8 }
         is_st = (eflags & 1u8) != 0u8
@@ -160,9 +168,14 @@ priv fn decode_node_compact_with_files(d: [u8], h: BcgHeader, off: u64, files: V
                 if !parts[di].is_empty() { decs.push(parts[di].clone()) }
             }
         }
+        if (eflags & 4u8) != 0u8 {
+            custom_qn = read_u16_str(d, mut p)
+        }
     }
     let kind = node_kind_from_code(kcode)
-    let qn = if kcode == 0u8 {
+    let qn = if !custom_qn.is_empty() {
+        custom_qn
+    } else if kcode == 0u8 {
         fp.clone()
     } else if !owner.is_empty() {
         "$fp::$owner.$name"
@@ -184,11 +197,14 @@ priv fn decode_node_compact(d: [u8], h: BcgHeader, off: u64) -> GraphNode {
 }
 
 priv fn extract_owner_part(qn: str) -> str {
-    let sep = try { qn.rfind("::")? } catch { std.NotFound => 0u64 }
-    if sep == 0u64 || sep + 2u64 >= qn.len() { return "" }
-    let rhs = qn[(sep + 2u64)..qn.len()]
-    let dot = try { rhs.rfind(".")? } catch { std.NotFound => 0u64 }
-    if dot > 0u64 { rhs[0..dot].clone() } else { "" }
+    let first = try { qn.find("::")? } catch { std.NotFound => return "" }
+    if first + 2u64 >= qn.len() { return "" }
+    let after_file = qn[(first + 2u64)..qn.len()]
+    let dot = try { after_file.rfind(".")? } catch { std.NotFound => 0u64 }
+    if dot > 0u64 { return after_file[0..dot].clone() }
+    let last_dc = try { after_file.rfind("::")? } catch { std.NotFound => 0u64 }
+    if last_dc > 0u64 { return after_file[0..last_dc].clone() }
+    ""
 }
 
 /// Decoded 112-byte `SCGB0002` header directory.
@@ -442,6 +458,15 @@ pub fn save_binary_graph(path: str, g: CodeGraphData) -> Result<u64, str> needs 
         b_files.push_u64_le(f.mtime_ns)
         b_files.push_u32_le(f.node_count)
         push_len_str(mut b_files, f.scip_doc_hash)
+        let idx_ms: i64 = if f.indexed_at > 0i64 {
+            f.indexed_at
+        } else if f.mtime_ns > 0u64 {
+            (f.mtime_ns / 1_000_000u64).to_i64()
+        } else {
+            let p_ms = (std.perf.now_ns() / 1_000_000u64).to_i64()
+            if p_ms > 0i64 { p_ms } else { 1i64 }
+        }
+        b_files.push_u64_le(idx_ms.to_u64())
 
         let fi32 = fi.to_u32()
         for _ in 0..f.node_count {
@@ -498,7 +523,11 @@ pub fn save_binary_graph(path: str, g: CodeGraphData) -> Result<u64, str> needs 
                         let kcode = node_kind_code(nd.kind)
                         let (o_lo, o_hi) = if kcode != 0u8 && nd.kind != "route" { owner_slice_bounds(nd.qualified_name, nd.name) } else { (0u64, 0u64) }
                         let has_owner = o_hi > o_lo
-                        let has_ext = nd.is_static || nd.is_abstract
+                        let has_custom_qn = kcode != 0u8 && !nd.qualified_name.is_empty()
+                            && !(nd.qualified_name.starts_with("${nd.file_path}::")
+                                && ((has_owner && nd.qualified_name.len() == nd.file_path.len() + 2u64 + (o_hi - o_lo) + 1u64 + nd.name.len() && nd.qualified_name.ends_with(".${nd.name}"))
+                                    || (!has_owner && nd.qualified_name == "${nd.file_path}::${nd.name}")))
+                        let has_ext = nd.is_static || nd.is_abstract || has_custom_qn
                             || (!nd.visibility.is_empty() && nd.visibility != (if nd.is_exported { "public" } else { "private" }))
                             || !nd.type_parameters.is_empty() || !nd.decorators.is_empty()
                         let flags: u8 = (if nd.is_exported { 1u8 } else { 0u8 })
@@ -530,12 +559,15 @@ pub fn save_binary_graph(path: str, g: CodeGraphData) -> Result<u64, str> needs 
                         }
                         if !nd.return_type.is_empty() { push_u16_str(mut cb, nd.return_type) }
                         if has_ext {
-                            let eflags: u8 = (if nd.is_static { 1u8 } else { 0u8 }) | (if nd.is_abstract { 2u8 } else { 0u8 })
+                            let eflags: u8 = (if nd.is_static { 1u8 } else { 0u8 })
+                                | (if nd.is_abstract { 2u8 } else { 0u8 })
+                                | (if has_custom_qn { 4u8 } else { 0u8 })
                             cb.push_byte(eflags)
                             push_u16_str(mut cb, nd.visibility)
                             push_u16_str(mut cb, nd.type_parameters)
                             let dj = if nd.decorators.is_empty() { "" } else { std.text.join(nd.decorators, "\n") }
                             push_u16_str(mut cb, dj)
+                            if has_custom_qn { push_u16_str(mut cb, nd.qualified_name) }
                         }
                         let ni32 = ni.to_u32()
                         let lh = fnv1a_lower_str(nd.name)
@@ -572,7 +604,11 @@ pub fn save_binary_graph(path: str, g: CodeGraphData) -> Result<u64, str> needs 
                         let kcode = node_kind_code(nd.kind)
                         let (o_lo, o_hi) = if kcode != 0u8 && nd.kind != "route" { owner_slice_bounds(nd.qualified_name, nd.name) } else { (0u64, 0u64) }
                         let has_owner = o_hi > o_lo
-                        let has_ext = nd.is_static || nd.is_abstract
+                        let has_custom_qn = kcode != 0u8 && !nd.qualified_name.is_empty()
+                            && !(nd.qualified_name.starts_with("${nd.file_path}::")
+                                && ((has_owner && nd.qualified_name.len() == nd.file_path.len() + 2u64 + (o_hi - o_lo) + 1u64 + nd.name.len() && nd.qualified_name.ends_with(".${nd.name}"))
+                                    || (!has_owner && nd.qualified_name == "${nd.file_path}::${nd.name}")))
+                        let has_ext = nd.is_static || nd.is_abstract || has_custom_qn
                             || (!nd.visibility.is_empty() && nd.visibility != (if nd.is_exported { "public" } else { "private" }))
                             || !nd.type_parameters.is_empty() || !nd.decorators.is_empty()
                         let flags: u8 = (if nd.is_exported { 1u8 } else { 0u8 })
@@ -604,12 +640,15 @@ pub fn save_binary_graph(path: str, g: CodeGraphData) -> Result<u64, str> needs 
                         }
                         if !nd.return_type.is_empty() { push_u16_str(mut cb, nd.return_type) }
                         if has_ext {
-                            let eflags: u8 = (if nd.is_static { 1u8 } else { 0u8 }) | (if nd.is_abstract { 2u8 } else { 0u8 })
+                            let eflags: u8 = (if nd.is_static { 1u8 } else { 0u8 })
+                                | (if nd.is_abstract { 2u8 } else { 0u8 })
+                                | (if has_custom_qn { 4u8 } else { 0u8 })
                             cb.push_byte(eflags)
                             push_u16_str(mut cb, nd.visibility)
                             push_u16_str(mut cb, nd.type_parameters)
                             let dj = if nd.decorators.is_empty() { "" } else { std.text.join(nd.decorators, "\n") }
                             push_u16_str(mut cb, dj)
+                            if has_custom_qn { push_u16_str(mut cb, nd.qualified_name) }
                         }
                         let ni32 = ni.to_u32()
                         let lh = fnv1a_lower_str(nd.name)

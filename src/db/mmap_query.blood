@@ -41,7 +41,13 @@ priv fn mmap_decode_file(d: [u8], h: BcgHeader, fi: u32) -> FileRecord {
     let rel = peek_u64_le(d, h.off_file_offsets + (fi.to_u64() * 8u64))
     let sec_len = h.off_file_idx - h.off_files
     if rel >= sec_len { return empty_file_rec() }
-    decode_file_at(d, h.off_files + rel)
+    let next_rel = if fi + 1u32 < h.n_files {
+        peek_u64_le(d, h.off_file_offsets + ((fi.to_u64() + 1u64) * 8u64))
+    } else {
+        sec_len
+    }
+    let end_off = h.off_files + (if next_rel > rel && next_rel <= sec_len { next_rel } else { sec_len })
+    decode_file_at_bounded(d, h.off_files + rel, end_off)
 }
 
 priv fn mmap_decode_node(d: [u8], h: BcgHeader, ni: u32) -> GraphNode {
@@ -95,12 +101,29 @@ priv fn is_generated_file_path(p: str) -> bool {
     role == FileRole.Generated
 }
 
+/// Strips an Erlang `/arity` suffix (e.g. `ejabberd_router:route/1` -> `ejabberd_router:route`).
+priv fn strip_erlang_arity(q: str) -> str {
+    let sl = try { q.rfind("/")? } catch { std.NotFound => return q.clone() }
+    if sl == 0u64 || sl + 1u64 >= q.len() { return q.clone() }
+    let b: [u8] = q
+    for i in (sl + 1u64)..b.len() {
+        if b[i] < '0' || b[i] > '9' { return q.clone() }
+    }
+    q[0..sl].clone()
+}
+
 /// Splits a #173 symbol lookup query (`stage_apply::run`, `crate::configurator::stage_apply::run`,
-/// `configurator/stage_apply/run`, `Session.request`) into `(qualifiers, bare_name, is_dot_member)`.
+/// `configurator/stage_apply/run`, `Session.request`, Erlang `mod:fn/arity`, Lua `logger:log`)
+/// into `(qualifiers, bare_name, is_dot_member)`.
 pub fn parse_symbol_lookup_query(raw: str) -> (Vec<str>, str, bool) {
-    let q = raw.trim()
-    if q.is_empty() { return ([], "", false) }
+    let q0 = raw.trim()
+    if q0.is_empty() { return ([], "", false) }
+    let q = strip_erlang_arity(q0)
     let norm = q.replace("::", "/")
+    // Erlang `mod:fn` and Lua `logger:log` use single `:` separator (skip URL schemes `http:`)
+    if norm.contains(":") && !norm.starts_with("http:") && !norm.starts_with("https:") {
+        norm = norm.replace(":", "/")
+    }
     let has_slash = norm.contains("/")
     let parts: Vec<str> = []
     let is_dot = false
@@ -168,7 +191,12 @@ pub fn node_matches_qualifiers(nd: GraphNode, quals: Vec<str>, require_owner_dot
         let s = ascii_lower(p_segs[i])
         if i + 1u64 == p_segs.len() {
             let dot = try { s.rfind(".")? } catch { std.NotFound => 0u64 }
-            if dot > 0u64 { tokens.push(s[0..dot].clone()) } else { tokens.push(s) }
+            if dot > 0u64 {
+                tokens.push(s[0..dot].clone())
+                tokens.push(s)
+            } else {
+                tokens.push(s)
+            }
         } else if !s.is_empty() {
             tokens.push(s)
         }
@@ -575,7 +603,37 @@ priv fn mmap_seg_postings(d: [u8], h: BcgHeader, seg_hash: u64, mut out: Vec<u32
     }
 }
 
+/// Helper: binary-searches `sym_idx` for exact lowercased `name`, returning matching `node_idx`s (capped at `max_out`).
+priv fn mmap_sym_exact_matches(d: [u8], h: BcgHeader, name: str, max_out: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let nn = h.n_nodes.to_u64()
+    if nn == 0u64 || name.is_empty() { return out }
+    let q_low = ascii_lower(name)
+    let target_h = fnv1a_lower_str(name)
+    let lo: u64 = 0u64
+    let hi: u64 = nn
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        let mh = peek_u64_le(d, h.off_sym_idx + (mid * 12u64))
+        if mh < target_h { lo = mid + 1u64 } else { hi = mid }
+    }
+    let i = lo
+    while i < nn && out.len() < max_out {
+        let base = h.off_sym_idx + (i * 12u64)
+        if peek_u64_le(d, base) != target_h { break }
+        let ni = peek_u32_le(d, base + 8u64)
+        if ni < h.n_nodes {
+            let nd = mmap_decode_node(d, h, ni)
+            if ascii_lower(nd.name) == q_low { out.push(ni) }
+        }
+        i += 1u64
+    }
+    out
+}
+
 /// O(log N) exact/`#173` + O(log S) prose/segment symbol lookup directly over `mmap`!
+/// Enforces segment-vocab rarity ceiling (<= 20 distinct names), singleton gate (>= 2 distinct names
+/// for single-word prose), plural-variant single-word accounting (#1146), and compound-identifier splitting (#1196).
 /// Returns `(hits, was_qualified_miss)` so callers NEVER leak fuzzy matches on an unknown qualified query!
 pub fn query_mmap(d: [u8], h: BcgHeader, query: str, kind_filter: str, limit: u64, allow_prose: bool) -> (Vec<SearchHit>, bool) {
     let nn = h.n_nodes.to_u64()
@@ -584,25 +642,35 @@ pub fn query_mmap(d: [u8], h: BcgHeader, query: str, kind_filter: str, limit: u6
 
     // 1. Exact & `#173` module/owner-qualified lookup via sorted `sym_idx`
     if !q_trim.contains(" ") {
+        // 1a. Try raw exact match first (handles dotted config keys like `spring.datasource.password`)
+        let raw_hits: Vec<SearchHit> = []
+        let raw_idxs = mmap_sym_exact_matches(d, h, q_trim, 64u64)
+        for ri in 0..raw_idxs.len() {
+            let nd = mmap_decode_node(d, h, raw_idxs[ri])
+            if !kind_filter.is_empty() && nd.kind != kind_filter { continue }
+            let exact_boost: i32 = if nd.name == q_trim { 200i32 } else { 0i32 }
+            let exp_boost: i32 = if nd.is_exported { 30i32 } else { 0i32 }
+            let pen: i32 = if nd.kind == "file" { -80i32 } else if is_test_path(nd.file_path) { -20i32 } else { 0i32 }
+            raw_hits.push(SearchHit {
+                id: nd.id, kind: nd.kind, name: nd.name, qualified_name: nd.qualified_name,
+                file_path: nd.file_path, start_line: nd.start_line, end_line: nd.end_line,
+                signature: nd.signature, score: 1000i32 + exact_boost + exp_boost + pen,
+            })
+        }
+        if !raw_hits.is_empty() {
+            raw_hits.sort_by { a, b => b.score.cmp(a.score) }
+            if raw_hits.len() > limit { raw_hits.truncate(limit) }
+            return (move raw_hits, false)
+        }
+
+        // 1b. `#173` / Erlang `mod:fn/arity` / Lua `logger:log` qualified lookup
         let (quals, bare, is_dot) = parse_symbol_lookup_query(q_trim)
-        if !bare.is_empty() {
-            let q_low = ascii_lower(bare)
-            let target_h = fnv1a_lower_str(bare)
-            let lo: u64 = 0u64
-            let hi: u64 = nn
-            while lo < hi {
-                let mid = lo + ((hi - lo) / 2u64)
-                let mh = peek_u64_le(d, h.off_sym_idx + (mid * 12u64))
-                if mh < target_h { lo = mid + 1u64 } else { hi = mid }
-            }
+        if !bare.is_empty() && !quals.is_empty() {
+            let q_idxs = mmap_sym_exact_matches(d, h, bare, 64u64)
             let hits: Vec<SearchHit> = []
-            let i = lo
-            while i < nn {
-                let base = h.off_sym_idx + (i * 12u64)
-                if peek_u64_le(d, base) != target_h { break }
-                let ni = peek_u32_le(d, base + 8u64)
-                let nd = mmap_decode_node(d, h, ni)
-                if ascii_lower(nd.name) == q_low && node_matches_qualifiers(nd, quals, is_dot) && (kind_filter.is_empty() || nd.kind == kind_filter) {
+            for qi in 0..q_idxs.len() {
+                let nd = mmap_decode_node(d, h, q_idxs[qi])
+                if node_matches_qualifiers(nd, quals, is_dot) && (kind_filter.is_empty() || nd.kind == kind_filter) {
                     let exact_boost: i32 = if nd.name == bare { 200i32 } else { 0i32 }
                     let exp_boost: i32 = if nd.is_exported { 30i32 } else { 0i32 }
                     let pen: i32 = if nd.kind == "file" { -80i32 } else if is_test_path(nd.file_path) { -20i32 } else { 0i32 }
@@ -612,33 +680,61 @@ pub fn query_mmap(d: [u8], h: BcgHeader, query: str, kind_filter: str, limit: u6
                         signature: nd.signature, score: 1000i32 + exact_boost + exp_boost + pen,
                     })
                 }
-                i += 1u64
             }
             if !hits.is_empty() {
                 hits.sort_by { a, b => b.score.cmp(a.score) }
-                let res = if hits.len() > limit { hits.slice(0u64, limit) } else { hits }
-                return (res, false)
+                if hits.len() > limit { hits.truncate(limit) }
+                return (move hits, false)
             }
             // Genuine miss on an explicit `#173` qualified query (`stage_apply::nonexistent_fn`) -> return empty!
-            if !quals.is_empty() { return ([], true) }
+            return ([], true)
         }
     }
 
     if !allow_prose { return ([], false) }
 
-    // 2. O(log S) zero-copy `mmap` segment lookup (`#1145` plural folding + camelCase split!)
-    let terms = extract_prose_candidates(q_trim)
-    if terms.is_empty() {
-        let id_segs = split_identifier_segments(q_trim)
-        for i in 0..id_segs.len() { terms.push(id_segs[i].clone()) }
+    // 2. O(log S) zero-copy `mmap` segment lookup with `#1145` plural folding,
+    //    `#1196` compound-identifier splitting, rarity ceiling (<= 20) & singleton gate (>= 2)!
+    let terms: Vec<str> = []
+    let term_is_compound: Vec<bool> = []
+    let seen_t: Set<str> = Set.new()
+
+    // Split any compound camelCase/snake_case tokens first (e.g. `profileInfo billingMethod`)
+    let ws = q_trim.split(" ")
+    for wi in 0..ws.len() {
+        let rt = ws[wi].trim()
+        if is_compound_identifier(rt) {
+            let cs = split_identifier_segments(rt)
+            for ci in 0..cs.len() {
+                let sg = cs[ci]
+                if sg.len() >= 2u64 && !seen_t.contains(sg) {
+                    seen_t.insert(sg.clone())
+                    terms.push(sg.clone())
+                    term_is_compound.push(true)
+                }
+            }
+        }
+    }
+    let prose = extract_prose_candidates(q_trim)
+    for pi in 0..prose.len() {
+        let pw = prose[pi]
+        if !seen_t.contains(pw) {
+            seen_t.insert(pw.clone())
+            terms.push(pw.clone())
+            term_is_compound.push(false)
+        }
     }
     if terms.is_empty() { return ([], false) }
 
-    let scores: Map<u32, i32> = Map.new()
+    let term_var_sets: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(terms.len())
+    for ti in 0..terms.len() { term_var_sets.push(segment_lookup_variants(terms[ti])) }
+
+    // Gather candidate postings for each query term
+    let cand_set: Set<u32> = Set.new()
     let order: Vec<u32> = []
     let postings: Vec<u32> = Vec.with_capacity<u32>(64u64)
     for ti in 0..terms.len() {
-        let vars = segment_lookup_variants(terms[ti])
+        let vars = term_var_sets[ti]
         let hit_for_term: Set<u32> = Set.new()
         for vi in 0..vars.len() {
             postings.clear()
@@ -647,25 +743,59 @@ pub fn query_mmap(d: [u8], h: BcgHeader, query: str, kind_filter: str, limit: u6
                 let ni = postings[pi]
                 if hit_for_term.contains(ni) { continue }
                 hit_for_term.insert(ni)
-                let prev = scores.lookup(ni) ?? 0i32
-                if prev == 0i32 { order.push(ni) }
-                scores.insert(ni, prev + 250i32)
+                if !cand_set.contains(ni) {
+                    cand_set.insert(ni)
+                    order.push(ni)
+                }
             }
         }
     }
-    if order.is_empty() { return ([], false) }
+    if order.is_empty() {
+        // 2b. Bounded single-token substring fallback when NO segment postings matched
+        //     (preserves all segment-vocab rarity/singleton/stopword gates & 50k-file O(log N) bound!).
+        if !q_trim.contains(" ") && q_trim.len() >= 3u64 && nn <= 20000u64 {
+            let q_low = ascii_lower(q_trim)
+            if !is_prose_stopword(q_low) {
+                let q_bytes: [u8] = q_low
+                let sub_hits: Vec<SearchHit> = []
+                for ni in 0..h.n_nodes {
+                    let nd = mmap_decode_node(d, h, ni)
+                    if nd.kind == "file" || nd.kind == "import" { continue }
+                    if !kind_filter.is_empty() && nd.kind != kind_filter { continue }
+                    let nb: [u8] = nd.name
+                    let (is_sub, is_pfx) = ascii_contains_lower(nb, q_bytes)
+                    if is_sub {
+                        let base_sc: i32 = if is_pfx { 700i32 } else { 450i32 }
+                        let boost: i32 = if nd.is_exported { 30i32 } else { 0i32 }
+                        let pen: i32 = if is_test_path(nd.file_path) { -20i32 } else { 0i32 }
+                        sub_hits.push(SearchHit {
+                            id: nd.id, kind: nd.kind, name: nd.name, qualified_name: nd.qualified_name,
+                            file_path: nd.file_path, start_line: nd.start_line, end_line: nd.end_line,
+                            signature: nd.signature, score: base_sc + boost + pen,
+                        })
+                    }
+                }
+                if !sub_hits.is_empty() {
+                    sub_hits.sort_by { a, b => b.score.cmp(a.score) }
+                    if sub_hits.len() > limit { sub_hits.truncate(limit) }
+                    return (move sub_hits, false)
+                }
+            }
+        }
+        return ([], false)
+    }
 
-    // Verify exact segment membership on every decoded candidate -> 0% false prose hits from 64-bit `seg_hash` collisions!
-    let term_var_sets: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(terms.len())
-    for ti in 0..terms.len() { term_var_sets.push(segment_lookup_variants(terms[ti])) }
+    // Decode each candidate once, verify exact segment membership, and measure per-term distinct name frequency
+    let cand_nodes: Vec<GraphNode> = Vec.with_capacity<GraphNode>(order.len())
+    let cand_matched_terms: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(order.len())
+    let term_distinct_names: Vec<Set<str>> = Vec.with_capacity<Set<str>>(terms.len())
+    for _ in 0..terms.len() { term_distinct_names.push(Set.new()) }
 
-    let hits: Vec<SearchHit> = Vec.with_capacity<SearchHit>(order.len())
     for oi in 0..order.len() {
-        let ni = order[oi]
-        let nd = mmap_decode_node(d, h, ni)
-        if !kind_filter.is_empty() && nd.kind != kind_filter { continue }
+        let nd = mmap_decode_node(d, h, order[oi])
         let nd_segs = split_identifier_segments(nd.name)
-        let exact_sc: i32 = 0i32
+        let nl = ascii_lower(nd.name)
+        let mt: Vec<u64> = []
         for ti in 0..term_var_sets.len() {
             let vars = term_var_sets[ti]
             let matched_term = false
@@ -675,20 +805,46 @@ pub fn query_mmap(d: [u8], h: BcgHeader, query: str, kind_filter: str, limit: u6
                 }
                 if matched_term { break }
             }
-            if matched_term { exact_sc += 250i32 }
+            if matched_term {
+                mt.push(ti)
+                if nd.kind != "file" && nd.kind != "import" {
+                    term_distinct_names[ti].insert(nl.clone())
+                }
+            }
         }
-        if exact_sc == 0i32 { continue }
+        cand_nodes.push(nd)
+        cand_matched_terms.push(mt)
+    }
+
+    // Score verified candidates with co-occurrence vs single-term rarity/singleton gates:
+    // - >= 2 distinct terms matched on same symbol: co-occurrence tier (always qualifies!)
+    // - 1 term matched: qualifies ONLY if compound-sourced OR (2 <= distinct_names <= 20 && !stopword)
+    let hits: Vec<SearchHit> = Vec.with_capacity<SearchHit>(order.len())
+    for oi in 0..order.len() {
+        let nd = cand_nodes[oi]
+        if nd.kind == "file" || nd.kind == "import" { continue }
+        if !kind_filter.is_empty() && nd.kind != kind_filter { continue }
+        let mt = cand_matched_terms[oi]
+        if mt.is_empty() { continue }
+        if mt.len() == 1u64 {
+            let ti = mt[0]
+            if !term_is_compound[ti] {
+                let dcnt = term_distinct_names[ti].len()
+                if is_prose_stopword(terms[ti]) || dcnt < 2u64 || dcnt > 20u64 { continue }
+            }
+        }
+        let exact_sc: i32 = mt.len().to_i32() * 250i32
         let boost: i32 = if nd.is_exported { 30i32 } else { 0i32 }
-        let pen: i32 = if nd.kind == "file" { -80i32 } else if is_test_path(nd.file_path) { -20i32 } else { 0i32 }
+        let pen: i32 = if is_test_path(nd.file_path) { -20i32 } else { 0i32 }
         hits.push(SearchHit {
-            id: nd.id, kind: nd.kind, name: nd.name, qualified_name: nd.qualified_name,
-            file_path: nd.file_path, start_line: nd.start_line, end_line: nd.end_line,
-            signature: nd.signature, score: exact_sc + boost + pen,
+            id: nd.id.clone(), kind: nd.kind.clone(), name: nd.name.clone(), qualified_name: nd.qualified_name.clone(),
+            file_path: nd.file_path.clone(), start_line: nd.start_line, end_line: nd.end_line,
+            signature: nd.signature.clone(), score: exact_sc + boost + pen,
         })
     }
     hits.sort_by { a, b => b.score.cmp(a.score) }
-    let res = if hits.len() > limit { hits.slice(0u64, limit) } else { hits }
-    (res, false)
+    if hits.len() > limit { hits.truncate(limit) }
+    (move hits, false)
 }
 
 /// O(log N) cold exact & `#173` module/owner-qualified symbol lookup directly on `mmap` (`< 1 ms` on 50k files!).
@@ -723,86 +879,486 @@ pub fn query_cold_mmap(bcg_path: str, query: str, kind_filter: str, limit: u64) 
     .Ok(res)
 }
 
-/// Zero-copy `mmap` `explore` (100×–250× faster than loading `IndexedGraph`!).
+/// Zero-copy `mmap` `explore` (100×–250× faster than loading `IndexedGraph`!):
+/// multi-token seeding, call spine, dynamic-dispatch links, dynamic boundaries,
+/// interface dispatch (>= 5 impls), `#1475` blast radius, `#383` config secret redaction,
+/// `#1046` honest header, and `<n>\t<line>` Read-style file sections!
 pub fn explore_mmap(d: [u8], h: BcgHeader, root: str, query: str) -> Option<str> needs { std.sys.Fs } {
-    let (hits, qual_miss) = query_mmap(d, h, query, "", 5u64, true)
-    if hits.is_empty() {
-        if qual_miss { return .Some("No symbols matched \"$query\".") }
-        return .None
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str("# Explore: ")
-    out.push_str(query)
-    out.push_str("\n\n")
-    for hi in 0..hits.len() {
-        let h0 = hits[hi]
-        out.push_str("## ")
-        out.push_str(h0.kind)
-        out.push_str(" `")
-        out.push_str(h0.name)
-        out.push_str("` — ")
-        out.push_str(h0.file_path)
-        out.push_byte(':')
-        out.push_u64(h0.start_line.to_u64())
-        out.push_byte('-')
-        out.push_u64(h0.end_line.to_u64())
-        out.push_byte('\n')
+    let q_trim = query.trim()
+    let nn = h.n_nodes.to_u64()
+    if q_trim.is_empty() || nn == 0u64 { return .None }
 
-        if hi < 3u64 && !root.is_empty() && !is_config_leaf_node(h0.kind, detect_language(h0.file_path)) {
-            let safe_p = validate_path_within_root(root, h0.file_path, false)
-            let src_res = match safe_p {
-                .Some(real_p) => (read_text_opt(real_p) ?? "")
-                .None => ""
+    // Check explicit single-token `#173` qualified miss cleanly
+    if !q_trim.contains(" ") {
+        let (quals, bare, _) = parse_symbol_lookup_query(q_trim)
+        if !quals.is_empty() && !bare.is_empty() {
+            let (qh, qmiss) = query_mmap(d, h, q_trim, "", 5u64, false)
+            if qh.is_empty() && qmiss {
+                return .Some("No symbols matched \"$query\".")
             }
-            if !src_res.is_empty() {
-                let ls = src_res.lines()
-                let s0 = if h0.start_line > 0u32 { (h0.start_line - 1u32).to_u64() } else { 0u64 }
-                let e0 = if h0.end_line.to_u64() < ls.len() { h0.end_line.to_u64() } else { ls.len() }
-                let cap_e = if e0 > s0 + 18u64 { s0 + 18u64 } else { e0 }
-                out.push_str("```\n")
-                for li in s0..cap_e {
-                    out.push_u64(li + 1u64)
-                    out.push_str(": ")
-                    out.push_str(ls[li])
-                    out.push_byte('\n')
-                }
-                out.push_str("```\n")
+        }
+    }
+
+    let (raw_toks, seg_terms) = explore_tokenize_query(q_trim)
+    let csr_out_edges_off = h.off_csr_out + ((nn + 1u64) * 4u64)
+    let csr_in_idx_off = h.off_csr_in + ((nn + 1u64) * 4u64)
+    let ne_max = h.n_edges.to_u64()
+
+    let file_scores: Map<str, i32> = Map.new()
+    let file_terms: Map<str, Set<str>> = Map.new()
+    let file_exact_nonstop: Map<str, u64> = Map.new()
+    let file_exact_all: Map<str, u64> = Map.new()
+    let file_matched_idxs: Map<str, Vec<u32>> = Map.new()
+    let node_cache: Map<u32, GraphNode> = Map.new()
+    let all_matched_idxs: Vec<u32> = []
+    let seen_matched: Set<u32> = Set.new()
+    let exact_matched_idxs: Vec<u32> = []
+    let seen_exact: Set<u32> = Set.new()
+    let id_to_nidx: Map<str, u32> = Map.new()
+
+    // 1. Exact & `#173` lookup per token via O(log N) `sym_idx`
+    for ti in 0..raw_toks.len() {
+        let rt = raw_toks[ti]
+        let rt_low = ascii_lower(rt)
+        let is_comp = is_compound_identifier(rt)
+        let is_stop = !is_comp && is_prose_stopword(rt_low)
+
+        let tok_idxs = mmap_sym_exact_matches(d, h, rt, 32u64)
+        let quals_used: Vec<str> = []
+        let is_dot_used = false
+        if tok_idxs.is_empty() {
+            let (quals, bare, is_dot) = parse_symbol_lookup_query(rt)
+            if !quals.is_empty() && !bare.is_empty() {
+                quals_used = quals
+                is_dot_used = is_dot
+                tok_idxs = mmap_sym_exact_matches(d, h, bare, 32u64)
             }
         }
 
-        if mmap_find_node_idx_by_id(d, h, h0.name, h0.id) is .Some(nidx) {
-            let callers = mmap_traverse_bfs(d, h, nidx, "incoming", 1u32, true, 8u64)
-            let callees = mmap_traverse_bfs(d, h, nidx, "outgoing", 1u32, true, 8u64)
-            if !callers.is_empty() {
-                out.push_str("Callers: ")
-                for ci in 0..callers.len() {
-                    if ci > 0u64 { out.push_str(", ") }
-                    out.push_str(callers[ci].name)
-                    out.push_str(" (")
-                    out.push_str(callers[ci].file_path)
-                    out.push_byte(':')
-                    out.push_u64(callers[ci].edge_line.to_u64())
-                    out.push_str(" [")
-                    out.push_str(callers[ci].provenance)
-                    out.push_str("])")
+        for hi in 0..tok_idxs.len() {
+            let ni = tok_idxs[hi]
+            let nd = match node_cache.lookup(ni) {
+                .Some(c) => c
+                .None => {
+                    let dec = mmap_decode_node(d, h, ni)
+                    node_cache.insert(ni, dec.clone())
+                    id_to_nidx.insert(dec.id.clone(), ni)
+                    dec
                 }
-                out.push_byte('\n')
             }
-            if !callees.is_empty() {
-                out.push_str("Callees: ")
-                for ci in 0..callees.len() {
-                    if ci > 0u64 { out.push_str(", ") }
-                    out.push_str(callees[ci].name)
-                    out.push_str(" [")
-                    out.push_str(callees[ci].provenance)
-                    out.push_byte(']')
+            if nd.kind == "file" { continue }
+            if !quals_used.is_empty() && !node_matches_qualifiers(nd, quals_used, is_dot_used) { continue }
+            if !seen_matched.contains(ni) { seen_matched.insert(ni); all_matched_idxs.push(ni) }
+            if !seen_exact.contains(ni) { seen_exact.insert(ni); exact_matched_idxs.push(ni) }
+            let fp = nd.file_path
+            if file_matched_idxs.lookup(fp) is .Some(v) {
+                if !v.contains(ni) { v.push(ni); file_matched_idxs.insert(fp.clone(), v) }
+            } else {
+                file_matched_idxs.insert(fp.clone(), [ni])
+            }
+            let add_sc: i32 = if is_stop { 40i32 } else if is_comp { 900i32 } else { 500i32 }
+            file_scores.insert(fp.clone(), (file_scores.lookup(fp) ?? 0i32) + add_sc)
+            file_exact_all.insert(fp.clone(), (file_exact_all.lookup(fp) ?? 0u64) + 1u64)
+            if !is_stop {
+                file_exact_nonstop.insert(fp.clone(), (file_exact_nonstop.lookup(fp) ?? 0u64) + 1u64)
+                if file_terms.lookup(fp) is .Some(ts) {
+                    ts.insert(rt_low.clone())
+                    file_terms.insert(fp.clone(), ts)
+                } else {
+                    let ts: Set<str> = Set.new()
+                    ts.insert(rt_low.clone())
+                    file_terms.insert(fp.clone(), ts)
                 }
-                out.push_byte('\n')
             }
         }
-        out.push_byte('\n')
     }
-    .Some(try { out.to_str()? } catch { std.Malformed { .. } => "explore output error" })
+
+    // 2. O(log S) `seg_idx` lookup for prose & camelCase-split segments (`#1196`)
+    let postings: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    for si in 0..seg_terms.len() {
+        let term = seg_terms[si]
+        let vars = segment_lookup_variants(term)
+        let term_files: Set<str> = Set.new()
+        let hit_for_term: Set<u32> = Set.new()
+        for vi in 0..vars.len() {
+            postings.clear()
+            mmap_seg_postings(d, h, fnv1a_lower_str(vars[vi]), mut postings)
+            for pi in 0..postings.len() {
+                let ni = postings[pi]
+                if hit_for_term.contains(ni) { continue }
+                hit_for_term.insert(ni)
+                let nd = match node_cache.lookup(ni) {
+                    .Some(c) => c
+                    .None => {
+                        let dec = mmap_decode_node(d, h, ni)
+                        node_cache.insert(ni, dec.clone())
+                        id_to_nidx.insert(dec.id.clone(), ni)
+                        dec
+                    }
+                }
+                if nd.kind == "file" || nd.kind == "import" { continue }
+                let nd_segs = split_identifier_segments(nd.name)
+                let verified = false
+                for nsi in 0..nd_segs.len() {
+                    if nd_segs[nsi] == vars[vi] { verified = true; break }
+                }
+                if !verified { continue }
+                if !seen_matched.contains(ni) { seen_matched.insert(ni); all_matched_idxs.push(ni) }
+                let fp = nd.file_path
+                if file_matched_idxs.lookup(fp) is .Some(v) {
+                    if !v.contains(ni) { v.push(ni); file_matched_idxs.insert(fp.clone(), v) }
+                } else {
+                    file_matched_idxs.insert(fp.clone(), [ni])
+                }
+                if !term_files.contains(fp) {
+                    term_files.insert(fp.clone())
+                    file_scores.insert(fp.clone(), (file_scores.lookup(fp) ?? 0i32) + 250i32)
+                    if file_terms.lookup(fp) is .Some(ts) {
+                        ts.insert(term.clone())
+                        file_terms.insert(fp.clone(), ts)
+                    } else {
+                        let ts: Set<str> = Set.new()
+                        ts.insert(term.clone())
+                        file_terms.insert(fp.clone(), ts)
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Path-token corroboration on small/medium repos (<= 2000 files; keeps 50k repos O(log N)!)
+    if h.n_files <= 2000u32 && !seg_terms.is_empty() {
+        for fi in 0..h.n_files {
+            let f = mmap_decode_file(d, h, fi)
+            let fp = f.path
+            let p_segs = split_identifier_segments(fp)
+            if p_segs.is_empty() { continue }
+            let p_hits: Vec<str> = []
+            for si in 0..seg_terms.len() {
+                let term = seg_terms[si]
+                let vars = segment_lookup_variants(term)
+                let matched = false
+                for vi in 0..vars.len() {
+                    for pi in 0..p_segs.len() {
+                        if p_segs[pi] == vars[vi] { matched = true; break }
+                    }
+                    if matched { break }
+                }
+                if matched { p_hits.push(term.clone()) }
+            }
+            if !p_hits.is_empty() {
+                file_scores.insert(fp.clone(), (file_scores.lookup(fp) ?? 0i32) + (p_hits.len().to_i32() * 200i32))
+                if file_terms.lookup(fp) is .Some(ts) {
+                    for hi in 0..p_hits.len() { ts.insert(p_hits[hi].clone()) }
+                    file_terms.insert(fp.clone(), ts)
+                } else {
+                    let ts: Set<str> = Set.new()
+                    for hi in 0..p_hits.len() { ts.insert(p_hits[hi].clone()) }
+                    file_terms.insert(fp.clone(), ts)
+                }
+            }
+        }
+    }
+
+    if file_scores.is_empty() { return .None }
+
+    // 4. Call-spine detection over `mmap` CSR
+    let spine_seeds: Vec<u32> = if !exact_matched_idxs.is_empty() { exact_matched_idxs.clone() } else { all_matched_idxs.clone() }
+    let spine_seed_set: Set<u32> = Set.new()
+    let seed_cap = if spine_seeds.len() > 32u64 { 32u64 } else { spine_seeds.len() }
+    for si in 0..seed_cap { spine_seed_set.insert(spine_seeds[si]) }
+
+    let flow_lines: Vec<str> = []
+    let seen_flow: Set<str> = Set.new()
+    let on_spine_files: Set<str> = Set.new()
+    let static_connected_pairs: Set<str> = Set.new()
+    for si in 0..seed_cap {
+        let u = spine_seeds[si]
+        let u_nd = match node_cache.lookup(u) { .Some(c) => c, .None => mmap_decode_node(d, h, u) }
+        if u_nd.kind == "constant" || u_nd.kind == "variable" { continue }
+        let hops = mmap_traverse_bfs(d, h, u, "outgoing", 2u32, true, 30u64)
+        for hi in 0..hops.len() {
+            let hp = hops[hi]
+            if hp.edge_kind != "calls" && hp.edge_kind != "instantiates" { continue }
+            if id_to_nidx.lookup(hp.id) is .Some(v) {
+                if v != u && spine_seed_set.contains(v) {
+                    let v_nd = match node_cache.lookup(v) { .Some(c) => c, .None => mmap_decode_node(d, h, v) }
+                    if v_nd.kind == "constant" || v_nd.kind == "variable" { continue }
+                    let fk = "${u_nd.name}->${v_nd.name}"
+                    static_connected_pairs.insert(fk.clone())
+                    if !seen_flow.contains(fk) {
+                        seen_flow.insert(fk)
+                        on_spine_files.insert(u_nd.file_path.clone())
+                        on_spine_files.insert(v_nd.file_path.clone())
+                        if flow_lines.len() < 12u64 {
+                            flow_lines.push("`${u_nd.name}` → `${v_nd.name}` (${hp.edge_kind})")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Rank & curate candidate files (#1046)
+    let fkeys = file_scores.keys_view()
+    let max_terms: u64 = 0u64
+    let any_non_test = false
+    for i in 0..fkeys.len() {
+        let fp = fkeys[i]
+        if !is_test_path(fp) { any_non_test = true }
+        let tc = match file_terms.lookup(fp) { .Some(s) => s.len(), .None => 0u64 }
+        if !is_test_path(fp) && tc > max_terms { max_terms = tc }
+    }
+    let ranked_files: Vec<(i32, u64, str)> = []
+    for i in 0..fkeys.len() {
+        let fp = fkeys[i]
+        if any_non_test && is_test_path(fp) { continue }
+        let tc = match file_terms.lookup(fp) { .Some(s) => s.len(), .None => 0u64 }
+        let ex_ns = file_exact_nonstop.lookup(fp) ?? 0u64
+        let ex_all = file_exact_all.lookup(fp) ?? 0u64
+        let base_sc = file_scores.lookup(fp) ?? 0i32
+        let is_sp = on_spine_files.contains(fp)
+        if max_terms >= 2u64 && tc < 2u64 && ex_ns == 0u64 && ex_all < 2u64 && !is_sp {
+            continue
+        }
+        let corrob_b: i32 = (tc.to_i32() * 600i32) + (if ex_all >= 2u64 { ex_all.to_i32() * 300i32 } else { 0i32 })
+        let spine_b: i32 = if is_sp { 500i32 } else { 0i32 }
+        ranked_files.push((base_sc + corrob_b + spine_b, tc, fp.clone()))
+    }
+    if ranked_files.is_empty() {
+        for i in 0..fkeys.len() {
+            let fp = fkeys[i]
+            let tc = match file_terms.lookup(fp) { .Some(s) => s.len(), .None => 0u64 }
+            ranked_files.push((file_scores.lookup(fp) ?? 0i32, tc, fp.clone()))
+        }
+    }
+    ranked_files.sort_by { a, b =>
+        match b.0.cmp(a.0) {
+            .Equal => a.2.cmp(b.2)
+            other => other
+        }
+    }
+    let kept_files: Vec<str> = []
+    let max_f = if ranked_files.len() > 12u64 { 12u64 } else { ranked_files.len() }
+    for i in 0..max_f { kept_files.push(ranked_files[i].2.clone()) }
+
+    // Collect matched GraphNodes in kept files
+    let kept_matched_nodes: Vec<GraphNode> = []
+    for fi in 0..kept_files.len() {
+        let fp = kept_files[fi]
+        if file_matched_idxs.lookup(fp) is .Some(idxs) {
+            for k in 0..idxs.len() {
+                let ni = idxs[k]
+                let nd = match node_cache.lookup(ni) { .Some(c) => c, .None => mmap_decode_node(d, h, ni) }
+                kept_matched_nodes.push(nd)
+            }
+        }
+    }
+
+    // 6. Synthesized dynamic-dispatch links & dynamic boundaries
+    let dyn_links = explore_scan_dynamic_links(root, kept_files, kept_matched_nodes)
+    let dyn_boundaries: Vec<ExploreDynBoundary> = if raw_toks.len() >= 2u64 && static_connected_pairs.is_empty() && dyn_links.is_empty() {
+        explore_scan_dynamic_boundaries(root, kept_matched_nodes, kept_files)
+    } else {
+        []
+    }
+
+    // 7. Interface dispatch directly over `mmap` `csr_in` (>= 5 implementations threshold)
+    let iface_dispatches: Vec<ExploreIfaceDispatch> = []
+    let seen_ifaces: Set<u32> = Set.new()
+    for mi in 0..all_matched_idxs.len() {
+        let ni = all_matched_idxs[mi]
+        let nd = match node_cache.lookup(ni) { .Some(c) => c, .None => mmap_decode_node(d, h, ni) }
+        let iface_cands: Vec<u32> = []
+        if nd.kind == "interface" || nd.kind == "trait" || nd.kind == "protocol" {
+            iface_cands.push(ni)
+        } else {
+            let s0 = peek_u32_le(d, h.off_csr_in + (ni.to_u64() * 4u64)).to_u64()
+            let s1 = peek_u32_le(d, h.off_csr_in + ((ni.to_u64() + 1u64) * 4u64)).to_u64()
+            if s0 <= s1 && s1 <= ne_max {
+                for k in s0..s1 {
+                    let ei = peek_u32_le(d, csr_in_idx_off + (k * 4u64)).to_u64()
+                    if ei >= ne_max { continue }
+                    let e = peek_compact_edge(d, csr_out_edges_off + (ei * 16u64))
+                    if e.kind_code == 0u8 && e.src_idx < h.n_nodes {
+                        let par = mmap_decode_node(d, h, e.src_idx)
+                        if par.kind == "interface" || par.kind == "trait" || par.kind == "protocol" {
+                            iface_cands.push(e.src_idx)
+                        } else if par.kind == "class" || par.kind == "struct" {
+                            // Also follow class -> implements/extends -> interface/trait/protocol
+                            let ps0 = peek_u32_le(d, h.off_csr_out + (e.src_idx.to_u64() * 4u64)).to_u64()
+                            let ps1 = peek_u32_le(d, h.off_csr_out + ((e.src_idx.to_u64() + 1u64) * 4u64)).to_u64()
+                            if ps0 <= ps1 && ps1 <= ne_max {
+                                for pk in ps0..ps1 {
+                                    let pe = peek_compact_edge(d, csr_out_edges_off + (pk * 16u64))
+                                    if (pe.kind_code == 4u8 || pe.kind_code == 5u8) && pe.dst_idx < h.n_nodes {
+                                        let base_nd = mmap_decode_node(d, h, pe.dst_idx)
+                                        if base_nd.kind == "interface" || base_nd.kind == "trait" || base_nd.kind == "protocol" {
+                                            iface_cands.push(pe.dst_idx)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ii in 0..iface_cands.len() {
+            let i_idx = iface_cands[ii]
+            if seen_ifaces.contains(i_idx) { continue }
+            seen_ifaces.insert(i_idx)
+            let s0 = peek_u32_le(d, h.off_csr_in + (i_idx.to_u64() * 4u64)).to_u64()
+            let s1 = peek_u32_le(d, h.off_csr_in + ((i_idx.to_u64() + 1u64) * 4u64)).to_u64()
+            let uniq_subs: Vec<str> = []
+            let seen_sn: Set<u32> = Set.new()
+            if s0 <= s1 && s1 <= ne_max {
+                for k in s0..s1 {
+                    let ei = peek_u32_le(d, csr_in_idx_off + (k * 4u64)).to_u64()
+                    if ei >= ne_max { continue }
+                    let e = peek_compact_edge(d, csr_out_edges_off + (ei * 16u64))
+                    if (e.kind_code == 4u8 || e.kind_code == 5u8) && e.src_idx < h.n_nodes && !seen_sn.contains(e.src_idx) {
+                        seen_sn.insert(e.src_idx)
+                        uniq_subs.push(mmap_decode_node(d, h, e.src_idx).name.clone())
+                    }
+                }
+            }
+            if uniq_subs.len() >= 5u64 {
+                let ind = mmap_decode_node(d, h, i_idx)
+                let sample: Vec<str> = if uniq_subs.len() > 5u64 { uniq_subs.slice(0u64, 5u64) } else { uniq_subs.clone() }
+                iface_dispatches.push(ExploreIfaceDispatch {
+                    iface_name: ind.name, file_path: ind.file_path, line: ind.start_line,
+                    impl_count: uniq_subs.len(), sample_impls: sample,
+                })
+            }
+        }
+    }
+
+    // 8. Blast radius (#1475) over `mmap_traverse_bfs`
+    let blast_entries: Vec<ExploreBlastEntry> = []
+    let blast_seen: Set<u32> = Set.new()
+    let blast_src: Vec<u32> = if !exact_matched_idxs.is_empty() { exact_matched_idxs.clone() } else { all_matched_idxs.clone() }
+    for bi in 0..blast_src.len() {
+        if blast_entries.len() >= 5u64 { break }
+        let ni = blast_src[bi]
+        if blast_seen.contains(ni) { continue }
+        blast_seen.insert(ni)
+        let nd = match node_cache.lookup(ni) { .Some(c) => c, .None => mmap_decode_node(d, h, ni) }
+        if nd.kind == "file" || nd.kind == "import" || is_test_path(nd.file_path) { continue }
+        let hops3 = mmap_traverse_bfs(d, h, ni, "incoming", 3u32, true, 200u64)
+        let uniq_deps: Set<str> = Set.new()
+        let callers_sample: Vec<str> = []
+        let seen_caller: Set<str> = Set.new()
+        let direct_tests: Vec<str> = []
+        let direct_test_set: Set<str> = Set.new()
+        let trans_tests: Vec<str> = []
+        let trans_test_set: Set<str> = Set.new()
+        for hi in 0..hops3.len() {
+            let hp = hops3[hi]
+            if hp.id == nd.id { continue }
+            if hp.kind == "file" && is_test_path(hp.file_path) {
+                if hp.depth == 1u32 {
+                    if !direct_test_set.contains(hp.file_path) {
+                        direct_test_set.insert(hp.file_path.clone())
+                        direct_tests.push(hp.file_path.clone())
+                    }
+                } else if !direct_test_set.contains(hp.file_path) && !trans_test_set.contains(hp.file_path) {
+                    trans_test_set.insert(hp.file_path.clone())
+                    trans_tests.push(hp.file_path.clone())
+                }
+                continue
+            }
+            if hp.kind == "file" { continue }
+            uniq_deps.insert(hp.id.clone())
+            if is_test_path(hp.file_path) {
+                if hp.depth == 1u32 {
+                    if !direct_test_set.contains(hp.file_path) {
+                        direct_test_set.insert(hp.file_path.clone())
+                        direct_tests.push(hp.file_path.clone())
+                    }
+                } else if !direct_test_set.contains(hp.file_path) && !trans_test_set.contains(hp.file_path) {
+                    trans_test_set.insert(hp.file_path.clone())
+                    trans_tests.push(hp.file_path.clone())
+                }
+            } else if hp.depth == 1u32 && callers_sample.len() < 4u64 && !seen_caller.contains(hp.id) {
+                seen_caller.insert(hp.id.clone())
+                callers_sample.push("${hp.name} in ${hp.file_path}:${hp.edge_line}")
+            }
+        }
+        let clean_trans: Vec<str> = []
+        for ti in 0..trans_tests.len() {
+            if !direct_test_set.contains(trans_tests[ti]) { clean_trans.push(trans_tests[ti].clone()) }
+        }
+        if uniq_deps.is_empty() && direct_tests.is_empty() { continue }
+        direct_tests.sort()
+        clean_trans.sort()
+        blast_entries.push(ExploreBlastEntry {
+            sym_name: nd.name, file_path: nd.file_path, line: nd.start_line,
+            dep_count: uniq_deps.len(), callers_sample, direct_tests, transitive_tests: clean_trans,
+        })
+    }
+
+    // 9. Build file plans & assemble output
+    let plans: Vec<ExploreFilePlan> = []
+    for fi in 0..kept_files.len() {
+        let fp = kept_files[fi]
+        let f_nodes: Vec<GraphNode> = []
+        let first_ni: Option<u32> = .None
+        if mmap_find_file_entry(d, h, fp) is .Some((_, fn0, nc)) {
+            if fn0 <= h.n_nodes && nc <= h.n_nodes - fn0 {
+                let end_nd = fn0 + nc
+                for ni in fn0..end_nd {
+                    let nd = mmap_decode_node(d, h, ni)
+                    if nd.kind != "file" && nd.kind != "import" {
+                        if first_ni is .None { first_ni = .Some(ni) }
+                        f_nodes.push(nd)
+                    }
+                }
+            }
+        }
+        if f_nodes.is_empty() {
+            if file_matched_idxs.lookup(fp) is .Some(idxs) {
+                for k in 0..idxs.len() {
+                    if first_ni is .None { first_ni = .Some(idxs[k]) }
+                    let nd = match node_cache.lookup(idxs[k]) { .Some(c) => c, .None => mmap_decode_node(d, h, idxs[k]) }
+                    f_nodes.push(nd)
+                }
+            }
+        }
+        let callers_hint: Vec<str> = []
+        let callees_hint: Vec<str> = []
+        if root.is_empty() {
+            let hint_ni: Option<u32> = match file_matched_idxs.lookup(fp) {
+                .Some(idxs) => if !idxs.is_empty() { Option.Some(idxs[0]) } else { first_ni }
+                .None => first_ni
+            }
+            if hint_ni is .Some(hni) {
+                let cs = mmap_traverse_bfs(d, h, hni, "incoming", 1u32, true, 8u64)
+                let ces = mmap_traverse_bfs(d, h, hni, "outgoing", 1u32, true, 8u64)
+                for ci in 0..cs.len() { callers_hint.push(cs[ci].name.clone()) }
+                for ci in 0..ces.len() { callees_hint.push(ces[ci].name.clone()) }
+            }
+        }
+        let mode: u8 = if is_config_leaf_node("constant", detect_language(fp)) { 0u8 } else { 3u8 }
+        let empty_keep: Set<str> = Set.new()
+        plans.push(ExploreFilePlan {
+            file_path: fp.clone(), nodes: f_nodes, mode, keep_classes: empty_keep, callers_hint, callees_hint,
+        })
+    }
+
+    let overload_lines: Vec<str> = []
+    if raw_toks.len() == 1u64 && exact_matched_idxs.len() >= 2u64 {
+        let ov_cap = if exact_matched_idxs.len() > 12u64 { 12u64 } else { exact_matched_idxs.len() }
+        for oi in 0..ov_cap {
+            let ni = exact_matched_idxs[oi]
+            let nd = match node_cache.lookup(ni) { .Some(c) => c, .None => mmap_decode_node(d, h, ni) }
+            let own = extract_owner_part(nd.qualified_name)
+            let lbl = if !own.is_empty() { "$own.${nd.name}" } else { nd.name.clone() }
+            overload_lines.push("- `$lbl` (${nd.kind}, ${nd.file_path}:${nd.start_line})")
+        }
+    }
+
+    .Some(explore_assemble_output(root, plans, overload_lines, flow_lines, dyn_links, dyn_boundaries, iface_dispatches, blast_entries))
 }
 
 pub fn explore_cold_mmap(bcg_path: str, root: str, query: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
@@ -820,8 +1376,46 @@ pub fn explore_cold_mmap(bcg_path: str, root: str, query: str) -> Result<Option<
     .Ok(res)
 }
 
+/// O(log N + visited) `callers` / `callees` (`#774`: follows `calls`/`instantiates`/`overrides` only,
+/// `#1086`: deduplicates callers/callees by node ID so multiple call sites return each symbol once).
+pub fn traverse_call_edges_mmap(d: [u8], h: BcgHeader, symbol: str, direction: str, max_depth: u32, limit: u64) -> Result<Vec<HopHit>, str> {
+    let start_idx = match mmap_find_symbol_idx(d, h, symbol) {
+        .Some(i) => i
+        .None => return .Err("symbol not found: $symbol")
+    }
+    let raw = mmap_traverse_bfs(d, h, start_idx, direction, max_depth, true, limit * 4u64)
+    let out: Vec<HopHit> = []
+    let seen_ids: Set<str> = Set.new()
+    for i in 0..raw.len() {
+        let ek = raw[i].edge_kind
+        if ek == "calls" || ek == "instantiates" || ek == "overrides" {
+            if seen_ids.contains(raw[i].id) { continue }
+            seen_ids.insert(raw[i].id.clone())
+            out.push(raw[i].clone())
+            if out.len() >= limit { break }
+        }
+    }
+    .Ok(out)
+}
+
+/// O(log N + visited) cold `callers` / `callees` with `#774` edge-kind gate (`calls`/`instantiates`/`overrides`).
+pub fn traverse_call_edges_cold(bcg_path: str, symbol: str, direction: str, max_depth: u32, limit: u64) -> Result<Vec<HopHit>, str> needs { std.sys.Fs } {
+    let mapped = match open_mmap_ro(bcg_path) {
+        .Ok(m) => move m
+        .Err(e) => return .Err(e)
+    }
+    let d = mapped.view_of()
+    let h = match parse_bcg_header(d) {
+        .Ok(hdr) => hdr
+        .Err(e) => { close_mmap_ro(move mapped); return .Err(e) }
+    }
+    let res = traverse_call_edges_mmap(d, h, symbol, direction, max_depth, limit)
+    close_mmap_ro(move mapped)
+    res
+}
+
 /// O(log N + visited) `callers` / `callees` on an already-mapped `SCGB0004` slice.
-pub fn traverse_mmap(d: [u8], h: BcgHeader, symbol: str, direction: str, max_depth: u32, limit: u64) -> Result<Vec<HopHit>, str> {
+priv fn traverse_mmap(d: [u8], h: BcgHeader, symbol: str, direction: str, max_depth: u32, limit: u64) -> Result<Vec<HopHit>, str> {
     let start_idx = match mmap_find_symbol_idx(d, h, symbol) {
         .Some(i) => i
         .None => return .Err("symbol not found: $symbol")
@@ -830,7 +1424,7 @@ pub fn traverse_mmap(d: [u8], h: BcgHeader, symbol: str, direction: str, max_dep
 }
 
 /// O(log N + visited) cold `callers` / `callees` directly over `mmap` (`< 2 ms` on 50k files!).
-pub fn traverse_cold(bcg_path: str, symbol: str, direction: str, max_depth: u32, limit: u64) -> Result<Vec<HopHit>, str> needs { std.sys.Fs } {
+priv fn traverse_cold(bcg_path: str, symbol: str, direction: str, max_depth: u32, limit: u64) -> Result<Vec<HopHit>, str> needs { std.sys.Fs } {
     let mapped = match open_mmap_ro(bcg_path) {
         .Ok(m) => move m
         .Err(e) => return .Err(e)
@@ -846,6 +1440,8 @@ pub fn traverse_cold(bcg_path: str, symbol: str, direction: str, max_depth: u32,
 }
 
 /// Multi-source BFS over `mmap` CSR (used by container-expanded `compute_impact_mmap`).
+/// Implements `#1089` / `#1090`: tracks `enqueued` separately from `seen_edges` (by exact edge key)
+/// so parallel/direct incoming edges (`Q -> P` AND `Q -> M`) are NEVER dropped when `Q` is already enqueued!
 pub fn mmap_traverse_bfs_multi(
     d: [u8],
     h: BcgHeader,
@@ -863,15 +1459,18 @@ pub fn mmap_traverse_bfs_multi(
     let csr_in_idx_off = h.off_csr_in + ((nn + 1u64) * 4u64)
     let ne_max = h.n_edges.to_u64()
 
+    let seed_set: Set<u32> = Set.new()
     let enqueued: Set<u32> = Set.new()
     let frontier: Vec<u32> = []
     for si in 0..seeds.len() {
         let s = seeds[si]
         if s.to_u64() < nn && !enqueued.contains(s) {
+            seed_set.insert(s)
             enqueued.insert(s)
             frontier.push(s)
         }
     }
+    let seen_edges: Set<(u64, u64)> = Set.new()
     let file_path_cache: Map<u32, str> = Map.with_capacity<u32, str>(64u64)
     let depth: u32 = 1u32
     while !frontier.is_empty() && depth <= max_depth && out.len() < limit {
@@ -890,15 +1489,20 @@ pub fn mmap_traverse_bfs_multi(
                     let e = peek_compact_edge(d, csr_out_edges_off + (ei * 16u64))
                     if skip_contains && e.kind_code == 0u8 { continue }
                     let nbr = e.src_idx
-                    if nbr >= h.n_nodes || enqueued.contains(nbr) { continue }
-                    enqueued.insert(nbr)
-                    next_frontier.push(nbr)
+                    if nbr >= h.n_nodes || seed_set.contains(nbr) { continue }
+                    let ek = compact_edge_exact_key(e)
+                    if seen_edges.contains(ek) { continue }
+                    seen_edges.insert(ek)
                     let (nid, nkind, nname, nfp, nsl) = mmap_decode_hop_fields_cached(d, h, nbr, mut file_path_cache)
                     out.push(HopHit {
                         depth, id: nid, kind: nkind, name: nname, file_path: nfp,
                         start_line: nsl, edge_kind: edge_kind_from_code(e.kind_code),
                         edge_line: e.line, provenance: prov_from_code(e.prov_code),
                     })
+                    if !enqueued.contains(nbr) {
+                        enqueued.insert(nbr)
+                        next_frontier.push(nbr)
+                    }
                 }
             } else {
                 let s0 = peek_u32_le(d, h.off_csr_out + (cur * 4u64)).to_u64()
@@ -909,15 +1513,20 @@ pub fn mmap_traverse_bfs_multi(
                     let e = peek_compact_edge(d, csr_out_edges_off + (ei * 16u64))
                     if skip_contains && e.kind_code == 0u8 { continue }
                     let nbr = e.dst_idx
-                    if nbr >= h.n_nodes || enqueued.contains(nbr) { continue }
-                    enqueued.insert(nbr)
-                    next_frontier.push(nbr)
+                    if nbr >= h.n_nodes || seed_set.contains(nbr) { continue }
+                    let ek = compact_edge_exact_key(e)
+                    if seen_edges.contains(ek) { continue }
+                    seen_edges.insert(ek)
                     let (nid, nkind, nname, nfp, nsl) = mmap_decode_hop_fields_cached(d, h, nbr, mut file_path_cache)
                     out.push(HopHit {
                         depth, id: nid, kind: nkind, name: nname, file_path: nfp,
                         start_line: nsl, edge_kind: edge_kind_from_code(e.kind_code),
                         edge_line: e.line, provenance: prov_from_code(e.prov_code),
                     })
+                    if !enqueued.contains(nbr) {
+                        enqueued.insert(nbr)
+                        next_frontier.push(nbr)
+                    }
                 }
             }
         }

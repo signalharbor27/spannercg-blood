@@ -145,7 +145,7 @@ priv fn point_extent_for_span(src: [u8], base: u32, tok_start: u32, tok_end: u32
     PointExtent { pad_row: pr, pad_col: pc, size_row: sr, size_col: sc }
 }
 
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn finish_point_extent(
     tok_start: u32,
     tok_start_row: u32,

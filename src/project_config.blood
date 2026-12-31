@@ -113,28 +113,59 @@ pub fn validate_path_within_root(project_root: str, file_path: str, allow_symlin
     if is_within_dir(real_resolved, real_root) { .Some(real_resolved) } else { .None }
 }
 
-/// Refuses indexing `/` or `$HOME` or sensitive OS root directories unless `--force`.
+/// Refuses indexing `/` or `$HOME`, ancestors of `$HOME`, or sensitive OS root directories
+/// (incl. case-insensitive Windows paths) unless `--force`.
 pub fn unsafe_index_root_reason(dir: str) -> Option<str> needs { std.sys.Env } {
+    let low_base = ascii_lower(dir.replace("\\", "/"))
+    let low_trimmed = if low_base.ends_with("/") && low_base.len() > 3u64 {
+        low_base[0..(low_base.len() - 1u64)].clone()
+    } else {
+        low_base
+    }
     let norm = std.path.normalize(dir)
+    let lb: [u8] = low_trimmed
+    let is_win_drive_root = (lb.len() == 2u64 && lb[1] == ':' && lb[0] >= 'a' && lb[0] <= 'z')
+        || (lb.len() == 3u64 && lb[1] == ':' && lb[2] == '/' && lb[0] >= 'a' && lb[0] <= 'z')
     if norm == "/" || norm == "/etc" || norm == "/usr" || norm == "/var" || norm == "/bin"
         || norm == "/sbin" || norm == "/lib" || norm == "/proc" || norm == "/sys" || norm == "/dev"
-        || norm == "/System" || norm == "/Library" || norm == "/Windows" {
-        return .Some("refusing to index system directory '$norm' (pass --force to override)")
+        || norm == "/System" || norm == "/Library" || norm == "/Windows" || norm == "/Users"
+        || is_win_drive_root
+        || low_trimmed == "c:/windows" || low_trimmed.starts_with("c:/windows/")
+        || low_trimmed == "c:/program files" || low_trimmed.starts_with("c:/program files/")
+        || low_trimmed == "c:/program files (x86)" || low_trimmed.starts_with("c:/program files (x86)/")
+        || low_trimmed == "c:/users"
+        || low_trimmed == "/windows" || low_trimmed.starts_with("/windows/") {
+        return .Some("refusing to index system directory '$dir' (pass --force to override)")
     }
     if std.sys.Env.var("HOME") is .Some(home) {
         let hnorm = std.path.normalize(home)
-        if !hnorm.is_empty() && norm == hnorm {
-            return .Some("refusing to index home directory '$norm' (pass --force to override)")
+        if !hnorm.is_empty() {
+            if norm == hnorm {
+                return .Some("refusing to index home directory '$norm' (pass --force to override)")
+            }
+            if is_within_dir(hnorm, norm) {
+                return .Some("refusing to index ancestor of home directory '$norm' (pass --force to override)")
+            }
         }
     }
     .None
 }
 
-/// Resolves the local graph data directory (honors `SPANNERCG_DIR` override).
+priv fn is_valid_data_dir_segment(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." { return false }
+    if seg.contains("/") || seg.contains("\\") || seg.contains(":") { return false }
+    let b: [u8] = seg
+    for i in 0..b.len() {
+        if b[i] == 0u8 { return false }
+    }
+    true
+}
+
+/// Resolves the local graph data directory (honors single-segment `SPANNERCG_DIR` override).
 pub fn resolve_data_dir(root: str) -> str needs { std.sys.Env } {
     if std.sys.Env.var("SPANNERCG_DIR") is .Some(custom) {
         let t = custom.trim()
-        if !t.is_empty() { return std.path.normalize(t) }
+        if is_valid_data_dir_segment(t) { return "$root/$t" }
     }
     "$root/.spannercg-blood"
 }
@@ -211,12 +242,32 @@ priv fn path_parent_opt(path: str) -> Option<str> {
     try { .Some(std.path.parent(path)?) } catch { std.NotFound => .None }
 }
 
+priv fn gitignore_has_wildcard_line(txt: str) -> bool {
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        if lines[i].trim() == "*" { return true }
+    }
+    false
+}
+
 /// Auto-writes `.gitignore` (`*\n!.gitignore\n`) inside the data dir so graph files are never committed.
+/// #788: Upgrades stale pre-wildcard SpannerCG `.gitignore` headers in place while leaving
+/// user-customized `.gitignore` files intact.
 pub fn ensure_data_dir_gitignore(data_dir: str) needs { std.sys.Fs } {
     let _ = fs_mkdir_quiet(data_dir)
     let gi = "$data_dir/.gitignore"
     if !fs_exists_quiet(gi) {
-        let _ = fs_write_text_quiet(gi, "*\n!.gitignore\n")
+        let _ = fs_write_text_quiet(gi, "# SpannerCG data files\n*\n!.gitignore\n")
+        return
+    }
+    let existing = read_text_opt(gi) ?? ""
+    if existing.is_empty() { return }
+    let ls = existing.lines()
+    if ls.is_empty() { return }
+    let first_line = ls[0].trim()
+    let is_spannercg_header = first_line.starts_with("# SpannerCG") || first_line.starts_with("# CodeGraph")
+    if is_spannercg_header && !gitignore_has_wildcard_line(existing) {
+        let _ = fs_write_text_quiet(gi, "# SpannerCG data files\n*\n!.gitignore\n")
     }
 }
 
@@ -244,7 +295,63 @@ pub struct ProjectConfig {
     pub spanner_database: str = ""
 }
 
-/// Loads `spannercg.json` from `root` (or `root/.spannercg/config.json`) if present.
+/// Extracts trimmed non-empty string elements from a resilient JSON string array value
+/// (drops blanks, numbers, nulls, booleans).
+priv fn json_string_array_resilient(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } {
+                let tv = value.trim()
+                if !tv.is_empty() { out.push(tv) }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_supported_extension_language(lang: str) -> bool {
+    match lang {
+        "typescript" | "tsx" | "javascript" | "jsx" | "python" | "go" | "rust"
+        | "java" | "kotlin" | "csharp" | "c" | "cpp" | "objc" | "ruby" | "php"
+        | "swift" | "dart" | "scala" | "lua" | "luau" | "r" | "solidity" | "nix"
+        | "erlang" | "vue" | "svelte" | "astro" | "sql" | "proto" | "blood"
+        | "terraform" | "cobol" | "pascal" | "dfm" | "arkts" | "cfml" | "cfscript"
+        | "razor" | "liquid" | "twig" | "vbnet" | "play-routes"
+        | "xml" | "yaml" | "properties" => true,
+        _ => false,
+    }
+}
+
+priv fn normalize_extension_key(raw_key: str) -> Option<str> {
+    let trimmed = ascii_lower(raw_key.trim())
+    if trimmed.is_empty() { return .None }
+    let with_dot = if trimmed.starts_with(".") { trimmed } else { ".$trimmed" }
+    if with_dot.len() <= 1u64 { return .None }
+    let b: [u8] = with_dot
+    for i in 1..b.len() {
+        let c = b[i]
+        if c <= ' ' || c == '.' || c == '/' || c == '\\' || c == '*' || c == '?' {
+            return .None
+        }
+    }
+    .Some(with_dot)
+}
+
+priv fn is_managed_project_config_key(k: str) -> bool {
+    match k {
+        "extensions" | "include" | "exclude"
+        | "includeIgnored" | "include_ignored"
+        | "repoId" | "repo_id"
+        | "spannerProject" | "spanner_project"
+        | "spannerInstance" | "spanner_instance"
+        | "spannerDatabase" | "spanner_database" => true,
+        _ => false,
+    }
+}
+
+/// Loads `spannercg.json` from `root` (or `root/.spannercg/config.json`) if present,
+/// resiliently validating/normalizing fields and preserving valid siblings when one field is malformed.
 pub fn load_project_config(root: str) -> ProjectConfig needs { std.sys.Fs } {
     let paths: Vec<str> = ["$root/spannercg.json", "$root/.spannercg/config.json"]
     for pi in 0..paths.len() {
@@ -252,27 +359,127 @@ pub fn load_project_config(root: str) -> ProjectConfig needs { std.sys.Fs } {
             std.sys.IoError { .. } => continue
             std.Malformed { .. } => continue
         }
-        // Support camelCase `includeIgnored` as well as snake_case `include_ignored`
-        let norm = raw.replace("\"includeIgnored\"", "\"include_ignored\"")
-            .replace("\"repoId\"", "\"repo_id\"")
-            .replace("\"spannerProject\"", "\"spanner_project\"")
-            .replace("\"spannerInstance\"", "\"spanner_instance\"")
-            .replace("\"spannerDatabase\"", "\"spanner_database\"")
-        let decoded: Option<ProjectConfig> = try {
-            .Some(std.json.decode<ProjectConfig>(norm)?)
-        } catch {
-            std.json.Bad { .. } => .None
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(.Object { keys, values }) {
+            let cfg = ProjectConfig {}
+            let reg_repo_id = ""
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for ei in 0..n {
+                let k = keys[ei]
+                let v = values[ei]
+                if k == "exclude" { cfg.exclude = json_string_array_resilient(v) }
+                else if k == "include" { cfg.include = json_string_array_resilient(v) }
+                else if k == "includeIgnored" || k == "include_ignored" { cfg.include_ignored = json_string_array_resilient(v) }
+                else if k == "repoId" || k == "repo_id" {
+                    if v is .Str { value } {
+                        let tv = value.trim()
+                        if !tv.is_empty() { cfg.repo_id = tv }
+                    }
+                }
+                else if k == "registry" {
+                    if v is .Object { keys: rkeys, values: rvals } {
+                        let rn = if rkeys.len() < rvals.len() { rkeys.len() } else { rvals.len() }
+                        for ri in 0..rn {
+                            let rk = rkeys[ri]
+                            if rk == "repoId" || rk == "repo_id" {
+                                if rvals[ri] is .Str { value } {
+                                    let tv = value.trim()
+                                    if !tv.is_empty() { reg_repo_id = tv }
+                                }
+                            }
+                        }
+                    }
+                }
+                else if k == "spannerProject" || k == "spanner_project" {
+                    if v is .Str { value } { cfg.spanner_project = value.trim() }
+                }
+                else if k == "spannerInstance" || k == "spanner_instance" {
+                    if v is .Str { value } { cfg.spanner_instance = value.trim() }
+                }
+                else if k == "spannerDatabase" || k == "spanner_database" {
+                    if v is .Str { value } { cfg.spanner_database = value.trim() }
+                }
+                else if k == "extensions" {
+                    if v is .Object { keys: ekeys, values: evals } {
+                        let en = if ekeys.len() < evals.len() { ekeys.len() } else { evals.len() }
+                        for xi in 0..en {
+                            if evals[xi] is .Str { value } {
+                                let lang = ascii_lower(value.trim())
+                                if is_supported_extension_language(lang) {
+                                    if normalize_extension_key(ekeys[xi]) is .Some(norm_k) {
+                                        cfg.extensions.insert(norm_k, lang)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if cfg.repo_id.is_empty() && !reg_repo_id.is_empty() {
+                cfg.repo_id = reg_repo_id
+            }
+            return cfg
         }
-        if decoded is .Some(cfg) { return cfg }
+        return ProjectConfig {}
     }
     ProjectConfig {}
 }
 
+priv fn push_json_kv_raw(mut out: std.bytes.Bytes, mut first: bool, key: str, raw_val: str) {
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_str(std.json.encode(key))
+    out.push_byte(':')
+    out.push_str(raw_val)
+}
+
+/// Writes `spannercg.json` pretty-printed with trailing newline while preserving any
+/// unrelated or nested JSON keys already present in the file (e.g. `spanner`, `registry`).
 pub fn save_project_config(root: str, cfg: ProjectConfig) -> Result<(), str> needs { std.sys.Fs } {
-    let raw = std.json.encode(cfg)
+    let cfg_path = "$root/spannercg.json"
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('{')
+    let first = true
+    if read_text_opt(cfg_path) is .Some(existing_raw) {
+        let existing_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(existing_raw)?) } catch { std.json.Bad { .. } => .None }
+        if existing_opt is .Some(.Object { keys, values }) {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for ei in 0..n {
+                let k = keys[ei]
+                if is_managed_project_config_key(k) { continue }
+                push_json_kv_raw(mut out, mut first, k, std.json.Value.encode(values[ei]))
+            }
+        }
+    }
+    if !cfg.extensions.is_empty() {
+        push_json_kv_raw(mut out, mut first, "extensions", std.json.encode(cfg.extensions))
+    }
+    if !cfg.include.is_empty() {
+        push_json_kv_raw(mut out, mut first, "include", std.json.encode(cfg.include))
+    }
+    if !cfg.exclude.is_empty() {
+        push_json_kv_raw(mut out, mut first, "exclude", std.json.encode(cfg.exclude))
+    }
+    if !cfg.include_ignored.is_empty() {
+        push_json_kv_raw(mut out, mut first, "includeIgnored", std.json.encode(cfg.include_ignored))
+    }
+    if !cfg.repo_id.is_empty() {
+        push_json_kv_raw(mut out, mut first, "repoId", std.json.encode(cfg.repo_id))
+    }
+    if !cfg.spanner_project.is_empty() {
+        push_json_kv_raw(mut out, mut first, "spannerProject", std.json.encode(cfg.spanner_project))
+    }
+    if !cfg.spanner_instance.is_empty() {
+        push_json_kv_raw(mut out, mut first, "spannerInstance", std.json.encode(cfg.spanner_instance))
+    }
+    if !cfg.spanner_database.is_empty() {
+        push_json_kv_raw(mut out, mut first, "spannerDatabase", std.json.encode(cfg.spanner_database))
+    }
+    out.push_byte('}')
+    let raw = bytes_into_str_opt(move out) ?? "{}"
     let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
-    try { std.sys.write_text("$root/spannercg.json", "$pretty\n")? } catch {
-        std.sys.IoError { .. } => return .Err("failed to write $root/spannercg.json")
+    try { std.sys.write_text(cfg_path, "$pretty\n")? } catch {
+        std.sys.IoError { .. } => return .Err("failed to write $cfg_path")
     }
     .Ok(())
 }
@@ -441,11 +648,47 @@ priv fn fs_write_and_close_quiet(move fd: std.os.Fd, data: [u8]) -> bool needs {
     w_ok && c_ok
 }
 
-/// Acquires an exclusive writer lock at `$data_dir/index.lock` with stale-lock recovery.
+priv fn read_self_pid_str() -> str needs { std.sys.Fs } {
+    if read_text_opt("/proc/self/stat") is .Some(st) {
+        let sp = try { st.find(" ")? } catch { std.NotFound => 0u64 }
+        if sp > 0u64 { return st[0..sp].trim().clone() }
+    }
+    "0"
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn lock_holder_pid_is_dead(lp: str) -> bool needs { std.sys.Fs } {
+    let .Some(txt) = read_text_opt(lp) else { return false }
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("pid=") && t.len() > 4u64 {
+            let pid_s = t[4..t.len()].trim()
+            if is_all_ascii_digits(pid_s) && pid_s != "0" && fs_exists_quiet("/proc/self") {
+                return !fs_exists_quiet("/proc/$pid_s")
+            }
+        } else if is_all_ascii_digits(t) && t != "0" && fs_exists_quiet("/proc/self") {
+            return !fs_exists_quiet("/proc/$t")
+        }
+    }
+    false
+}
+
+/// Acquires an exclusive writer lock at `$data_dir/index.lock` with immediate dead-PID
+/// and age-based stale-lock recovery.
 pub fn acquire_repo_lock(data_dir: str) -> Result<RepoFileLock, str> needs { std.sys.Fs, std.sys.Clock } {
     let _ = fs_mkdir_quiet(data_dir)
     let lp = "$data_dir/index.lock"
     let now_s = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    let my_pid = read_self_pid_str()
     let fd_res: Result<std.os.Fd, str> = try {
         .Ok(std.sys.Fs.open(lp, std.sys.OpenHow.CreateNew)?)
     } catch {
@@ -453,26 +696,30 @@ pub fn acquire_repo_lock(data_dir: str) -> Result<RepoFileLock, str> needs { std
     }
     match fd_res {
         .Ok(fd) => {
-            let body = "ts=$now_s\n"
+            let body = "pid=$my_pid\nts=$now_s\n"
             let bb: [u8] = body
             let _ = fs_write_and_close_quiet(move fd, bb)
             .Ok(RepoFileLock { lock_path: lp, held: true })
         }
         .Err(_) => {
-            // Check staleness (> 15 minutes old -> reclaim)
-            let stale = try {
-                let st = std.sys.Fs.stat(lp)?
-                let mt_s = if st.modified.ns > 0i64 { (st.modified.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
-                now_s > mt_s + 900u64
-            } catch {
-                std.sys.IoError { .. } => true
+            // Reclaim immediately if recorded PID is dead, OR if lock is > 15 minutes old
+            let stale = if lock_holder_pid_is_dead(lp) {
+                true
+            } else {
+                try {
+                    let st = std.sys.Fs.stat(lp)?
+                    let mt_s = if st.modified.ns > 0i64 { (st.modified.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
+                    now_s > mt_s + 900u64
+                } catch {
+                    std.sys.IoError { .. } => true
+                }
             }
             if stale {
                 let _ = fs_remove_quiet(lp)
                 let fd2 = try { std.sys.Fs.open(lp, std.sys.OpenHow.CreateNew)? } catch {
                     std.sys.IoError { .. } => return .Err("another spannercg-blood writer holds $lp (run `spannercg-blood unlock` to clear stale lock)")
                 }
-                let body = "ts=$now_s\n"
+                let body = "pid=$my_pid\nts=$now_s\n"
                 let bb: [u8] = body
                 let _ = fs_write_and_close_quiet(move fd2, bb)
                 return .Ok(RepoFileLock { lock_path: lp, held: true })

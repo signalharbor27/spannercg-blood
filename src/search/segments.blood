@@ -196,6 +196,33 @@ priv fn is_english_stopword(w: str) -> bool {
     }
 }
 
+pub fn is_prose_stopword(w: str) -> bool {
+    is_english_stopword(w)
+}
+
+/// Returns true if `tok` has identifier shape (camelCase/PascalCase hump, snake_case `_`,
+/// kebab-case `-`, dotted `.`, or namespace `:`/`/`), distinguishing compound code identifiers
+/// from plain lowercase prose words.
+pub fn is_compound_identifier(tok: str) -> bool {
+    let b: [u8] = tok
+    let n = b.len()
+    if n < 2u64 { return false }
+    let saw_upper = false
+    let saw_lower = false
+    for i in 0..n {
+        let c = b[i]
+        if c == '_' || c == '-' || c == '.' || c == ':' || c == '/' { return true }
+        if is_upper_ascii(c) {
+            if i > 0u64 && (saw_lower || is_digit_ascii(b[i - 1u64])) { return true }
+            saw_upper = true
+        } else if is_lower_ascii(c) {
+            if saw_upper && i >= 2u64 && is_upper_ascii(b[i - 1u64]) { return true }
+            saw_lower = true
+        }
+    }
+    saw_upper && saw_lower
+}
+
 /// Folds common UTF-8 Latin-1 accented codepoints (U+00C0..U+00FF, encoded as `0xC3 <b2>`)
 /// to plain lowercase ASCII so French/German/Spanish prose matches ASCII code identifiers!
 @inline priv fn fold_latin1_c3(b2: u8) -> u8 {
@@ -210,6 +237,24 @@ priv fn is_english_stopword(w: str) -> bool {
     if x >= 0xb9u8 && x <= 0xbcu8 { return 'u' }
     if x == 0xbdu8 || x == 0xbfu8 { return 'y' }
     0u8
+}
+
+/// Returns true if a 3-byte UTF-8 sequence starting at `b[i]` is a CJK/Kana/Hangul letter codepoint.
+@inline priv fn is_cjk_utf8_at(b: [u8], i: u64, n: u64) -> bool {
+    if i + 2u64 >= n { return false }
+    let b0 = b[i]
+    if b0 < 0xe3u8 || b0 > 0xefu8 { return false }
+    let b1 = b[i + 1u64]
+    let b2 = b[i + 2u64]
+    if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 { return false }
+    let cp: u32 = (((b0 & 0x0fu8).to_u32()) << 12u32)
+        | (((b1 & 0x3fu8).to_u32()) << 6u32)
+        | ((b2 & 0x3fu8).to_u32())
+    (cp >= 0x3040u32 && cp <= 0x30ffu32)
+        || (cp >= 0x3400u32 && cp <= 0x4dbfu32)
+        || (cp >= 0x4e00u32 && cp <= 0x9fffu32)
+        || (cp >= 0xac00u32 && cp <= 0xd7afu32)
+        || (cp >= 0xf900u32 && cp <= 0xfaffu32)
 }
 
 /// Normalizes a single prose word (strips Latin diacritics + lowercases ASCII).
@@ -232,18 +277,21 @@ priv fn normalize_prose_word(w: str) -> str {
 
 /// Extracts bounded prose candidate tokens from a natural-language query.
 /// Strips Latin diacritics (`résolution` -> `resolution`), splits on apostrophes
-/// (`l'architecture` -> `architecture`), drops sub-4-char & digit-only words, caps at 16.
+/// (`l'architecture` -> `architecture`), preserves bounded CJK runs (4..=24 chars),
+/// drops sub-4-char & digit-only words, caps at 16.
 pub fn extract_prose_candidates(prompt: str) -> Vec<str> {
     let out: Vec<str> = []
     if prompt.is_empty() { return out }
     let seen: Set<str> = Set.new()
     let b: [u8] = prompt
     let n = b.len()
-    let cur = std.bytes.Bytes.with_capacity(32u64)
+    let cur = std.bytes.Bytes.with_capacity(48u64)
+    let char_len: u64 = 0u64
     let i: u64 = 0u64
 
     while i <= n && out.len() < MAX_PROSE_CANDIDATES {
         let is_word_char = false
+        let is_cjk = false
         let emit_byte: u8 = 0u8
         let step: u64 = 1u64
         if i < n {
@@ -258,14 +306,24 @@ pub fn extract_prose_candidates(prompt: str) -> Vec<str> {
                     emit_byte = f
                     step = 2u64
                 }
+            } else if is_cjk_utf8_at(b, i, n) {
+                is_word_char = true
+                is_cjk = true
+                step = 3u64
             }
         }
         if is_word_char {
-            cur.push_byte(emit_byte)
+            if is_cjk {
+                cur.push_byte(b[i])
+                cur.push_byte(b[i + 1u64])
+                cur.push_byte(b[i + 2u64])
+            } else {
+                cur.push_byte(emit_byte)
+            }
+            char_len += 1u64
         } else if !cur.is_empty() {
             let v = cur.view_of()
-            let ln = v.len()
-            if ln >= MIN_PROSE_CHARS && ln <= MAX_PROSE_CHARS && !is_all_digits(v, 0u64, ln) {
+            if char_len >= MIN_PROSE_CHARS && char_len <= MAX_PROSE_CHARS && !is_all_digits(v, 0u64, v.len()) {
                 let w = (bytes_to_str_opt(cur) ?? "")
                 if !w.is_empty() && !is_english_stopword(w) && !seen.contains(w) {
                     seen.insert(w.clone())
@@ -273,6 +331,7 @@ pub fn extract_prose_candidates(prompt: str) -> Vec<str> {
                 }
             }
             cur.clear()
+            char_len = 0u64
         }
         i += step
     }

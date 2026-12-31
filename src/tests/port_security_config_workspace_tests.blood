@@ -1,0 +1,1924 @@
+/// Phase 1 1:1 Upstream Edge-Case Test Suite — Shard S09:
+/// Security, Foundation, Config Secret Redaction, Unsafe Index Root, Android Res Exclusion,
+/// Exclude/Include/Include-Ignored Config, Concurrent Locking, Out-of-Repo Scratch,
+/// Multi-Repo Workspace, Worktree Detection, Repo/Instance Routers, Source Provider,
+/// Architecture Guards, Git Hooks, Watch Policy/Watcher, Setup/Wizard/Plugin Manifests,
+/// Frontload Hook, and Fatal Handler.
+///
+/// Faithfully ported from all 25 upstream test files in `spannercg-orig/__tests__/`:
+/// - security.test.ts
+/// - foundation.test.ts
+/// - config-secret-redaction.test.ts
+/// - unsafe-index-root.test.ts
+/// - android-res-exclusion.test.ts
+/// - exclude-config.test.ts
+/// - include-config.test.ts
+/// - include-ignored-config.test.ts
+/// - concurrent-locking.test.ts
+/// - out-of-repo-scratch.test.ts
+/// - multi-repo-workspace.test.ts
+/// - worktree-detection.test.ts
+/// - repo-router.test.ts
+/// - instance-mode-router.test.ts
+/// - source-provider.test.ts
+/// - architecture-guards.test.ts
+/// - git-hooks.test.ts
+/// - watch-policy.test.ts
+/// - watcher.test.ts
+/// - setup-global-config.test.ts
+/// - engineer-setup.test.ts
+/// - setup-wizard.test.ts
+/// - plugin-manifests.test.ts
+/// - frontload-hook.test.ts
+/// - fatal-handler.test.ts
+namespace spannercg_blood
+
+// ---------------------------------------------------------------------------
+// S09 Private Helpers (`priv fn s09_*`)
+// ---------------------------------------------------------------------------
+
+priv fn s09_write_rel(root: str, rel: str, content: str) needs { std.sys.Fs } {
+    let full = "$root/$rel"
+    let par_opt: Option<str> = try { .Some(std.path.parent(full)?) } catch { std.NotFound => .None }
+    if par_opt is .Some(par) {
+        if !par.is_empty() { p_mkdir_p(par) }
+    }
+    p_write(full, content)
+}
+
+priv fn s09_read_text(path: str) -> str needs { std.sys.Fs } {
+    read_text_opt(path) ?? ""
+}
+
+priv fn s09_realpath(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(path)
+    }
+}
+
+priv fn s09_symlink(target: str, link_path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.symlink(target, link_path)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn s09_git(cwd: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(cwd.clone())
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn s09_git_init_commit(dir: str) -> bool needs { std.sys.Process } {
+    if !s09_git(dir, ["init", "-q"]) { return false }
+    if !s09_git(dir, ["config", "user.email", "test@example.com"]) { return false }
+    if !s09_git(dir, ["config", "user.name", "Test"]) { return false }
+    if !s09_git(dir, ["config", "commit.gpgsign", "false"]) { return false }
+    if !s09_git(dir, ["add", "-A"]) { return false }
+    s09_git(dir, ["commit", "-qm", "init", "--allow-empty"])
+}
+
+priv fn s09_has_prefix(xs: Vec<str>, prefix: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i].starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn s09_has_substr(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i].contains(needle) { return true }
+    }
+    false
+}
+
+priv fn s09_count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let parts = haystack.split(needle)
+    if parts.len() > 0u64 { parts.len() - 1u64 } else { 0u64 }
+}
+
+priv fn s09_make_repeat(ch: u8, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { b.push_byte(ch) }
+    (bytes_into_str_opt(move b) ?? "")
+}
+
+priv fn s09_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let es: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for i in 0..es.len() {
+        let nm = es[i].name
+        if nm != "." && nm != ".." { out.push(nm.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn s09_is_executable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        (st.mode & 0x49u16) != 0u16
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn s09_fleet_repo(repo_id: str) -> FleetRepoRecord {
+    FleetRepoRecord {
+        shard_id: 0u32,
+        repo_id: repo_id.clone(),
+        head_sha: "11111111",
+        languages: "typescript",
+        files_count: 10u32,
+        nodes_count: 50u32,
+        edges_count: 80u32,
+        scip_covered: 5u32,
+        writer_epoch: 1u32,
+        status: "healthy",
+    }
+}
+
+// ===========================================================================
+// 1. security.test.ts
+// ===========================================================================
+
+test "port/s09: security FileLock acquire/release, contention, dead-PID reclaim & force_unlock" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_lock")
+        let ddir = "$tmp/.spannercg-blood"
+        let lp = "$ddir/index.lock"
+
+        // Acquire creates lock file with PID
+        let r1 = acquire_repo_lock(ddir)
+        assert(r1 is .Ok(_))
+        assert(fs_exists_quiet(lp))
+        let body = s09_read_text(lp)
+        assert(body.contains("pid="))
+
+        // Double acquisition within same process must fail (PID alive)
+        let r2 = acquire_repo_lock(ddir)
+        assert(r2 is .Err(_))
+
+        // Release removes lock file and is idempotent on second release
+        if r1 is .Ok(lk) {
+            let mut_lk = lk
+            release_repo_lock(mut mut_lk)
+            assert(!fs_exists_quiet(lp))
+            release_repo_lock(mut mut_lk)
+            assert(!fs_exists_quiet(lp))
+        }
+
+        // Dead-PID stale lock (key=value format) is reclaimed immediately
+        p_write(lp, "pid=99999999\nts=9999999999\n")
+        let r3 = acquire_repo_lock(ddir)
+        assert(r3 is .Ok(_))
+        if r3 is .Ok(lk3) {
+            let mut_lk3 = lk3
+            release_repo_lock(mut mut_lk3)
+        }
+
+        // Dead-PID stale lock (upstream raw bare PID format: "99999999") is also reclaimed immediately
+        p_write(lp, "99999999\n")
+        let r4 = acquire_repo_lock(ddir)
+        assert(r4 is .Ok(_))
+        // force_unlock clears an active lock; second call returns false
+        assert(force_unlock_repo(ddir))
+        assert(!fs_exists_quiet(lp))
+        assert(!force_unlock_repo(ddir))
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s09: security #527/#935 validate_path_within_root traversal, symlinks, allow_symlink_escape & e2e index/sink" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let root_raw = p_mk_tmp("s09_sym_root")
+        let out_raw = p_mk_tmp("s09_sym_out")
+        let root = s09_realpath(root_raw)
+        let outside = s09_realpath(out_raw)
+        let out_base = path_basename(outside)
+
+        s09_write_rel(root, "src/in.ts", "export const x = 1;\n")
+        s09_write_rel(outside, "pkg/secret.txt", "TOP-SECRET\n")
+        s09_write_rel(outside, "pkg/vendored.ts", "export function vendoredHelper() { return \"LEAKED-ZZZ-9\"; }\n")
+
+        // 1. Real file inside root allowed
+        assert(validate_path_within_root(root, "src/in.ts", false) is .Some(_))
+        // 2. ENOENT (not-yet-existing file inside root) allowed
+        assert(validate_path_within_root(root, "src/will-write.ts", false) is .Some(_))
+        // 3. Lexical ../ traversal rejected even with allow_symlink_escape=true
+        let trav = "../$out_base/pkg/secret.txt"
+        assert(validate_path_within_root(root, trav, false) is .None)
+        assert(validate_path_within_root(root, trav, true) is .None)
+
+        // 4-8. Symlink checks
+        assert(s09_symlink("$outside/pkg/secret.txt", "$root/escape"))
+        assert(s09_symlink("$outside/pkg", "$root/escapedir"))
+        assert(s09_symlink("$root/src/in.ts", "$root/src/inlink.ts"))
+        assert(s09_symlink("$outside/pkg", "$root/game"))
+
+        // Strict content-serving mode rejects out-of-root file & dir symlinks, allows in-root symlink
+        assert(validate_path_within_root(root, "escape", false) is .None)
+        assert(validate_path_within_root(root, "escapedir/secret.txt", false) is .None)
+        assert(validate_path_within_root(root, "src/inlink.ts", false) is .Some(_))
+
+        // Indexing mode (`allow_symlink_escape = true`) follows in-root symlinks to outside
+        assert(validate_path_within_root(root, "escape", true) is .Some(_))
+        assert(validate_path_within_root(root, "escapedir/secret.txt", true) is .Some(_))
+
+        // End-to-end #935 + #527: indexing discovers symlinked-in source (`vendoredHelper`),
+        // while content-serving sinks NEVER leak its out-of-root body ("LEAKED-ZZZ-9").
+        let idx_res = run_index(root, [], false)
+        assert(idx_res is .Ok(_))
+        let bcg = "$root/.spannercg-blood/graph.bcg"
+
+        let q_res = query_cold_mmap(bcg, "vendoredHelper", "", 10u64)
+        assert(q_res is .Ok(_))
+        if q_res is .Ok((hits, _)) {
+            let found_vh = false
+            for i in 0..hits.len() {
+                if hits[i].name == "vendoredHelper" { found_vh = true }
+            }
+            assert(found_vh)
+        }
+
+        // Content-serving sink MUST stay strict (#527) and never surface LEAKED-ZZZ-9
+        let exp_res = explore_cold_mmap(bcg, root, "vendoredHelper")
+        if exp_res is .Ok(.Some(txt)) {
+            assert(!txt.contains("LEAKED-ZZZ-9"))
+        }
+
+        p_rm_rf(root_raw)
+        p_rm_rf(out_raw)
+    }
+}
+
+test "port/s09: security MCP input limits, output truncation, source detection & symlink cycle walker" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. MCP input validation & truncation
+        assert(validate_mcp_input_limit("query", "", 4096u64, true) is .Err(_))
+        assert(validate_mcp_input_limit("query", "   ", 4096u64, true) is .Err(_))
+        assert(validate_mcp_input_limit("query", "example", 4096u64, true) is .Ok(_))
+        assert(validate_mcp_input_limit("symbol", "", 1024u64, true) is .Err(_))
+        let huge = s09_make_repeat('x', 5000u64)
+        assert(validate_mcp_input_limit("query", huge, 4096u64, true) is .Err(_))
+        let trunc = truncate_mcp_output(huge, 256u64)
+        assert(trunc.contains("... (output truncated)"))
+        assert(trunc.len() < 320u64)
+        assert(truncate_mcp_output("short output", 256u64) == "short output")
+
+        // 2. Source file detection (`isSourceFile` parity via detect_language + is_indexable_language)
+        assert(is_indexable_language(detect_language("src/index.ts")))
+        assert(is_indexable_language(detect_language("src/deep/nested/file.ts")))
+        assert(is_indexable_language(detect_language("src/component.tsx")))
+        assert(is_indexable_language(detect_language("lib/util.js")))
+        assert(is_indexable_language(detect_language("src/main.py")))
+        assert(is_indexable_language(detect_language(".hidden/index.ts")))
+        assert(!is_indexable_language(detect_language("src/component.css")))
+        assert(!is_indexable_language(detect_language("README.md")))
+        assert(!is_indexable_language(detect_language("Makefile")))
+        assert(!is_indexable_language(detect_language(".gitignore")))
+
+        // 3. Symlink cycle detection: loop back to root terminates with zero duplicates
+        let cyc = p_mk_tmp("s09_sym_cyc")
+        s09_write_rel(cyc, "src/index.ts", "export const x = 1;\n")
+        let _ = s09_symlink(cyc, "$cyc/src/loop")
+        let (f_cyc, _) = walk_repo_files_checked(cyc, ProjectConfig {})
+        assert(f_cyc.contains("src/index.ts"))
+        let idx_cnt: u64 = 0u64
+        for i in 0..f_cyc.len() {
+            if f_cyc[i].ends_with("index.ts") { idx_cnt += 1u64 }
+        }
+        assert(idx_cnt == 1u64)
+        p_rm_rf(cyc)
+
+        // 4. Valid dir symlink followed and deduplicated; broken symlink skipped gracefully
+        let sym2 = p_mk_tmp("s09_sym_valid")
+        s09_write_rel(sym2, "real/hello.ts", "export function hello() {}\n")
+        s09_write_rel(sym2, "src/valid.ts", "export const y = 2;\n")
+        let _ = s09_symlink("$sym2/real", "$sym2/src/linked")
+        let _ = s09_symlink("/nonexistent/path/s09", "$sym2/src/broken")
+        let (f_sym2, _) = walk_repo_files_checked(sym2, ProjectConfig {})
+        assert(f_sym2.contains("src/valid.ts"))
+        let hello_cnt: u64 = 0u64
+        for i in 0..f_sym2.len() {
+            if f_sym2[i].ends_with("hello.ts") { hello_cnt += 1u64 }
+        }
+        assert(hello_cnt == 1u64)
+        p_rm_rf(sym2)
+    }
+}
+
+// ===========================================================================
+// 2. foundation.test.ts
+// ===========================================================================
+
+test "port/s09: foundation init, empty-graph queries, bsqlite schema, #788 .gitignore upgrade & uninit" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_found")
+        let ddir = "$tmp/.spannercg-blood"
+        let bcg = "$ddir/graph.bcg"
+        let dbp = "$ddir/graph.db"
+
+        // Empty project initializes cleanly with both BCG and SQLite DB
+        let st_res = run_index(tmp, [], true)
+        assert(st_res is .Ok(_))
+        if st_res is .Ok(st) {
+            assert(st.files_indexed == 0u32)
+            assert(st.nodes_count == 0u32)
+            assert(st.edges_count == 0u32)
+        }
+        assert(fs_exists_quiet(bcg))
+        assert(fs_exists_quiet(dbp))
+
+        // Cold status matches empty graph
+        let hdr_res = status_cold(bcg)
+        assert(hdr_res is .Ok(_))
+        if hdr_res is .Ok(h) {
+            assert(h.n_files == 0u32)
+            assert(h.n_nodes == 0u32)
+            assert(h.n_edges == 0u32)
+        }
+
+        // Non-existent lookups return clean Err / empty results
+        assert(lookup_file_cold(bcg, "nonexistent.ts") is .Err(_))
+        let q_empty = query_cold_mmap(bcg, "non-existent", "", 10u64)
+        assert(q_empty is .Ok(_))
+        if q_empty is .Ok((hits, _)) { assert(hits.is_empty()) }
+        assert(traverse_call_edges_cold(bcg, "non-existent", "incoming", 2u32, 10u64) is .Err(_))
+        assert(compute_impact_cold(bcg, "non-existent", 2u32) is .Err(_))
+        match load_binary_graph(bcg) {
+            .Ok(gd) => {
+                let ig = build_indexed_graph(move gd)
+                assert(get_type_hierarchy(ig, "non-existent", 2u32) is .Err(_))
+            }
+            .Err(_) => assert(false)
+        }
+
+        // SQLite DB has non-zero schema size and valid tables
+        let db_stat_ok = try {
+            let st = std.sys.Fs.stat(dbp)?
+            st.len > 0u64
+        } catch { std.sys.IoError { .. } => false }
+        assert(db_stat_ok)
+
+        // Data-dir .gitignore contains wildcard + self-exception (#492/#484)
+        let gi_path = "$ddir/.gitignore"
+        assert(fs_exists_quiet(gi_path))
+        let gi_body = s09_read_text(gi_path)
+        assert(gi_body.contains("*"))
+        assert(gi_body.contains("!.gitignore"))
+
+        // #788: Upgrade stale pre-wildcard SpannerCG .gitignore in place
+        let stale_v099 = "# SpannerCG data files\n# These are local to each machine and should not be committed\n\n# Database\n*.db\n*.db-wal\n*.db-shm\n\n# Hook markers\n.dirty\n"
+        p_write(gi_path, stale_v099)
+        ensure_data_dir_gitignore(ddir)
+        let upgraded = s09_read_text(gi_path)
+        assert(upgraded.contains("*"))
+        assert(upgraded.contains("!.gitignore"))
+        assert(!upgraded.contains(".dirty"))
+
+        // #788: Leave a user-customized .gitignore untouched
+        let custom_gi = "# my own rules\n*.db\n!keep-this.json\n"
+        p_write(gi_path, custom_gi)
+        ensure_data_dir_gitignore(ddir)
+        assert(s09_read_text(gi_path) == custom_gi)
+
+        // Uninitialize removes data directory
+        let un_res = run_uninit_repo(tmp)
+        assert(un_res is .Ok(_))
+        assert(!fs_exists_quiet(ddir))
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s09: foundation #636 SPANNERCG_DIR segment validation & sibling data-dir exclusion" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_dir_ovr")
+        s09_write_rel(tmp, "app.ts", "export function onlyReal() {}\n")
+        s09_write_rel(tmp, ".spannercg/decoy1.ts", "export function decoy1() {}\n")
+        s09_write_rel(tmp, ".spannercg-win/decoy2.ts", "export function decoy2() {}\n")
+        s09_write_rel(tmp, ".spannercg-wsl/decoy3.ts", "export function decoy3() {}\n")
+
+        provide { std.sys.Env.Test } {
+            // Default when SPANNERCG_DIR unset
+            assert(resolve_data_dir(tmp) == "$tmp/.spannercg-blood")
+
+            // Valid single-segment override resolves inside root
+            std.sys.Env.Test.set("SPANNERCG_DIR", ".spannercg-win")
+            assert(resolve_data_dir(tmp) == "$tmp/.spannercg-win")
+
+            // Invalid overrides (paths, traversals, blanks) MUST fall back to default!
+            let bad_vals: Vec<str> = ["foo/bar", "a\\b", "..", "../x", ".", "/abs/path", "   ", ""]
+            for bi in 0..bad_vals.len() {
+                std.sys.Env.Test.set("SPANNERCG_DIR", bad_vals[bi])
+                assert(resolve_data_dir(tmp) == "$tmp/.spannercg-blood")
+            }
+            std.sys.Env.Test.unset("SPANNERCG_DIR")
+        }
+
+        // Sibling .spannercg-* data dirs must NEVER be walked or indexed
+        assert(is_ignored_dir_name(".spannercg"))
+        assert(is_ignored_dir_name(".spannercg-blood"))
+        assert(is_ignored_dir_name(".spannercg-win"))
+        assert(is_ignored_dir_name(".spannercg-wsl"))
+        assert(!is_ignored_dir_name("src"))
+        assert(!is_ignored_dir_name("spannercg"))
+
+        let (walked, _) = walk_repo_files_checked(tmp, ProjectConfig {})
+        assert(walked.contains("app.ts"))
+        assert(!s09_has_substr(walked, "decoy1.ts"))
+        assert(!s09_has_substr(walked, "decoy2.ts"))
+        assert(!s09_has_substr(walked, "decoy3.ts"))
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 3. config-secret-redaction.test.ts
+// ===========================================================================
+
+test "port/s09: config secret redaction (#383) keys indexed & secret values withheld across metadata, explore & context" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Pure guard matrix
+        assert(is_config_leaf_node("constant", "properties"))
+        assert(is_config_leaf_node("constant", "yaml"))
+        assert(is_config_leaf_node("property", "toml"))
+        assert(is_config_leaf_node("variable", "dotenv"))
+        assert(is_config_leaf_node("field", "json"))
+        assert(!is_config_leaf_node("file", "properties"))
+        assert(!is_config_leaf_node("function", "java"))
+        assert(!is_config_leaf_node("constant", "typescript"))
+
+        let secret = "sk-live-DO-NOT-LEAK-2f9a4c7e1b"
+        let tmp = p_mk_tmp("s09_secret")
+        s09_write_rel(tmp, "pom.xml", "<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter</artifactId></dependency></dependencies></project>\n")
+        s09_write_rel(tmp, "src/main/resources/application.properties", "server.port=8080\nspring.datasource.password=$secret\n")
+        s09_write_rel(tmp, "src/main/resources/application.yml", "app:\n  api:\n    key: \"$secret\"\n")
+        s09_write_rel(tmp, "src/main/java/com/example/DataConfig.java", "package com.example;\nimport org.springframework.beans.factory.annotation.Value;\npublic class DataConfig {\n  @Value(\"$${spring.datasource.password}\") private String dbPass;\n  @Value(\"$${app.api.key}\") private String apiKey;\n}\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        // 1. Config KEYS are indexed as constant nodes, and NO node stores SECRET in metadata
+        match load_binary_graph(bcg) {
+            .Ok(gd) => {
+                let saw_prop_key = false
+                let saw_yaml_key = false
+                for i in 0..gd.nodes.len() {
+                    let n = gd.nodes[i]
+                    assert(!n.docstring.contains(secret))
+                    assert(!n.signature.contains(secret))
+                    assert(!n.name.contains(secret))
+                    if n.kind == "constant" && (n.qualified_name == "spring.datasource.password" || n.name == "spring.datasource.password") {
+                        saw_prop_key = true
+                    }
+                    if n.kind == "constant" && (n.qualified_name == "app.api.key" || n.name == "app.api.key") {
+                        saw_yaml_key = true
+                    }
+                }
+                assert(saw_prop_key)
+                assert(saw_yaml_key)
+
+                // 2. format_explore & build_task_context NEVER leak SECRET
+                let ig = build_indexed_graph(move gd)
+                let fe = format_explore(ig, "DataConfig dbPass apiKey spring.datasource.password app.api.key")
+                assert(!fe.contains(secret))
+                let fe_bare = format_explore(ig, "password")
+                assert(!fe_bare.contains(secret))
+                let ctx = build_task_context(ig, "spring.datasource.password app.api.key", 20u64, 5u64, 1500u64)
+                assert(!ctx.contains(secret))
+            }
+            .Err(_) => assert(false)
+        }
+
+        // 3. explore_cold_mmap surfaces key context but NEVER leaks SECRET
+        let exp1 = explore_cold_mmap(bcg, tmp, "DataConfig dbPass apiKey spring.datasource.password app.api.key")
+        if exp1 is .Ok(.Some(txt)) {
+            assert(!txt.contains(secret))
+        }
+        let exp2 = explore_cold_mmap(bcg, tmp, "password")
+        if exp2 is .Ok(.Some(txt)) {
+            assert(!txt.contains(secret))
+        }
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 4. unsafe-index-root.test.ts
+// ===========================================================================
+
+test "port/s09: unsafe_index_root_reason (#845) flags HOME, parent of HOME, POSIX/Windows roots & allows project dirs" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let proj = p_mk_tmp("s09_unsafe_ok")
+        let nested = "$proj/packages/app"
+        p_mkdir_p(nested)
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "/home/alice")
+
+            // Flags HOME and mentions "home"
+            let r_home = unsafe_index_root_reason("/home/alice")
+            assert(r_home is .Some(_))
+            if r_home is .Some(msg) { assert(ascii_lower(msg).contains("home")) }
+
+            // Flags parent of HOME (broader than home)
+            assert(unsafe_index_root_reason("/home") is .Some(_))
+
+            // Flags POSIX root and sensitive system dirs
+            assert(unsafe_index_root_reason("/") is .Some(_))
+            assert(unsafe_index_root_reason("/etc") is .Some(_))
+            assert(unsafe_index_root_reason("/usr") is .Some(_))
+            assert(unsafe_index_root_reason("/var") is .Some(_))
+
+            // Flags Windows system dirs case-insensitively
+            assert(unsafe_index_root_reason("C:\\Windows") is .Some(_))
+            assert(unsafe_index_root_reason("c:\\windows") is .Some(_))
+            assert(unsafe_index_root_reason("C:\\WINDOWS\\System32") is .Some(_))
+
+            // Allows normal project dir & nested subdir
+            assert(unsafe_index_root_reason(proj) is .None)
+            assert(unsafe_index_root_reason(nested) is .None)
+        }
+
+        p_rm_rf(proj)
+    }
+}
+
+// ===========================================================================
+// 5. android-res-exclusion.test.ts
+// ===========================================================================
+
+test "port/s09: android resource XML exclusion (#1047) drops res/layout,values,values-es,drawable,menu; keeps Java, MyBatis, pom.xml & res/raw" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_android_res")
+
+        // Excluded Android resource XMLs (including locale-qualified values-es)
+        s09_write_rel(tmp, "app/src/main/res/layout/activity_main.xml", "<LinearLayout><TextView/></LinearLayout>\n")
+        s09_write_rel(tmp, "app/src/main/res/values/strings.xml", "<resources><string name=\"app_name\">App</string></resources>\n")
+        s09_write_rel(tmp, "app/src/main/res/values-es/strings.xml", "<resources><string name=\"app_name\">App</string></resources>\n")
+        s09_write_rel(tmp, "app/src/main/res/drawable/ic_foo.xml", "<vector android:height=\"24dp\"/>\n")
+        s09_write_rel(tmp, "app/src/main/res/menu/main_menu.xml", "<menu><item android:id=\"@+id/x\"/></menu>\n")
+
+        // Kept: Java code, MyBatis mapper, plain XML, and res/raw
+        s09_write_rel(tmp, "app/src/main/java/com/example/Main.java", "package com.example;\npublic class Main { void run(){} }\n")
+        s09_write_rel(tmp, "src/main/resources/FooMapper.xml", "<mapper namespace=\"com.example.FooDao\"><select id=\"findAll\">SELECT * FROM foo</select></mapper>\n")
+        s09_write_rel(tmp, "pom.xml", "<project><artifactId>demo</artifactId></project>\n")
+        s09_write_rel(tmp, "app/src/main/res/raw/payload.xml", "<data><item>1</item></data>\n")
+
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let gd_res = load_binary_graph("$tmp/.spannercg-blood/graph.bcg")
+        assert(gd_res is .Ok(_))
+        if gd_res is .Ok(gd) {
+            let paths: Set<str> = Set.new()
+            let mapper_nodes: u32 = 0u32
+            for i in 0..gd.files.len() {
+                paths.insert(gd.files[i].path.clone())
+                if gd.files[i].path == "src/main/resources/FooMapper.xml" {
+                    mapper_nodes = gd.files[i].node_count
+                }
+            }
+            assert(!paths.contains("app/src/main/res/layout/activity_main.xml"))
+            assert(!paths.contains("app/src/main/res/values/strings.xml"))
+            assert(!paths.contains("app/src/main/res/values-es/strings.xml"))
+            assert(!paths.contains("app/src/main/res/drawable/ic_foo.xml"))
+            assert(!paths.contains("app/src/main/res/menu/main_menu.xml"))
+
+            assert(paths.contains("app/src/main/java/com/example/Main.java"))
+            assert(paths.contains("pom.xml"))
+            assert(paths.contains("app/src/main/res/raw/payload.xml"))
+            assert(paths.contains("src/main/resources/FooMapper.xml"))
+            assert(mapper_nodes > 1u32)
+        }
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 6. exclude-config.test.ts
+// ===========================================================================
+
+test "port/s09: exclude config loader (#999) defaults, trimming, invalid/malformed resilience, coexistence & removal" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_excl_load")
+
+        // Default: missing spannercg.json -> empty exclude
+        assert(load_project_config(tmp).exclude.is_empty())
+
+        // Well-formed array
+        p_write("$tmp/spannercg.json", "{\"exclude\": [\"static/\", \"**/vendor/**\"]}\n")
+        let c1 = load_project_config(tmp)
+        assert(c1.exclude.len() == 2u64 && c1.exclude[0] == "static/" && c1.exclude[1] == "**/vendor/**")
+
+        // Trims whitespace and drops blank / non-string entries
+        p_write("$tmp/spannercg.json", "{\"exclude\": [\"  static/  \", \"\", \"   \", 42, null, \"vendor/\"]}\n")
+        let c2 = load_project_config(tmp)
+        assert(c2.exclude.len() == 2u64 && c2.exclude[0] == "static/" && c2.exclude[1] == "vendor/")
+
+        // Non-array value degrades cleanly to []
+        p_write("$tmp/spannercg.json", "{\"exclude\": \"static/\"}\n")
+        assert(load_project_config(tmp).exclude.is_empty())
+
+        // Malformed JSON degrades cleanly to []
+        p_write("$tmp/spannercg.json", "{ not: valid json ")
+        assert(load_project_config(tmp).exclude.is_empty())
+
+        // Coexists with extensions and includeIgnored
+        p_write("$tmp/spannercg.json", "{\"extensions\": {\".foo\": \"typescript\"}, \"includeIgnored\": [\"pkgs/\"], \"exclude\": [\"static/\"]}\n")
+        let c3 = load_project_config(tmp)
+        assert((c3.extensions.lookup(".foo") ?? "") == "typescript")
+        assert(c3.include_ignored.len() == 1u64 && c3.include_ignored[0] == "pkgs/")
+        assert(c3.exclude.len() == 1u64 && c3.exclude[0] == "static/")
+
+        // Picks up updated config and drops patterns when removed
+        p_write("$tmp/spannercg.json", "{\"exclude\": [\"assets/\"]}\n")
+        let c4 = load_project_config(tmp)
+        assert(c4.exclude.len() == 1u64 && c4.exclude[0] == "assets/")
+        let _ = fs_remove_quiet("$tmp/spannercg.json")
+        assert(load_project_config(tmp).exclude.is_empty())
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s09: exclude behavior (#999) drops tracked git files, non-git files & double-star globs" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Tracked git repo: exclude drops TRACKED static/ files
+        let git_dir = p_mk_tmp("s09_excl_git")
+        s09_write_rel(git_dir, "app/main.ts", "export const x = 1;\n")
+        s09_write_rel(git_dir, "static/theme/widget1.js", "export const w1 = 1;\n")
+        s09_write_rel(git_dir, "static/theme/widget2.js", "export const w2 = 2;\n")
+        assert(s09_git_init_commit(git_dir))
+
+        // Without exclude, static/ IS indexed
+        let (f0, _) = walk_repo_files_parallel(git_dir, load_project_config(git_dir))
+        assert(f0.contains("app/main.ts"))
+        assert(s09_has_prefix(f0, "static/"))
+
+        // With exclude: ["static/"], tracked static/ files are dropped on both checked & parallel walkers
+        p_write("$git_dir/spannercg.json", "{\"exclude\": [\"static/\"]}\n")
+        let cfg1 = load_project_config(git_dir)
+        let (f1_chk, _) = walk_repo_files_checked(git_dir, cfg1)
+        let (f1_par, _) = walk_repo_files_parallel(git_dir, cfg1)
+        assert(f1_chk.contains("app/main.ts") && !s09_has_prefix(f1_chk, "static/"))
+        assert(f1_par.contains("app/main.ts") && !s09_has_prefix(f1_par, "static/"))
+        p_rm_rf(git_dir)
+
+        // 2. Non-git filesystem walk also drops excluded dir
+        let ng_dir = p_mk_tmp("s09_excl_nogit")
+        s09_write_rel(ng_dir, "app/main.ts", "export const x = 1;\n")
+        s09_write_rel(ng_dir, "static/theme/widget1.js", "export const w1 = 1;\n")
+        p_write("$ng_dir/spannercg.json", "{\"exclude\": [\"static/\"]}\n")
+        let (f_ng, _) = walk_repo_files_parallel(ng_dir, load_project_config(ng_dir))
+        assert(f_ng.contains("app/main.ts") && !s09_has_prefix(f_ng, "static/"))
+        p_rm_rf(ng_dir)
+
+        // 3. Double-star glob `**/third_party/**`
+        let ds_dir = p_mk_tmp("s09_excl_ds")
+        s09_write_rel(ds_dir, "src/a.ts", "export const a = 1;\n")
+        s09_write_rel(ds_dir, "packages/x/third_party/lib1.js", "export const l1 = 1;\n")
+        s09_write_rel(ds_dir, "packages/y/third_party/lib2.js", "export const l2 = 2;\n")
+        assert(s09_git_init_commit(ds_dir))
+        p_write("$ds_dir/spannercg.json", "{\"exclude\": [\"**/third_party/**\"]}\n")
+        let (f_ds, _) = walk_repo_files_parallel(ds_dir, load_project_config(ds_dir))
+        assert(f_ds.contains("src/a.ts"))
+        assert(!s09_has_substr(f_ds, "/third_party/"))
+        p_rm_rf(ds_dir)
+    }
+}
+
+// ===========================================================================
+// 7. include-config.test.ts
+// ===========================================================================
+
+test "port/s09: include config loader defaults, trimming, invalid/malformed resilience, coexistence & removal" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_incl_load")
+
+        assert(load_project_config(tmp).include.is_empty())
+
+        p_write("$tmp/spannercg.json", "{\"include\": [\"Tools/\", \"Local/**\"]}\n")
+        let c1 = load_project_config(tmp)
+        assert(c1.include.len() == 2u64 && c1.include[0] == "Tools/" && c1.include[1] == "Local/**")
+
+        // Trims whitespace and drops blank / non-string entries
+        p_write("$tmp/spannercg.json", "{\"include\": [\"  Tools/  \", \"\", \"   \", 42, null, \"Local/\"]}\n")
+        let c2 = load_project_config(tmp)
+        assert(c2.include.len() == 2u64 && c2.include[0] == "Tools/" && c2.include[1] == "Local/")
+
+        // Non-array & malformed degrade to []
+        p_write("$tmp/spannercg.json", "{\"include\": \"Tools/\"}\n")
+        assert(load_project_config(tmp).include.is_empty())
+        p_write("$tmp/spannercg.json", "{ not: valid json ")
+        assert(load_project_config(tmp).include.is_empty())
+
+        // Coexists with extensions, includeIgnored, exclude
+        p_write("$tmp/spannercg.json", "{\"extensions\": {\".foo\": \"typescript\"}, \"includeIgnored\": [\"pkgs/\"], \"exclude\": [\"static/\"], \"include\": [\"Tools/\"]}\n")
+        let c3 = load_project_config(tmp)
+        assert((c3.extensions.lookup(".foo") ?? "") == "typescript")
+        assert(c3.include_ignored.len() == 1u64 && c3.include_ignored[0] == "pkgs/")
+        assert(c3.exclude.len() == 1u64 && c3.exclude[0] == "static/")
+        assert(c3.include.len() == 1u64 && c3.include[0] == "Tools/")
+
+        // Reloads on update and removal
+        p_write("$tmp/spannercg.json", "{\"include\": [\"Local/\"]}\n")
+        let c4 = load_project_config(tmp)
+        assert(c4.include.len() == 1u64 && c4.include[0] == "Local/")
+        let _ = fs_remove_quiet("$tmp/spannercg.json")
+        assert(load_project_config(tmp).include.is_empty())
+
+        p_rm_rf(tmp)
+    }
+}
+
+test "port/s09: include behavior force-indexes gitignored source (git & non-git), ** globs, exclude precedence & node_modules guard" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Git repo: .gitignored Tools/ invisible by default, forced in by include: ["Tools/"]
+        let d1 = p_mk_tmp("s09_incl_git")
+        s09_write_rel(d1, "app/main.ts", "export const x = 1;\n")
+        s09_write_rel(d1, "Tools/gen.py", "def gen():\n    return 1\n")
+        s09_write_rel(d1, ".gitignore", "Tools/\n")
+        assert(s09_git_init_commit(d1))
+
+        let (f_no, _) = walk_repo_files_parallel(d1, load_project_config(d1))
+        assert(f_no.contains("app/main.ts") && !s09_has_prefix(f_no, "Tools/"))
+
+        p_write("$d1/spannercg.json", "{\"include\": [\"Tools/\"]}\n")
+        let cfg_in = load_project_config(d1)
+        let (f_chk, _) = walk_repo_files_checked(d1, cfg_in)
+        let (f_par, _) = walk_repo_files_parallel(d1, cfg_in)
+        assert(f_chk.contains("app/main.ts") && f_chk.contains("Tools/gen.py"))
+        assert(f_par.contains("app/main.ts") && f_par.contains("Tools/gen.py"))
+        p_rm_rf(d1)
+
+        // 2. Non-git repo: .gitignore honored, include forces Tools/ back in
+        let d2 = p_mk_tmp("s09_incl_nogit")
+        s09_write_rel(d2, "app/main.ts", "export const x = 1;\n")
+        s09_write_rel(d2, "Tools/gen.py", "def gen():\n    return 1\n")
+        s09_write_rel(d2, ".gitignore", "Tools/\n")
+        p_write("$d2/spannercg.json", "{\"include\": [\"Tools/\"]}\n")
+        let (f_ng, _) = walk_repo_files_parallel(d2, load_project_config(d2))
+        assert(f_ng.contains("app/main.ts") && f_ng.contains("Tools/gen.py"))
+        p_rm_rf(d2)
+
+        // 3. Recursive ** glob `Local/**` under gitignored `Local/`
+        let d3 = p_mk_tmp("s09_incl_glob")
+        s09_write_rel(d3, "src/a.ts", "export const a = 1;\n")
+        s09_write_rel(d3, "Local/ts/a.ts", "export const la = 1;\n")
+        s09_write_rel(d3, "Local/ts/nested/b.ts", "export const lb = 2;\n")
+        s09_write_rel(d3, ".gitignore", "Local/\n")
+        assert(s09_git_init_commit(d3))
+        p_write("$d3/spannercg.json", "{\"include\": [\"Local/**\"]}\n")
+        let (f_g, _) = walk_repo_files_parallel(d3, load_project_config(d3))
+        assert(f_g.contains("src/a.ts"))
+        assert(f_g.contains("Local/ts/a.ts"))
+        assert(f_g.contains("Local/ts/nested/b.ts"))
+        p_rm_rf(d3)
+
+        // 4. Explicit exclude wins over include, including nested subtree pruning under gitignored parent
+        let d4 = p_mk_tmp("s09_incl_excl")
+        s09_write_rel(d4, "Local/frontend/src/app.ts", "export const app = 1;\n")
+        s09_write_rel(d4, "Local/frontend/src/util.ts", "export const u = 1;\n")
+        s09_write_rel(d4, "Local/frontend/third_party/lib/a.ts", "export const ta = 1;\n")
+        s09_write_rel(d4, "Local/frontend/third_party/lib/nested/b.ts", "export const tb = 2;\n")
+        s09_write_rel(d4, ".gitignore", "Local/\n")
+        assert(s09_git_init_commit(d4))
+        p_write("$d4/spannercg.json", "{\"include\": [\"Local/frontend/\"], \"exclude\": [\"Local/frontend/third_party/\"]}\n")
+        let (f_ie, _) = walk_repo_files_parallel(d4, load_project_config(d4))
+        assert(f_ie.contains("Local/frontend/src/app.ts"))
+        assert(f_ie.contains("Local/frontend/src/util.ts"))
+        assert(!s09_has_prefix(f_ie, "Local/frontend/third_party/"))
+        p_rm_rf(d4)
+
+        // 5. node_modules is NEVER resurrected even if explicitly listed in include
+        let d5 = p_mk_tmp("s09_incl_nm")
+        s09_write_rel(d5, "src/a.ts", "export const a = 1;\n")
+        s09_write_rel(d5, "node_modules/pkg/index.js", "module.exports = 1;\n")
+        assert(s09_git_init_commit(d5))
+        p_write("$d5/spannercg.json", "{\"include\": [\"node_modules/\"]}\n")
+        let (f_nm, _) = walk_repo_files_parallel(d5, load_project_config(d5))
+        assert(f_nm.contains("src/a.ts"))
+        assert(!s09_has_prefix(f_nm, "node_modules/"))
+        p_rm_rf(d5)
+    }
+}
+
+// ===========================================================================
+// 8. include-ignored-config.test.ts
+// ===========================================================================
+
+test "port/s09: includeIgnored config loader & save_project_config round-trip (#970/#976/#1156)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_incign")
+
+        assert(load_project_config(tmp).include_ignored.is_empty())
+
+        p_write("$tmp/spannercg.json", "{\"includeIgnored\": [\"packages/\", \"services/\"]}\n")
+        let c1 = load_project_config(tmp)
+        assert(c1.include_ignored.len() == 2u64 && c1.include_ignored[0] == "packages/" && c1.include_ignored[1] == "services/")
+
+        // Trimming + non-string filtering
+        p_write("$tmp/spannercg.json", "{\"includeIgnored\": [\"  packages/  \", \"\", \"   \", 42, null, \"services/\"]}\n")
+        let c2 = load_project_config(tmp)
+        assert(c2.include_ignored.len() == 2u64 && c2.include_ignored[0] == "packages/" && c2.include_ignored[1] == "services/")
+
+        // Non-array & malformed degrade cleanly
+        p_write("$tmp/spannercg.json", "{\"includeIgnored\": \"packages/\"}\n")
+        assert(load_project_config(tmp).include_ignored.is_empty())
+        p_write("$tmp/spannercg.json", "{ not: valid json ")
+        assert(load_project_config(tmp).include_ignored.is_empty())
+
+        // Absent field alongside extensions
+        p_write("$tmp/spannercg.json", "{\"extensions\": {\".foo\": \"typescript\"}}\n")
+        let c3 = load_project_config(tmp)
+        assert(c3.include_ignored.is_empty())
+        assert((c3.extensions.lookup(".foo") ?? "") == "typescript")
+
+        // save_project_config writes pretty-printed, newline-terminated JSON & preserves sibling keys
+        let exts: Map<str, str> = Map.new()
+        exts.insert(".foo", "typescript")
+        let to_save = ProjectConfig {
+            extensions: exts,
+            include_ignored: ["mtc-a/", "mtc-b/"],
+        }
+        assert(save_project_config(tmp, to_save) is .Ok(_))
+        let raw = s09_read_text("$tmp/spannercg.json")
+        assert(raw.ends_with("\n"))
+        assert(raw.contains("\n  "))
+        let c4 = load_project_config(tmp)
+        assert(c4.include_ignored.len() == 2u64 && c4.include_ignored[0] == "mtc-a/" && c4.include_ignored[1] == "mtc-b/")
+        assert((c4.extensions.lookup(".foo") ?? "") == "typescript")
+
+        let _ = fs_remove_quiet("$tmp/spannercg.json")
+        assert(load_project_config(tmp).include_ignored.is_empty())
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 9. concurrent-locking.test.ts
+// ===========================================================================
+
+test "port/s09: concurrent locking (#238) bsqlite WAL/concurrent readers, mmap readers under RepoFileLock & writer exclusion" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_conclock")
+        s09_write_rel(tmp, "a.ts", "export function helper(): number { return 1; }\n")
+        s09_write_rel(tmp, "b.ts", "import { helper } from './a';\nexport function main(): number { return helper(); }\n")
+
+        assert(run_index(tmp, [], true) is .Ok(_))
+        let ddir = "$tmp/.spannercg-blood"
+        let bcg = "$ddir/graph.bcg"
+        let dbp = "$ddir/graph.db"
+
+        // Apply delta so WAL + busy pragmas are active, then open two concurrent bsqlite handles
+        s09_write_rel(tmp, "a.ts", "export function helper(): number { return 2; }\n")
+        assert(run_sync_delta(tmp, [], true) is .Ok(_))
+
+        match try bsqlite.Database.open_rw_trusted(dbp) {
+            .Ok(db_w) => {
+                match try bsqlite.Database.open_rw_trusted(dbp) {
+                    .Ok(db_r) => {
+                        let q1 = try db_w.query("SELECT COUNT(*) FROM nodes")
+                        let q2 = try db_r.query("SELECT COUNT(*) FROM nodes")
+                        assert(q1 is .Ok(_))
+                        assert(q2 is .Ok(_))
+                        if q2 is .Ok(rs) {
+                            assert(!rs.rows.is_empty() && !rs.rows[0].vals.is_empty())
+                            if rs.rows[0].vals[0] is bsqlite.OwnedVal.Int(cnt) {
+                                assert(cnt >= 2i64)
+                            }
+                        }
+                        bsqlite.Database.close(move db_r)
+                    }
+                    .Err(_) => assert(false)
+                }
+                bsqlite.Database.close(move db_w)
+            }
+            .Err(_) => assert(false)
+        }
+
+        // Concurrent mmap readers succeed even while RepoFileLock is held; second writer is rejected
+        let lk_res = acquire_repo_lock(ddir)
+        assert(lk_res is .Ok(_))
+        assert(acquire_repo_lock(ddir) is .Err(_))
+
+        match open_mmap_ro(bcg) {
+            .Ok(mm1) => {
+                match open_mmap_ro(bcg) {
+                    .Ok(mm2) => {
+                        assert(parse_bcg_header(mm1.view_of()) is .Ok(_))
+                        assert(parse_bcg_header(mm2.view_of()) is .Ok(_))
+                        close_mmap_ro(move mm2)
+                    }
+                    .Err(_) => assert(false)
+                }
+                close_mmap_ro(move mm1)
+            }
+            .Err(_) => assert(false)
+        }
+        if lk_res is .Ok(lk) {
+            let mut_lk = lk
+            release_repo_lock(mut mut_lk)
+        }
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 10. out-of-repo-scratch.test.ts
+// ===========================================================================
+
+test "port/s09: out-of-repo scratch storage keeps projectRoot clean of .spannercg* while graph & config remain usable" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let repo_dir = p_mk_tmp("s09_scratch_repo")
+        let scratch_dir = p_mk_tmp("s09_scratch_out")
+        s09_write_rel(repo_dir, "index.ts", "export function greet(): string { return \"hi\"; }\n")
+
+        // Extract and persist graph strictly into scratch_dir (zero .spannercg* in repo_dir)
+        let ex = extract_file_source("index.ts", "typescript", s09_read_text("$repo_dir/index.ts"))
+        let gd = CodeGraphData {
+            root: repo_dir.clone(),
+            files: [ex.file],
+            nodes: ex.nodes,
+            edges: [],
+            segments: [],
+            scip_defs: [],
+            scip_ext_refs: [],
+            scip_covered_files: 0u32,
+            scip_edges: 0u32,
+            heuristic_edges: 0u32,
+            scip_corpus_hash: "",
+            unresolved_refs: [],
+            unresolved_count: 0u32,
+            extraction_version: EXTRACTION_VERSION,
+            schema_version: SCHEMA_VERSION,
+        }
+        let s_bcg = "$scratch_dir/graph.bcg"
+        let s_db = "$scratch_dir/graph.db"
+        assert(save_binary_graph(s_bcg, gd) is .Ok(_))
+        assert(save_bsqlite_graph(s_db, gd) is .Ok(_))
+        assert(fs_exists_quiet(s_bcg))
+        assert(fs_exists_quiet(s_db))
+
+        // Out-of-repo BCG is fully queryable
+        let q = query_cold_mmap(s_bcg, "greet", "", 10u64)
+        assert(q is .Ok(_))
+        if q is .Ok((hits, _)) {
+            assert(!hits.is_empty() && hits[0].name == "greet")
+        }
+
+        // ZERO .spannercg* entries exist in repo_dir!
+        let repo_entries = s09_list_names(repo_dir)
+        assert(repo_entries.len() == 1u64 && repo_entries[0] == "index.ts")
+
+        // Attach-only clone with committed spannercg.json + machine global config never dirties repo_dir
+        let xdg = p_mk_tmp("s09_scratch_xdg")
+        p_write("$repo_dir/spannercg.json", "{\"repoId\": \"acme/attached-only\"}\n")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+            assert(run_connect_command("", "", "", "127.0.0.1:1") is .Ok(_))
+            let prof_res = resolve_connection_profile(repo_dir, "", "", "")
+            assert(prof_res is .Ok(_))
+            if prof_res is .Ok(prof) {
+                assert(prof.backend == "omni")
+                assert(prof.repo_id == "acme/attached-only")
+            }
+        }
+        let after_entries = s09_list_names(repo_dir)
+        assert(after_entries.len() == 2u64 && after_entries[0] == "index.ts" && after_entries[1] == "spannercg.json")
+
+        p_rm_rf(repo_dir)
+        p_rm_rf(scratch_dir)
+        p_rm_rf(xdg)
+    }
+}
+
+// ===========================================================================
+// 11. multi-repo-workspace.test.ts
+// ===========================================================================
+
+test "port/s09: multi-repo workspace (#514/#970/#976/#622/#699/#1295) default gitignore respect, includeIgnored opt-in & embedded sync" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Default (#970/#976): .gitignore respected — gitignored embedded repos stay out
+        let ws1 = p_mk_tmp("s09_mr_def")
+        s09_write_rel(ws1, ".repos/lib-a/src/a.ts", "export function fromLibA() { return 1; }\n")
+        s09_write_rel(ws1, ".repos/lib-b/src/b.ts", "export function fromLibB() { return 2; }\n")
+        assert(s09_git_init_commit("$ws1/.repos/lib-a"))
+        assert(s09_git_init_commit("$ws1/.repos/lib-b"))
+        s09_write_rel(ws1, ".gitignore", "/.repos/\n")
+        s09_write_rel(ws1, "app.ts", "export function app() { return 0; }\n")
+        assert(s09_git_init_commit(ws1))
+
+        let (f1, _) = walk_repo_files_checked(ws1, load_project_config(ws1))
+        assert(f1.contains("app.ts"))
+        assert(!s09_has_prefix(f1, ".repos/"))
+        p_rm_rf(ws1)
+
+        // 2. Opt-in via includeIgnored parent dir + child .gitignore respected + sync detects edit inside embedded repo
+        let ws2 = p_mk_tmp("s09_mr_optin")
+        s09_write_rel(ws2, "packages/proj-a/src/auth.ts", "export function login() { return 1; }\n")
+        s09_write_rel(ws2, "packages/proj-a/.gitignore", "build/\n")
+        s09_write_rel(ws2, "packages/proj-a/build/out.ts", "export function generated() { return 9; }\n")
+        s09_write_rel(ws2, "packages/proj-b/src/billing.ts", "export function charge() { return 2; }\n")
+        s09_write_rel(ws2, "scratch/throwaway/src/junk.ts", "export function junk() { return 0; }\n")
+        assert(s09_git_init_commit("$ws2/packages/proj-a"))
+        assert(s09_git_init_commit("$ws2/packages/proj-b"))
+        assert(s09_git_init_commit("$ws2/scratch/throwaway"))
+        s09_write_rel(ws2, ".gitignore", "/packages/\n/scratch/\n")
+        s09_write_rel(ws2, "tools.ts", "export function tool() { return 0; }\n")
+        p_write("$ws2/spannercg.json", "{\"includeIgnored\": [\"packages/\"]}\n")
+        assert(s09_git_init_commit(ws2))
+
+        let (f2, _) = walk_repo_files_parallel(ws2, load_project_config(ws2))
+        assert(f2.contains("packages/proj-a/src/auth.ts"))
+        assert(f2.contains("packages/proj-b/src/billing.ts"))
+        assert(f2.contains("tools.ts"))
+        assert(!s09_has_prefix(f2, "scratch/"))
+        assert(!s09_has_substr(f2, "build/out.ts"))
+
+        // Sync picks up a change inside the opted-in embedded repo
+        assert(run_index(ws2, [], false) is .Ok(_))
+        s09_write_rel(ws2, "packages/proj-a/src/auth.ts", "export function login() { return 1; }\nexport function logout() { return 0; }\n")
+        assert(run_sync_delta(ws2, [], false) is .Ok(_))
+        let q_lo = query_cold_mmap("$ws2/.spannercg-blood/graph.bcg", "logout", "", 5u64)
+        assert(q_lo is .Ok(_))
+        if q_lo is .Ok((hits, _)) { assert(!hits.is_empty()) }
+        p_rm_rf(ws2)
+
+        // 3. #1295: child-pattern spelling revives ONLY the named repo under a gitignored parent dir
+        let ws3 = p_mk_tmp("s09_mr_child")
+        s09_write_rel(ws3, "repos/a/a.ts", "export const a = 1;\n")
+        s09_write_rel(ws3, "repos/b/b.ts", "export const b = 2;\n")
+        assert(s09_git_init_commit("$ws3/repos/a"))
+        assert(s09_git_init_commit("$ws3/repos/b"))
+        s09_write_rel(ws3, ".gitignore", "/repos/\n")
+        p_write("$ws3/spannercg.json", "{\"includeIgnored\": [\"repos/a/\"]}\n")
+        assert(s09_git_init_commit(ws3))
+
+        let (f3, _) = walk_repo_files_checked(ws3, load_project_config(ws3))
+        assert(f3.contains("repos/a/a.ts"))
+        assert(!s09_has_prefix(f3, "repos/b/"))
+        p_rm_rf(ws3)
+    }
+}
+
+test "port/s09: multi-repo workspace (#193/#848/#945/#936) untracked repos, node_modules git-dep, worktree skip & gitignored root" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. node_modules git-dependencies NEVER descended into even under opted-in dir
+        let ws1 = p_mk_tmp("s09_mr_nm")
+        s09_write_rel(ws1, "packages/proj-a/src/auth.ts", "export function login() {}\n")
+        assert(s09_git_init_commit("$ws1/packages/proj-a"))
+        s09_write_rel(ws1, "packages/proj-a/node_modules/inner/src/evil2.ts", "export function evil2() {}\n")
+        assert(s09_git_init_commit("$ws1/packages/proj-a/node_modules/inner"))
+        s09_write_rel(ws1, "node_modules/git-dep/src/evil.ts", "export function evil() {}\n")
+        assert(s09_git_init_commit("$ws1/node_modules/git-dep"))
+        s09_write_rel(ws1, ".gitignore", "/packages/\nnode_modules\n")
+        p_write("$ws1/spannercg.json", "{\"includeIgnored\": [\"packages/\"]}\n")
+        assert(s09_git_init_commit(ws1))
+
+        let (f1, _) = walk_repo_files_parallel(ws1, load_project_config(ws1))
+        assert(f1.contains("packages/proj-a/src/auth.ts"))
+        assert(!s09_has_substr(f1, "node_modules"))
+        p_rm_rf(ws1)
+
+        // 2. #193: Untracked (non-ignored) embedded repo IS indexed by default
+        let ws2 = p_mk_tmp("s09_mr_untr")
+        s09_write_rel(ws2, "vendor-src/lib/src/util.ts", "export function util() {}\n")
+        assert(s09_git_init_commit("$ws2/vendor-src/lib"))
+        s09_write_rel(ws2, "main.ts", "export function main() {}\n")
+        assert(s09_git_init_commit(ws2))
+        let _ = s09_git(ws2, ["rm", "-r", "--cached", "-q", "vendor-src"])
+        let _ = s09_git(ws2, ["commit", "-qm", "untrack"])
+        let (f2, _) = walk_repo_files_checked(ws2, load_project_config(ws2))
+        assert(f2.contains("vendor-src/lib/src/util.ts"))
+        assert(f2.contains("main.ts"))
+        p_rm_rf(ws2)
+
+        // 3. #848: Nested linked git worktree skipped even under includeIgnored; genuine embedded clone kept
+        let ws3 = p_mk_tmp("s09_mr_wt")
+        s09_write_rel(ws3, "src/app.ts", "export function app() { return 1; }\n")
+        s09_write_rel(ws3, ".gitignore", ".claude/\nvendored/\n")
+        p_write("$ws3/spannercg.json", "{\"includeIgnored\": [\".claude/\", \"vendored/\"]}\n")
+        assert(s09_git_init_commit(ws3))
+        assert(s09_git(ws3, ["worktree", "add", "-q", ".claude/worktrees/feature", "-b", "feature"]))
+        s09_write_rel(ws3, "vendored/lib.ts", "export function vendoredFn() { return 9; }\n")
+        assert(s09_git_init_commit("$ws3/vendored"))
+
+        let (f3, _) = walk_repo_files_checked(ws3, load_project_config(ws3))
+        assert(f3.contains("src/app.ts"))
+        assert(f3.contains("vendored/lib.ts"))
+        assert(!s09_has_substr(f3, ".claude/worktrees"))
+        let _ = s09_git(ws3, ["worktree", "remove", "--force", ".claude/worktrees/feature"])
+        p_rm_rf(ws3)
+
+        // 4. Non-git workspace respects each child's own .gitignore
+        let ws4 = p_mk_tmp("s09_mr_nogit")
+        s09_write_rel(ws4, "proj-a/src/auth.ts", "export function login() {}\n")
+        s09_write_rel(ws4, "proj-a/build/out.ts", "export function generated() {}\n")
+        s09_write_rel(ws4, "proj-a/.gitignore", "build/\n")
+        s09_write_rel(ws4, "proj-b/src/billing.ts", "export function charge() {}\n")
+        assert(s09_git_init_commit("$ws4/proj-a"))
+        assert(s09_git_init_commit("$ws4/proj-b"))
+        let (f4, _) = walk_repo_files_parallel(ws4, load_project_config(ws4))
+        assert(f4.contains("proj-a/src/auth.ts"))
+        assert(f4.contains("proj-b/src/billing.ts"))
+        assert(!s09_has_substr(f4, "build/"))
+        p_rm_rf(ws4)
+
+        // 5. #936: Indexed root is itself a gitignored subdir of an enclosing repo
+        let ws5 = p_mk_tmp("s09_mr_936")
+        s09_write_rel(ws5, "child/src/a.ts", "export const x = 1;\n")
+        s09_write_rel(ws5, ".gitignore", "/child/\n")
+        assert(s09_git_init_commit(ws5))
+        let child_root = "$ws5/child"
+        let (f5, errs5) = walk_repo_files_checked(child_root, load_project_config(child_root))
+        assert(errs5.is_empty())
+        assert(f5.contains("src/a.ts"))
+        p_rm_rf(ws5)
+    }
+}
+
+// ===========================================================================
+// 12. worktree-detection.test.ts
+// ===========================================================================
+
+test "port/s09: worktree detection (#155/#1031/#1033) git_worktree_root & git_common_dir across main, worktree, subdir, non-git & embedded clone" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let main_raw = p_mk_tmp("s09_wt_main")
+        let nongit_raw = p_mk_tmp("s09_wt_plain")
+        let main_repo = s09_realpath(main_raw)
+        let non_git = s09_realpath(nongit_raw)
+
+        s09_write_rel(main_repo, "README.md", "# main\n")
+        s09_write_rel(main_repo, "src/a.ts", "export const a = 1;\n")
+        assert(s09_git_init_commit(main_repo))
+
+        // Nested linked worktree
+        let wt = "$main_repo/wt"
+        assert(s09_git(main_repo, ["worktree", "add", "-q", "-b", "feature", wt.clone()]))
+        let real_wt = s09_realpath(wt)
+
+        // Separate embedded gitlink repo inside main_repo
+        let emb = "$main_repo/embedded"
+        s09_write_rel(emb, "tool.ts", "export const y = 2;\n")
+        assert(s09_git_init_commit(emb))
+        let real_emb = s09_realpath(emb)
+
+        // git_worktree_root distinguishes main, worktree, embedded; maps subdir to main; None for non-git
+        assert(git_worktree_root(main_repo) == .Some(main_repo.clone()))
+        assert(git_worktree_root("$main_repo/src") == .Some(main_repo.clone()))
+        assert(git_worktree_root(wt) == .Some(real_wt.clone()))
+        assert(git_worktree_root(emb) == .Some(real_emb.clone()))
+        assert(git_worktree_root(non_git) is .None)
+
+        // #1031/#1033 discriminator:
+        // Linked worktree shares the EXACT SAME canonical git_common_dir as main_repo,
+        // while an embedded clone reports a DIFFERENT git_common_dir!
+        let main_cd = git_common_dir(main_repo)
+        let wt_cd = git_common_dir(wt)
+        let emb_cd = git_common_dir(emb)
+        assert(main_cd is .Some(_))
+        assert(wt_cd is .Some(_))
+        assert(emb_cd is .Some(_))
+        assert(git_common_dir(non_git) is .None)
+        assert(main_cd == wt_cd)
+        assert(emb_cd != main_cd)
+
+        let _ = s09_git(main_repo, ["worktree", "remove", "--force", wt])
+        p_rm_rf(main_raw)
+        p_rm_rf(nongit_raw)
+    }
+}
+
+// ===========================================================================
+// 13. repo-router.test.ts
+// ===========================================================================
+
+test "port/s09: repo router cross-repo fleet lookup & config.json Cloud<->Omni hot-reload" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_router")
+        let fleet_path = "$tmp/fleet.bcgf"
+
+        // 5 upstream repos from repo-router.test.ts
+        let repos: Vec<FleetRepoRecord> = [
+            s09_fleet_repo("jetbrains/intellij-community"),
+            s09_fleet_repo("spring-projects/spring-framework"),
+            s09_fleet_repo("acme/service-a"),
+            s09_fleet_repo("acme/payments"),
+            s09_fleet_repo("legacy/payments"),
+        ]
+        let fd = FleetData { num_shards: 4u32, repos, defs: [], refs: [] }
+        assert(save_fleet_binary(fleet_path, fd) is .Ok(_))
+
+        let st = fleet_status_cold(fleet_path)
+        assert(st is .Ok(_))
+        if st is .Ok(s) { assert(s.total_repos == 5u32) }
+
+        // Exact repo_id hits, unknown returns .None
+        let hit = fleet_lookup_repo_cold(fleet_path, "acme/service-a")
+        assert(hit is .Ok(.Some(_)))
+        if hit is .Ok(.Some(r)) { assert(r.repo_id == "acme/service-a") }
+        let hit_p = fleet_lookup_repo_cold(fleet_path, "acme/payments")
+        assert(hit_p is .Ok(.Some(_)))
+        let miss = fleet_lookup_repo_cold(fleet_path, "nonesuch")
+        assert(miss is .Ok(.None))
+
+        // Empty fleet instance
+        let empty_path = "$tmp/empty.bcgf"
+        let empty_fd = FleetData { num_shards: 1u32, repos: [], defs: [], refs: [] }
+        assert(save_fleet_binary(empty_path, empty_fd) is .Ok(_))
+        let miss_empty = fleet_lookup_repo_cold(empty_path, "anything")
+        assert(miss_empty is .Ok(.None))
+
+        // Config hot-reload: switching config.json Cloud -> Omni reflects immediately on next resolve
+        let xdg = "$tmp/xdg"
+        let ws = "$tmp/ws"
+        p_mkdir_p(ws)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+            assert(save_global_config(GlobalConfig {
+                backend: "cloud",
+                project: "acme-prod",
+                instance: "cg-cloud-1",
+                database: "codegraph",
+                registry_database: "codegraph-registry",
+            }) is .Ok(_))
+            let p1 = resolve_connection_profile(ws, "", "", "")
+            assert(p1 is .Ok(_))
+            if p1 is .Ok(c1) {
+                assert(c1.backend == "cloud" && c1.instance_id == "cg-cloud-1" && c1.use_tls)
+            }
+
+            // Rewrite config.json to Omni: next resolve immediately sees Omni without stale cache
+            assert(save_global_config(GlobalConfig {
+                backend: "omni",
+                omni_endpoint: "127.0.0.1:15000",
+                project: "default",
+                instance: "default",
+                registry_database: "codegraph-registry",
+            }) is .Ok(_))
+            let p2 = resolve_connection_profile(ws, "", "", "")
+            assert(p2 is .Ok(_))
+            if p2 is .Ok(c2) {
+                assert(c2.backend == "omni" && c2.host == "127.0.0.1" && c2.port == 15000u16 && !c2.use_tls)
+            }
+        }
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 14. instance-mode-router.test.ts
+// ===========================================================================
+
+test "port/s09: instance-mode router (task #62) resolves machine/env Spanner profile with no local .spannercg dir" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let empty_dir = p_mk_tmp("s09_instmode")
+
+        // 1. Env-driven Omni endpoint with NO .spannercg/ and NO spannercg.json
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SPANNERCG_OMNI_ENDPOINT", "127.0.0.1:1")
+            std.sys.Env.Test.set("SPANNERCG_SPANNER_REGISTRY_DB", "codegraph-registry")
+            let p1 = resolve_connection_profile(empty_dir, "", "", "")
+            assert(p1 is .Ok(_))
+            if p1 is .Ok(prof) {
+                assert(prof.backend == "omni")
+                assert(prof.host == "127.0.0.1")
+                assert(prof.port == 1u16)
+                assert(prof.registry_database_id == "codegraph-registry")
+                assert(!prof.use_tls)
+            }
+        }
+
+        // 2. Upstream env var spelling: SPANNERCG_SPANNER_BACKEND + SPANNERCG_SPANNER_ENDPOINT + SPANNERCG_REGISTRY_DATABASE
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SPANNERCG_SPANNER_BACKEND", "omni")
+            std.sys.Env.Test.set("SPANNERCG_SPANNER_ENDPOINT", "127.0.0.1:1")
+            std.sys.Env.Test.set("SPANNERCG_REGISTRY_DATABASE", "codegraph-registry")
+            let p2 = resolve_connection_profile(empty_dir, "", "", "")
+            assert(p2 is .Ok(_))
+            if p2 is .Ok(prof) {
+                assert(prof.backend == "omni")
+                assert(prof.host == "127.0.0.1")
+                assert(prof.port == 1u16)
+                assert(prof.registry_database_id == "codegraph-registry")
+                assert(!prof.use_tls)
+            }
+        }
+
+        // Empty directory remains completely untouched
+        assert(s09_list_names(empty_dir).is_empty())
+        p_rm_rf(empty_dir)
+    }
+}
+
+// ===========================================================================
+// 15. source-provider.test.ts
+// ===========================================================================
+
+test "port/s09: source provider matrix fresh disk read, drift hash detection, missing file & traversal refusal" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let dir = p_mk_tmp("s09_srcprov")
+        let body = "export const a = 1;\nexport const b = 2;\n"
+        s09_write_rel(dir, "a.ts", body)
+
+        // 1. Fresh disk file matches indexed content_hash & yields exact numbered excerpt
+        let ex = extract_file_source("a.ts", "typescript", body)
+        let disk_now = s09_read_text("$dir/a.ts")
+        assert(blake3_hex(disk_now) == ex.file.content_hash)
+        let exc = read_source_excerpt(dir, "a.ts", 1u32, 10u32)
+        assert(exc.contains("1\texport const a = 1;"))
+        assert(exc.contains("2\texport const b = 2;"))
+
+        // 2. Drifted disk bytes diverge from stored content_hash
+        let drifted = "export const a = 999;\n"
+        s09_write_rel(dir, "a.ts", drifted)
+        assert(blake3_hex(s09_read_text("$dir/a.ts")) != ex.file.content_hash)
+
+        // 3. Missing file returns empty excerpt cleanly (honest absence)
+        assert(read_source_excerpt(dir, "missing.ts", 1u32, 10u32) == "")
+
+        // 4. Security chokepoint: path traversal refused by BOTH validate_path_within_root and read_source_excerpt
+        assert(validate_path_within_root(dir, "../../../etc/passwd", false) is .None)
+        assert(read_source_excerpt(dir, "../../../etc/passwd", 1u32, 5u32) == "")
+
+        p_rm_rf(dir)
+    }
+}
+
+// ===========================================================================
+// 16. architecture-guards.test.ts
+// ===========================================================================
+
+test "port/s09: architecture guards loopback-only Omni endpoint, zero host.docker.internal & no legacy emulator :9010" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Loopback-only Omni endpoint enforcement (accept localhost/127.0.0.1/[::1], reject remote/https/host.docker.internal)
+        assert(parse_omni_endpoint("localhost:15000") is .Ok(_))
+        assert(parse_omni_endpoint("127.0.0.1:15000") is .Ok(_))
+        assert(parse_omni_endpoint("[::1]:15000") is .Ok(_))
+        assert(parse_omni_endpoint("http://localhost:15000") is .Ok(_))
+        assert(parse_omni_endpoint("https://localhost:15000") is .Err(_))
+        assert(parse_omni_endpoint("host.docker.internal:15000") is .Err(_))
+        assert(parse_omni_endpoint("10.0.0.5:15000") is .Err(_))
+        assert(parse_omni_endpoint("spanner.googleapis.com:443") is .Err(_))
+        assert(parse_omni_endpoint("localhost:0") is .Err(_))
+        assert(parse_omni_endpoint("") is .Err(_))
+
+        // Default Omni port must NOT be legacy emulator port 9010 (§5.2.4)
+        let def_ep = parse_omni_endpoint("localhost")
+        assert(def_ep is .Ok(_))
+        if def_ep is .Ok((_, p)) {
+            assert(p != 9010u16)
+        }
+
+        // 2. Source-tree architecture guards when running inside spannercg-blood repo
+        if fs_exists_quiet("src/db/spanner_client.blood") {
+            let sc_src = s09_read_text("src/db/spanner_client.blood")
+            assert(!sc_src.contains("host.docker.internal"))
+            assert(!sc_src.contains("SPANNER_EMULATOR_HOST"))
+            assert(!sc_src.contains("9010"))
+        }
+        if fs_exists_quiet("src/ops/ops.blood") {
+            let ops_src = s09_read_text("src/ops/ops.blood")
+            assert(!ops_src.contains("host.docker.internal"))
+            assert(!ops_src.contains("SPANNER_EMULATOR_HOST"))
+        }
+    }
+}
+
+// ===========================================================================
+// 17. git-hooks.test.ts
+// ===========================================================================
+
+test "port/s09: git sync hooks (#199) install all 3 executable hooks, idempotence, user hook preservation, remove, core.hooksPath & non-git" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. Non-git directory skips cleanly
+        let nongit = p_mk_tmp("s09_hook_ng")
+        assert(install_git_sync_hook(nongit, "") is .Err(_))
+        assert(!is_sync_hook_installed(nongit))
+        p_rm_rf(nongit)
+
+        // 2. Installs all 3 default hooks, executable, idempotent
+        let repo = p_mk_tmp("s09_hook_ok")
+        assert(s09_git(repo, ["init", "-q"]))
+        let inst1 = install_git_sync_hook(repo, "spannercg")
+        assert(inst1 is .Ok(_))
+        if inst1 is .Ok(hooks) {
+            assert(hooks.len() == 3u64)
+            assert(hooks.contains("post-commit"))
+            assert(hooks.contains("post-merge"))
+            assert(hooks.contains("post-checkout"))
+        }
+        assert(is_sync_hook_installed(repo))
+
+        let default_hooks: Vec<str> = ["post-commit", "post-merge", "post-checkout"]
+        for hi in 0..default_hooks.len() {
+            let hp = "$repo/.git/hooks/${default_hooks[hi]}"
+            assert(fs_exists_quiet(hp))
+            let body = s09_read_text(hp)
+            assert(body.contains("spannercg sync"))
+            assert(body.contains(HOOK_MARKER_BEGIN))
+            assert(s09_is_executable(hp))
+        }
+
+        // Re-install is idempotent (exactly 1 marker block)
+        assert(install_git_sync_hook(repo, "spannercg") is .Ok(_))
+        let pc_body = s09_read_text("$repo/.git/hooks/post-commit")
+        assert(s09_count_occurrences(pc_body, HOOK_MARKER_BEGIN) == 1u64)
+
+        // Remove deletes ours-only hooks cleanly
+        let rm1 = remove_git_sync_hook(repo)
+        assert(rm1 is .Ok(_))
+        if rm1 is .Ok(cnt) { assert(cnt == 3u32) }
+        assert(!fs_exists_quiet("$repo/.git/hooks/post-commit"))
+        assert(!is_sync_hook_installed(repo))
+
+        // Preserves pre-existing user hook on install AND keeps user content on remove
+        let pc_path = "$repo/.git/hooks/post-commit"
+        p_write(pc_path, "#!/bin/sh\necho \"keep me\"\n")
+        assert(install_git_sync_hook(repo, "spannercg") is .Ok(_))
+        let shared = s09_read_text(pc_path)
+        assert(shared.contains("echo \"keep me\""))
+        assert(shared.contains("spannercg sync"))
+        assert(remove_git_sync_hook(repo) is .Ok(_))
+        assert(fs_exists_quiet(pc_path))
+        let kept = s09_read_text(pc_path)
+        assert(kept.contains("echo \"keep me\""))
+        assert(!kept.contains("spannercg sync"))
+        p_rm_rf(repo)
+
+        // 3. Honors core.hooksPath (.husky)
+        let husky_repo = p_mk_tmp("s09_hook_husky")
+        assert(s09_git(husky_repo, ["init", "-q"]))
+        p_mkdir_p("$husky_repo/.husky")
+        assert(s09_git(husky_repo, ["config", "core.hooksPath", ".husky"]))
+        assert(install_git_sync_hook(husky_repo, "spannercg") is .Ok(_))
+        assert(fs_exists_quiet("$husky_repo/.husky/post-commit"))
+        assert(!fs_exists_quiet("$husky_repo/.git/hooks/post-commit"))
+        assert(is_sync_hook_installed(husky_repo))
+        p_rm_rf(husky_repo)
+    }
+}
+
+// ===========================================================================
+// 18. watch-policy.test.ts
+// ===========================================================================
+
+test "port/s09: watch policy constants, timing env gates & bounded watch loop execution" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Watch debounce & directory-limit constants match upstream
+        assert(WATCH_DEFAULT_DEBOUNCE_MS == 2000u64)
+        assert(WATCH_QUICK_DEBOUNCE_MS == 300u64)
+        assert(WATCH_MAX_DIR_LIMIT == 50_000u64)
+
+        // Timing/verbose env gate matrix
+        provide { std.sys.Env.Test } {
+            assert(!should_emit_timing(false))
+            assert(should_emit_timing(true))
+            std.sys.Env.Test.set("SPANNERCG_TIMING", "1")
+            assert(should_emit_timing(false))
+            std.sys.Env.Test.unset("SPANNERCG_TIMING")
+            std.sys.Env.Test.set("SPANNERCG_VERBOSE", "true")
+            assert(should_emit_timing(false))
+            std.sys.Env.Test.unset("SPANNERCG_VERBOSE")
+            assert(!should_emit_timing(false))
+        }
+
+        // Bounded watch loop executes cleanly when repo has zero pending edits
+        let tmp = p_mk_tmp("s09_wpol")
+        s09_write_rel(tmp, "src/index.ts", "export const x = 1;\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+        provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+            let w = run_watch_loop(tmp, false, 1u32)
+            assert(w is .Ok(_))
+            if w is .Ok(synced) { assert(synced == 0u32) }
+        }
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 19. watcher.test.ts
+// ===========================================================================
+
+test "port/s09: watcher auto-sync on file add, #1285 subdir deletion, non-source filtering & 5-failure degradation (#876/#1127)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_watcher")
+        s09_write_rel(tmp, "root.ts", "export const r = 1;\n")
+        s09_write_rel(tmp, "docs/a/b/inner.ts", "export const innerSym = 2;\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+        provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+            // 1. Adding a real source file triggers watch sync and indexes the new symbol
+            s09_write_rel(tmp, "src/added.ts", "export function addedByWatch() { return 42; }\n")
+            let w1 = run_watch_loop(tmp, false, 1u32)
+            assert(w1 is .Ok(_))
+            if w1 is .Ok(cnt1) { assert(cnt1 == 1u32) }
+            let q1 = query_cold_mmap(bcg, "addedByWatch", "", 5u64)
+            assert(q1 is .Ok(_))
+            if q1 is .Ok((hits, _)) { assert(!hits.is_empty()) }
+
+            // 2. Non-source & ignored edits (README.md, node_modules) cause 0 syncs
+            s09_write_rel(tmp, "src/readme.md", "# docs\n")
+            s09_write_rel(tmp, "node_modules/dep/index.js", "module.exports = 1;\n")
+            let w2 = run_watch_loop(tmp, false, 1u32)
+            assert(w2 is .Ok(_))
+            if w2 is .Ok(cnt2) { assert(cnt2 == 0u32) }
+
+            // 3. #1285: Deleting an entire subdirectory removes its child records on watch sync
+            p_rm_rf("$tmp/docs")
+            let w3 = run_watch_loop(tmp, false, 1u32)
+            assert(w3 is .Ok(_))
+            if w3 is .Ok(cnt3) { assert(cnt3 == 1u32) }
+            assert(lookup_file_cold(bcg, "root.ts") is .Ok(_))
+            assert(lookup_file_cold(bcg, "docs/a/b/inner.ts") is .Err(_))
+
+            // 4. #876/#1127: Persistent sync failure degrades cleanly after 5 consecutive attempts
+            let bad = p_mk_tmp("s09_watch_deg")
+            s09_write_rel(bad, "src/bad.ts", "export const b = 1;\n")
+            // Plant a regular file where `.spannercg-blood` directory must be created so every sync fails
+            p_write("$bad/.spannercg-blood", "not-a-directory")
+            let w_deg = run_watch_loop(bad, false, 10u32)
+            assert(w_deg is .Err(_))
+            if w_deg is .Err(msg) {
+                assert(msg.contains("degraded"))
+            }
+            p_rm_rf(bad)
+        }
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 20. setup-global-config.test.ts
+// ===========================================================================
+
+test "port/s09: setup global config XDG/HOME resolution, round-trip, corrupt fallback, env precedence & cloud<->omni switch" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let dir = p_mk_tmp("s09_gcfg")
+        let ws = "$dir/ws"
+        p_mkdir_p(ws)
+
+        provide { std.sys.Env.Test } {
+            // 1. XDG_CONFIG_HOME vs HOME fallback
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", "/x/cfg")
+            assert(global_config_path() == "/x/cfg/spannercg/config.json")
+            std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+            std.sys.Env.Test.set("HOME", "/home/alice")
+            assert(global_config_path() == "/home/alice/.config/spannercg/config.json")
+
+            // 2. Missing & corrupt config read as empty defaults without failing
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", dir)
+            let empty_cfg = load_global_config()
+            assert(empty_cfg.project.is_empty() && empty_cfg.instance.is_empty())
+            p_mkdir_p("$dir/spannercg")
+            p_write("$dir/spannercg/config.json", "{ not json")
+            let corrupt_cfg = load_global_config()
+            assert(corrupt_cfg.project.is_empty() && corrupt_cfg.instance.is_empty())
+
+            // 3. Round-trip save -> load
+            assert(save_global_config(GlobalConfig {
+                backend: "cloud",
+                project: "file-proj",
+                instance: "file-inst",
+                database: "file-db",
+                registry_database: "custom-reg",
+            }) is .Ok(_))
+            let rt = load_global_config()
+            assert(rt.project == "file-proj" && rt.instance == "file-inst" && rt.registry_database == "custom-reg")
+
+            // 4. Env overrides file in resolve_connection_profile
+            std.sys.Env.Test.set("SPANNERCG_SPANNER_PROJECT", "env-proj")
+            std.sys.Env.Test.set("SPANNERCG_SPANNER_INSTANCE", "env-inst")
+            std.sys.Env.Test.set("SPANNERCG_SPANNER_REGISTRY_DB", "env-reg")
+            let env_prof = resolve_connection_profile(ws, "", "", "")
+            assert(env_prof is .Ok(_))
+            if env_prof is .Ok(ep) {
+                assert(ep.project_id == "env-proj")
+                assert(ep.instance_id == "env-inst")
+                assert(ep.registry_database_id == "env-reg")
+            }
+            std.sys.Env.Test.unset("SPANNERCG_SPANNER_PROJECT")
+            std.sys.Env.Test.unset("SPANNERCG_SPANNER_INSTANCE")
+            std.sys.Env.Test.unset("SPANNERCG_SPANNER_REGISTRY_DB")
+
+            // 5. Switching Cloud <-> Omni clears stale fields while preserving registry_database
+            assert(run_connect_command("acme-prod", "cg-prod-1", "cg-db", "") is .Ok(_))
+            let c_cloud = load_global_config()
+            assert(c_cloud.backend == "cloud" && c_cloud.project == "acme-prod" && c_cloud.instance == "cg-prod-1")
+
+            assert(run_connect_command("", "", "", "localhost:15000") is .Ok(_))
+            let c_omni = load_global_config()
+            assert(c_omni.backend == "omni" && c_omni.omni_endpoint == "localhost:15000")
+            assert(c_omni.project.is_empty() && c_omni.instance.is_empty())
+            assert(c_omni.registry_database == "custom-reg")
+
+            assert(run_connect_command("acme-dev", "cg-dev-1", "dev-db", "") is .Ok(_))
+            let c_back = load_global_config()
+            assert(c_back.backend == "cloud" && c_back.project == "acme-dev" && c_back.instance == "cg-dev-1")
+            assert(c_back.omni_endpoint.is_empty())
+        }
+
+        p_rm_rf(dir)
+    }
+}
+
+// ===========================================================================
+// 21. engineer-setup.test.ts
+// ===========================================================================
+
+test "port/s09: engineer setup coordinates-only connect persistence, loopback rejection & resolve_access_token" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let dir = p_mk_tmp("s09_eng")
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", dir)
+
+            // 1. Fresh connect writes coordinates only — never any credential fields
+            assert(run_connect_command("acme-prod", "cg-omni-1", "spannercg-reg", "") is .Ok(_))
+            let raw = ascii_lower(s09_read_text(global_config_path()))
+            assert(raw.contains("acme-prod"))
+            assert(raw.contains("cg-omni-1"))
+            assert(!raw.contains("token"))
+            assert(!raw.contains("password"))
+            assert(!raw.contains("credential"))
+
+            // 2. Non-loopback Omni endpoint rejected and does NOT overwrite existing config
+            assert(run_connect_command("", "", "", "10.0.0.5:15000") is .Err(_))
+            let still = load_global_config()
+            assert(still.backend == "cloud" && still.project == "acme-prod")
+
+            // 3. resolve_access_token: local Omni skips gcloud auth cleanly; env tokens honored for Cloud
+            let omni_prof = ConnectionProfile {
+                backend: "omni", project_id: "default", instance_id: "default",
+                database_id: "cg", registry_database_id: "codegraph-registry",
+                host: "127.0.0.1", port: 15000u16, use_tls: false, repo_id: "r",
+            }
+            let tok_omni = resolve_access_token(omni_prof)
+            assert(tok_omni is .Ok(_))
+            if tok_omni is .Ok(t) { assert(t.is_empty()) }
+
+            let cloud_prof = ConnectionProfile {
+                backend: "cloud", project_id: "acme-prod", instance_id: "cg-1",
+                database_id: "cg", registry_database_id: "codegraph-registry",
+                host: "spanner.googleapis.com", port: 443u16, use_tls: true, repo_id: "r",
+            }
+            std.sys.Env.Test.set("SPANNERCG_ACCESS_TOKEN", "ya29.test-primary")
+            let tok1 = resolve_access_token(cloud_prof)
+            assert(tok1 is .Ok(_))
+            if tok1 is .Ok(t) { assert(t == "ya29.test-primary") }
+
+            std.sys.Env.Test.unset("SPANNERCG_ACCESS_TOKEN")
+            std.sys.Env.Test.set("GOOGLE_OAUTH_ACCESS_TOKEN", "ya29.test-fallback")
+            let tok2 = resolve_access_token(cloud_prof)
+            assert(tok2 is .Ok(_))
+            if tok2 is .Ok(t) { assert(t == "ya29.test-fallback") }
+        }
+
+        p_rm_rf(dir)
+    }
+}
+
+// ===========================================================================
+// 22. setup-wizard.test.ts
+// ===========================================================================
+
+test "port/s09: setup wizard 4-tier connection profile precedence, database resource formatting & Spanner DDL" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let dir = p_mk_tmp("s09_wiz")
+        let xdg = "$dir/xdg"
+        let repo = "$dir/my-service"
+        p_mkdir_p(repo)
+
+        // Tier 4: global config
+        // Tier 3: repo spannercg.json
+        // Tier 2: env vars
+        // Tier 1: CLI flags
+        p_write("$repo/spannercg.json", "{\"repoId\": \"acme/my-service\", \"spannerProject\": \"repo-p\", \"spannerInstance\": \"repo-i\", \"spannerDatabase\": \"repo-db\"}\n")
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+            assert(save_global_config(GlobalConfig {
+                backend: "cloud",
+                project: "global-p",
+                instance: "global-i",
+                database: "global-db",
+                registry_database: "codegraph-registry",
+            }) is .Ok(_))
+
+            // Repo config beats global config
+            let r_repo = resolve_connection_profile(repo, "", "", "")
+            assert(r_repo is .Ok(_))
+            if r_repo is .Ok(p) {
+                assert(p.project_id == "repo-p" && p.instance_id == "repo-i" && p.database_id == "repo-db")
+                assert(p.repo_id == "acme/my-service")
+                assert(spanner_database_resource(p, false) == "projects/repo-p/instances/repo-i/databases/repo-db")
+                assert(spanner_database_resource(p, true) == "projects/repo-p/instances/repo-i/databases/codegraph-registry")
+            }
+
+            // Env beats repo config
+            std.sys.Env.Test.set("SPANNERCG_SPANNER_PROJECT", "env-p")
+            std.sys.Env.Test.set("SPANNERCG_SPANNER_INSTANCE", "env-i")
+            std.sys.Env.Test.set("SPANNERCG_SPANNER_DATABASE", "env-db")
+            let r_env = resolve_connection_profile(repo, "", "", "")
+            assert(r_env is .Ok(_))
+            if r_env is .Ok(p) {
+                assert(p.project_id == "env-p" && p.instance_id == "env-i" && p.database_id == "env-db")
+            }
+
+            // CLI flags beat env
+            let r_cli = resolve_connection_profile(repo, "cli-p", "cli-i", "cli-db")
+            assert(r_cli is .Ok(_))
+            if r_cli is .Ok(p) {
+                assert(p.project_id == "cli-p" && p.instance_id == "cli-i" && p.database_id == "cli-db")
+                assert(spanner_database_resource(p, false) == "projects/cli-p/instances/cli-i/databases/cli-db")
+            }
+
+            // Reject invalid endpoints on connect
+            assert(run_connect_command("", "", "", "localhost:0") is .Err(_))
+            assert(run_connect_command("", "", "", "https://localhost:15000") is .Err(_))
+        }
+
+        // Spanner CodeGraph DDL schema statements are non-empty and define core tables
+        let ddl = spanner_codegraph_ddl()
+        assert(!ddl.is_empty())
+        let joined = std.text.join(ddl, "\n")
+        assert(joined.contains("CREATE TABLE"))
+
+        p_rm_rf(dir)
+    }
+}
+
+// ===========================================================================
+// 23. plugin-manifests.test.ts
+// ===========================================================================
+
+test "port/s09: plugin manifests & 8-target agent installer paths, snippets, idempotent install/uninstall & MCP_SERVER_INSTRUCTIONS cap" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // 1. All 8 agent targets and exact config path mapping
+        let targets = all_installer_targets()
+        assert(targets.len() == 8u64)
+        assert(installer_config_path("claude", "/home/u") == .Ok("/home/u/.claude.json"))
+        assert(installer_config_path("cursor", "/home/u") == .Ok("/home/u/.cursor/mcp.json"))
+        assert(installer_config_path("codex", "/home/u") == .Ok("/home/u/.codex/config.toml"))
+        assert(installer_config_path("opencode", "/home/u") == .Ok("/home/u/.config/opencode/opencode.json"))
+        assert(installer_config_path("hermes", "/home/u") == .Ok("/home/u/.hermes/config.yaml"))
+        assert(installer_config_path("gemini", "/home/u") == .Ok("/home/u/.gemini/settings.json"))
+        assert(installer_config_path("antigravity", "/home/u") == .Ok("/home/u/.gemini/antigravity/mcp_config.json"))
+        assert(installer_config_path("kiro", "/home/u") == .Ok("/home/u/.kiro/settings/mcp.json"))
+        assert(installer_config_path("nonexistent_agent", "/home/u") is .Err(_))
+
+        // 2. MCP snippets match TOML (codex) vs JSON (others)
+        let s_codex = render_agent_mcp_snippet("codex", "spannercg-blood")
+        assert(s_codex.contains("[mcp_servers.spannercg]"))
+        assert(s_codex.contains("serve"))
+        assert(s_codex.contains("--mcp"))
+
+        let s_claude = render_agent_mcp_snippet("claude", "spannercg-blood")
+        assert(s_claude.contains("\"mcpServers\""))
+        assert(s_claude.contains("\"spannercg\""))
+        assert(s_claude.contains("\"serve\""))
+        assert(s_claude.contains("\"--mcp\""))
+
+        // 3. Isolated HOME install, detection, idempotence, user-config preservation & uninstall
+        let fake_home = p_mk_tmp("s09_agent_home")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            assert(detect_installed_agent_targets().is_empty())
+
+            // Fresh install for cursor & codex
+            assert(install_agent_target("cursor", "spannercg-blood") is .Ok(_))
+            assert(install_agent_target("codex", "spannercg-blood") is .Ok(_))
+            let det = detect_installed_agent_targets()
+            assert(det.contains("cursor"))
+            assert(det.contains("codex"))
+
+            // Idempotent re-install does not duplicate codex block
+            assert(install_agent_target("codex", "spannercg-blood") is .Ok(_))
+            let codex_raw = s09_read_text("$fake_home/.codex/config.toml")
+            assert(s09_count_occurrences(codex_raw, "[mcp_servers.spannercg]") == 1u64)
+
+            // Existing user JSON config merged in-place preserving sibling keys & cleanly uninstalled
+            p_mkdir_p("$fake_home/.gemini")
+            let existing_gem = "{\"theme\": \"dark\"}\n"
+            p_write("$fake_home/.gemini/settings.json", existing_gem)
+            assert(install_agent_target("gemini", "spannercg-blood") is .Ok(_))
+            let merged_gem = s09_read_text("$fake_home/.gemini/settings.json")
+            assert(merged_gem.contains("\"theme\"") && merged_gem.contains("\"dark\"") && merged_gem.contains("\"spannercg\""))
+            assert(uninstall_agent_target("gemini") is .Ok(_))
+            let cleaned_gem = s09_read_text("$fake_home/.gemini/settings.json")
+            assert(cleaned_gem.contains("\"theme\"") && !cleaned_gem.contains("\"spannercg\""))
+        }
+        p_rm_rf(fake_home)
+
+        // 4. MCP_SERVER_INSTRUCTIONS stays under Claude Code's 4,096-char budget with headroom
+        //    and surfaces spannercg_explore within the first 512 chars
+        assert(MCP_SERVER_INSTRUCTIONS.len() <= 3600u64)
+        let lead_len = if MCP_SERVER_INSTRUCTIONS.len() < 512u64 { MCP_SERVER_INSTRUCTIONS.len() } else { 512u64 }
+        let lead = MCP_SERVER_INSTRUCTIONS[0..lead_len]
+        assert(lead.contains("spannercg_explore"))
+    }
+}
+
+// ===========================================================================
+// 24. frontload-hook.test.ts
+// ===========================================================================
+
+test "port/s09: frontload hook (#964/#994/#1126/#1138) run_prompt_hook active vs unindexed & multilingual prose candidate extraction" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_frontload")
+
+        // Unindexed project -> empty no-op
+        assert(run_prompt_hook(tmp) == "")
+
+        // Indexed project -> returns SpannerCG MCP tool guidance nudge
+        s09_write_rel(tmp, "src/auth.ts", "export function verifyToken() { return true; }\n")
+        assert(run_index(tmp, [], false) is .Ok(_))
+        let nudge = run_prompt_hook(tmp)
+        assert(!nudge.is_empty())
+        assert(nudge.contains("spannercg_explore"))
+        assert(nudge.contains("spannercg_search"))
+        assert(nudge.contains("spannercg_node"))
+        assert(nudge.contains("spannercg_callers"))
+        assert(nudge.contains("spannercg_impact"))
+
+        // Prose candidate extraction: folds Latin diacritics, splits apostrophes, keeps identifiers & drops stopwords/digits
+        let fr = extract_prose_candidates("explique l'architecture et la résolution du module 12345")
+        assert(fr.contains("architecture"))
+        assert(fr.contains("resolution"))
+        assert(!fr.contains("12345"))
+
+        let code_tok = extract_prose_candidates("where is prepareArticlePublish defined and what calls render()")
+        assert(code_tok.contains("preparearticlepublish"))
+        assert(code_tok.contains("render"))
+
+        let empty_cands = extract_prose_candidates("")
+        assert(empty_cands.is_empty())
+
+        p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// 25. fatal-handler.test.ts
+// ===========================================================================
+
+test "port/s09: fatal handler & resilient error boundaries corrupt BCG/JSON/SCIP inputs return Err/defaults without panic" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = p_mk_tmp("s09_fatal")
+
+        // 1. Corrupt & truncated BCG files return clean Err across all cold entrypoints (never panic)
+        let bad_bcg = "$tmp/corrupt.bcg"
+        p_write(bad_bcg, "NOT_A_VALID_BCG_HEADER_BYTES_1234567890")
+        assert(status_cold(bad_bcg) is .Err(_))
+        assert(load_binary_graph(bad_bcg) is .Err(_))
+        assert(lookup_file_cold(bad_bcg, "a.ts") is .Err(_))
+        assert(query_cold_mmap(bad_bcg, "foo", "", 5u64) is .Err(_))
+        assert(explore_cold_mmap(bad_bcg, tmp, "foo") is .Err(_))
+        assert(traverse_call_edges_cold(bad_bcg, "foo", "incoming", 2u32, 10u64) is .Err(_))
+        assert(compute_impact_cold(bad_bcg, "foo", 2u32) is .Err(_))
+        assert(parse_bcg_header(b"BAD") is .Err(_))
+
+        // 2. Non-existent BCG path returns clean Err
+        assert(status_cold("$tmp/missing.bcg") is .Err(_))
+        assert(load_binary_graph("$tmp/missing.bcg") is .Err(_))
+
+        // 3. Empty/corrupt SCIP artifact fails loudly with Err instead of crashing or silently succeeding
+        s09_write_rel(tmp, "src/a.ts", "export function a() { return 1; }\n")
+        p_write("$tmp/empty.scip", "")
+        assert(run_index(tmp, ["$tmp/empty.scip"], false) is .Err(_))
+
+        // 4. Malformed project config & global config degrade to safe defaults without crashing
+        p_write("$tmp/spannercg.json", "{{{broken json!!!")
+        let pcfg = load_project_config(tmp)
+        assert(pcfg.exclude.is_empty() && pcfg.include.is_empty())
+
+        // 5. Upgrade check returns bounded single-line diagnostics containing APP_VERSION
+        let u1 = run_upgrade_check(true)
+        let u2 = run_upgrade_check(false)
+        assert(u1.contains(APP_VERSION) && !u1.contains("\n"))
+        assert(u2.contains(APP_VERSION) && !u2.contains("\n"))
+
+        p_rm_rf(tmp)
+    }
+}

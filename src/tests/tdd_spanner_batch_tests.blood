@@ -108,3 +108,83 @@ test "tdd/batch-budget: subset retry tracks acked indices, resends only uncommit
     let diag = st4.permanent_diagnostic()
     assert(diag.contains("code=9") && diag.contains("uuid-bad-1") && diag.contains("uuid-bad-2"))
 }
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Bloat Streaming CSR Helpers (PartialResultSet frame scanner, 128-bit ID hash,
+//    32-bit FNV-1a lower hash, iterative quicksort + lower-bound binary search, @budget)
+// ---------------------------------------------------------------------------
+
+test "tdd/spanner-csr: streaming PartialResultSet frame scan, 32-bit hash sort & lower_bound" {
+    // Frame 1: 2 values, chunked_value = true (field 3 varint 1)
+    let f1 = std.bytes.Bytes.new()
+    let v1 = std.bytes.Bytes.new(); sp_pb_str(mut v1, 3u32, "row1_col0")
+    sp_pb_bytes(mut f1, 2u32, v1.view_of())
+    let v2 = std.bytes.Bytes.new(); sp_pb_str(mut v2, 3u32, "split_")
+    sp_pb_bytes(mut f1, 2u32, v2.view_of())
+    sp_pb_tag(mut f1, 3u32, 0u32); sp_pb_varint(mut f1, 1u64)
+
+    // Frame 2: 2 values, chunked_value = false
+    let f2 = std.bytes.Bytes.new()
+    let v3 = std.bytes.Bytes.new(); sp_pb_str(mut v3, 3u32, "tail")
+    sp_pb_bytes(mut f2, 2u32, v3.view_of())
+    let v4 = std.bytes.Bytes.new(); sp_pb_str(mut v4, 3u32, "row2_col0")
+    sp_pb_bytes(mut f2, 2u32, v4.view_of())
+
+    let ncols: u64 = 2u64
+    let (cnt1, ch1) = v1_scan_prs_frame(f1.view_of(), mut ncols)
+    assert(cnt1 == 2u64 && ch1)
+    let (cnt2, ch2) = v1_scan_prs_frame(f2.view_of(), mut ncols)
+    assert(cnt2 == 2u64 && !ch2)
+
+    // Case-insensitive 32-bit hash & 128-bit ID hash distinctness
+    assert(v1_hash_lower32("Kubelet") == v1_hash_lower32("kubelet"))
+    assert(v1_hash_lower32("Kubelet") == v1_hash_lower32("KUBELET"))
+    assert(v1_hash_lower32("Kubelet") != v1_hash_lower32("Scheduler"))
+    assert(v1_hash_id128_bytes("node:a:1") != v1_hash_id128_bytes("node:a:2"))
+
+    // Iterative quicksort (>16 elems to exercise both quicksort partition and insertion sort) + duplicate lower_bound
+    let ks: Vec<u32> = [
+        42u32, 0u32, 999u32, 7u32, 42u32, 4294967295u32, 3u32, 19u32, 7u32, 1u32,
+        55u32, 2u32, 100u32, 42u32, 8u32, 13u32, 21u32, 34u32, 5u32, 0u32,
+    ]
+    let vs: Vec<u32> = []
+    for i in 0..ks.len() { vs.push(i.to_u32()) }
+    v1_sort_u32_u32(mut ks, mut vs)
+    for i in 1u64..ks.len() {
+        assert(ks[i - 1u64] <= ks[i])
+    }
+    assert(ks[0] == 0u32 && ks[1] == 0u32 && ks[ks.len() - 1u64] == 4294967295u32)
+    let lb42 = v1_lower_bound_u32(ks, 42u32)
+    let cnt42: u64 = 0u64
+    let p = lb42
+    while p < ks.len() && ks[p] == 42u32 {
+        assert(vs[p] == 0u32 || vs[p] == 4u32 || vs[p] == 13u32)
+        cnt42 += 1u64
+        p += 1u64
+    }
+    assert(cnt42 == 3u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_csr_zero_alloc_hot_primitives(pb_val: [u8], ks: Vec<u32>) -> bool {
+    let (s, e, ok) = v1_pb_value_str_span(pb_val)
+    if !ok { return false }
+    let sl = pb_val[s..e]
+    let h1 = v1_hash_id128_bytes(sl)
+    let h2 = v1_hash_lower32_bytes(sl)
+    let kc = v1_node_kind_code_bytes("function")
+    let ec = v1_csr_edge_code_bytes("implements")
+    let n = v1_parse_u32_bytes("12345")
+    let eq1 = v1_bytes_eq(sl, "Kubelet")
+    let eq2 = v1_bytes_eq_lower(sl, "kubelet")
+    let sub = v1_bytes_contains_lower(sl, "ube")
+    let lb = v1_lower_bound_u32(ks, 42u32)
+    h1.hi != 0u64 && h2 != 0u32 && kc == 1u8 && ec == 5u8 && n == 12345u32 && eq1 && eq2 && sub && lb == 2u64
+}
+
+test "tdd/spanner-csr: @budget(max_heap_allocs: 0) enforces zero heap allocs on streaming CSR hot primitives" {
+    let pb_val = std.bytes.Bytes.new()
+    sp_pb_str(mut pb_val, 3u32, "Kubelet")
+    let ks: Vec<u32> = [1u32, 7u32, 42u32, 99u32]
+    assert(check_csr_zero_alloc_hot_primitives(pb_val.view_of(), ks))
+}

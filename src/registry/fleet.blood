@@ -263,6 +263,7 @@ pub struct LedgerJob {
     pub state: LedgerJobState
     pub heartbeat_ms: u64
     pub planned_files: Vec<str>
+    pub artifact_carried: bool = false
 }
 
 pub struct LedgerRepoRow {
@@ -335,6 +336,7 @@ priv fn ledger_claim(
     row.jobs.push(LedgerJob {
         job_id: job_id.clone(), epoch: ep, target_sha: target_sha.clone(), state: .Pending,
         heartbeat_ms: now_ms, planned_files: planned_files.clone(),
+        artifact_carried,
     })
     .Claimed(ep, planned_heal)
 }
@@ -364,6 +366,9 @@ priv fn ledger_finish(mut row: LedgerRepoRow, job_id: str, epoch: u64, ok: bool,
             if ok {
                 row.jobs[i].state = .Done
                 row.head_sha = row.jobs[i].target_sha.clone()
+                if row.jobs[i].artifact_carried {
+                    row.artifact_required = true
+                }
             } else {
                 row.jobs[i].state = .Failed
             }
@@ -979,7 +984,28 @@ pub fn fleet_lookup_repo_cold(fleet_path: str, repo_id: str) -> Result<Option<Fl
     }
     let res: Option<FleetRepoRecord> = match fleet_find_repo_idx(d, h, repo_id) {
         .Some((_, rec)) => .Some(rec)
-        .None => .None
+        .None => {
+            if repo_id.is_empty() {
+                .None
+            } else {
+                let target_lo = ascii_lower(repo_id)
+                let found: Option<FleetRepoRecord> = .None
+                let match_cnt: u32 = 0u32
+                for ridx in 0..h.n_repos.to_u64() {
+                    let rec = fleet_decode_repo_by_idx(d, h, ridx.to_u32())
+                    if rec.repo_id.len() == target_lo.len() && ascii_lower(rec.repo_id) == target_lo {
+                        match_cnt += 1u32
+                        if match_cnt == 1u32 {
+                            found = .Some(rec)
+                        } else {
+                            found = .None
+                            break
+                        }
+                    }
+                }
+                found
+            }
+        }
     }
     close_mmap_ro(move mapped)
     .Ok(res)

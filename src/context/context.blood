@@ -16,9 +16,21 @@ pub const CONTEXT_DEFAULT_MAX_CODE_BLOCK_SIZE: u64 = 1500u64
 pub struct ParsedSearchQuery {
     pub free_text: str
     pub kind: str
+    pub kinds: Vec<str>
     pub lang: str
     pub path_pat: str
     pub name_pat: str
+}
+
+/// Validates whether a normalized kind string is a known SpannerCG `NodeKind`.
+priv fn is_valid_node_kind(k: str) -> bool {
+    match k {
+        "file" | "function" | "method" | "class" | "struct" | "interface" | "trait"
+        | "enum" | "enum_member" | "type_alias" | "variable" | "constant" | "property"
+        | "field" | "module" | "namespace" | "component" | "route" | "import" | "export"
+        | "macro" | "decorator" => true,
+        _ => false,
+    }
 }
 
 /// Normalizes kind aliases (parity with `tools.ts:1837`: `type` -> `type_alias`, `fn` -> `function`, etc.).
@@ -37,19 +49,94 @@ pub fn normalize_kind_alias(raw: str) -> str {
     }
 }
 
-/// Parses `kind:function lang:ts path:src/* name:Auth* login flow` into structured filters + free text.
+/// Splits a search query into shell-like tokens respecting double/single quotes (`path:"my dir/file.ts"`).
+priv fn split_query_tokens_quoted(raw: str) -> Vec<str> {
+    let b: [u8] = raw
+    let n = b.len()
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+        if i >= n { break }
+        let tok = std.bytes.Bytes.with_capacity(32u64)
+        let quote: u8 = 0u8
+        while i < n {
+            let c = b[i]
+            if quote != 0u8 {
+                if c == quote { quote = 0u8 } else { tok.push_byte(c) }
+            } else if c == '"' || c == '\'' {
+                quote = c
+            } else if c == ' ' || c == '\t' {
+                break
+            } else {
+                tok.push_byte(c)
+            }
+            i += 1u64
+        }
+        let s = (bytes_into_str_opt(move tok) ?? "")
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+/// Bounded Levenshtein edit distance (case-sensitive per upstream `search-query-parser.test.ts`;
+/// returns `max_d + 1` as soon as distance exceeds `max_d`).
+pub fn bounded_edit_distance(a: str, b: str, max_d: u32) -> u32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let na = ab.len()
+    let nb = bb.len()
+    let diff = if na > nb { na - nb } else { nb - na }
+    if diff > max_d.to_u64() { return max_d + 1u32 }
+    if na == 0u64 { return nb.to_u32() }
+    if nb == 0u64 { return na.to_u32() }
+    let prev: Vec<u32> = Vec.with_capacity<u32>(nb + 1u64)
+    let cur: Vec<u32> = Vec.with_capacity<u32>(nb + 1u64)
+    for j in 0..(nb + 1u64) { prev.push(j.to_u32()); cur.push(0u32) }
+    for i in 1..(na + 1u64) {
+        cur[0] = i.to_u32()
+        let row_min = cur[0]
+        let ca = ab[i - 1u64]
+        for j in 1..(nb + 1u64) {
+            let cb = bb[j - 1u64]
+            let cost: u32 = if ca == cb { 0u32 } else { 1u32 }
+            let del = prev[j] + 1u32
+            let ins = cur[j - 1u64] + 1u32
+            let sub = prev[j - 1u64] + cost
+            let m = if del < ins { del } else { ins }
+            let best = if sub < m { sub } else { m }
+            cur[j] = best
+            if best < row_min { row_min = best }
+        }
+        if row_min > max_d { return max_d + 1u32 }
+        for j in 0..(nb + 1u64) { prev[j] = cur[j] }
+    }
+    prev[nb]
+}
+
+/// Parses `kind:function kind:method language:typescript path:"my dir/file" name:Auth* login flow`
+/// with quoted path support, multi-kind OR, and invalid `kind:` fallback to free text!
 pub fn parse_field_qualified_query(raw: str) -> ParsedSearchQuery {
     let kind = ""
+    let kinds: Vec<str> = []
     let lang = ""
     let path_pat = ""
     let name_pat = ""
     let free_parts: Vec<str> = []
-    let toks = raw.trim().split(" ")
+    let toks = split_query_tokens_quoted(raw.trim())
     for i in 0..toks.len() {
         let t = toks[i].trim()
         if t.is_empty() { continue }
         if t.starts_with("kind:") && t.len() > 5u64 {
-            kind = normalize_kind_alias(t[5..t.len()].clone())
+            let norm_k = normalize_kind_alias(t[5..t.len()].clone())
+            if is_valid_node_kind(norm_k) {
+                if kind.is_empty() { kind = norm_k.clone() }
+                if !kinds.contains(norm_k) { kinds.push(norm_k) }
+            } else {
+                free_parts.push(t.clone())
+            }
+        } else if t.starts_with("language:") && t.len() > 9u64 {
+            lang = ascii_lower(t[9..t.len()].clone())
         } else if t.starts_with("lang:") && t.len() > 5u64 {
             lang = ascii_lower(t[5..t.len()].clone())
         } else if t.starts_with("path:") && t.len() > 5u64 {
@@ -62,7 +149,7 @@ pub fn parse_field_qualified_query(raw: str) -> ParsedSearchQuery {
     }
     ParsedSearchQuery {
         free_text: std.text.join(free_parts, " "),
-        kind, lang, path_pat, name_pat,
+        kind, kinds, lang, path_pat, name_pat,
     }
 }
 
@@ -310,32 +397,71 @@ pub fn get_type_hierarchy(g: IndexedGraph, symbol: str, max_depth: u32) -> Resul
 }
 
 /// Impact analysis with container-child wave-0 expansion (`traversal.ts:718-732`):
-/// changing a class/struct/interface also pulls in callers of its contained methods!
+/// changing a class/struct/interface/trait/enum also pulls in callers of its contained methods!
+/// Mirrors `compute_impact_mmap` / `mmap_traverse_bfs_multi` (`#1089` parallel-edge preservation) 1:1.
 priv fn compute_impact_with_containers(g: IndexedGraph, symbol: str, max_depth: u32) -> Result<ImpactReport, str> {
     let t0 = std.perf.now_ns()
     let .Some(start_idx) = resolve_symbol_index(g, symbol) else { return .Err("symbol not found: $symbol") }
     let target = g.data.nodes[start_idx]
     let seeds: Vec<u64> = [start_idx]
-    if target.kind == "class" || target.kind == "struct" || target.kind == "interface" || target.kind == "trait" {
+    if target.kind == "class" || target.kind == "struct" || target.kind == "interface" || target.kind == "trait" || target.kind == "enum" {
         let oes = g.out_adj[start_idx]
         for ei in 0..oes.len() {
             let e = g.data.edges[oes[ei]]
             if e.kind_code == 0u8 { // contains
                 let ch = e.dst_idx.to_u64()
-                if ch < g.data.nodes.len() { seeds.push(ch) }
+                if ch < g.data.nodes.len() {
+                    seeds.push(ch)
+                    if seeds.len() >= 128u64 { break }
+                }
             }
         }
     }
     let hops: Vec<HopHit> = []
-    let seen_ids: Set<str> = Set.new()
-    for si in 0..seeds.len() {
-        let sub = traverse_bfs(g, seeds[si], "incoming", max_depth, true, 250u64)
-        for hi in 0..sub.len() {
-            let h = sub[hi]
-            if !seen_ids.contains(h.id) {
-                seen_ids.insert(h.id.clone())
-                hops.push(h.clone())
+    if max_depth > 0u32 {
+        let seed_set: Set<u64> = Set.new()
+        let enqueued: Set<u64> = Set.new()
+        let frontier: Vec<u64> = []
+        for si in 0..seeds.len() {
+            let s = seeds[si]
+            if s < g.data.nodes.len() && !enqueued.contains(s) {
+                seed_set.insert(s)
+                enqueued.insert(s)
+                frontier.push(s)
             }
+        }
+        let seen_edges: Set<(u64, u64)> = Set.new()
+        let depth: u32 = 1u32
+        while !frontier.is_empty() && depth <= max_depth && hops.len() < 500u64 {
+            let next_frontier: Vec<u64> = []
+            for fi in 0..frontier.len() {
+                if hops.len() >= 500u64 { break }
+                let cur = frontier[fi]
+                let ies = g.in_adj[cur]
+                for ei in 0..ies.len() {
+                    if hops.len() >= 500u64 { break }
+                    let e = g.data.edges[ies[ei]]
+                    if e.kind_code == 0u8 { continue }
+                    let nbr = e.src_idx.to_u64()
+                    if nbr >= g.data.nodes.len() || seed_set.contains(nbr) { continue }
+                    let ek = compact_edge_exact_key(e)
+                    if seen_edges.contains(ek) { continue }
+                    seen_edges.insert(ek)
+                    let nd = g.data.nodes[nbr]
+                    hops.push(HopHit {
+                        depth, id: nd.id.clone(), kind: nd.kind.clone(), name: nd.name.clone(),
+                        file_path: nd.file_path.clone(), start_line: nd.start_line,
+                        edge_kind: edge_kind_from_code(e.kind_code), edge_line: e.line,
+                        provenance: prov_from_code(e.prov_code),
+                    })
+                    if !enqueued.contains(nbr) {
+                        enqueued.insert(nbr)
+                        next_frontier.push(nbr)
+                    }
+                }
+            }
+            frontier = next_frontier
+            depth += 1u32
         }
     }
     let uniq_nodes: Set<str> = Set.new()
@@ -390,6 +516,20 @@ pub fn find_dead_code(g: IndexedGraph, limit: u64) -> Vec<SearchHit> {
 
 /// Detects circular file-to-file dependency cycles via iterative DFS (`graph/queries.ts:241-279`).
 pub fn find_circular_dependencies(g: IndexedGraph, max_cycles: u64) -> Vec<Vec<str>> {
+    // Identify files whose symbols inherit/implement another file, so synthetic reverse
+    // virtual-dispatch edges (`Base.m -> Derived.m`, kind 1, prov 2) do not manufacture
+    // false 2-cycles back along an `extends`/`implements` hierarchy.
+    let hier_file_pairs: Set<str> = Set.new()
+    for ei in 0..g.data.edges.len() {
+        let e = g.data.edges[ei]
+        if e.kind_code == 4u8 || e.kind_code == 5u8 || e.kind_code == 10u8 {
+            let sf = g.data.nodes[e.src_idx.to_u64()].file_path
+            let tf = g.data.nodes[e.dst_idx.to_u64()].file_path
+            if !sf.is_empty() && !tf.is_empty() && sf != tf {
+                hier_file_pairs.insert("$sf\0$tf")
+            }
+        }
+    }
     let f_adj: Map<str, Vec<str>> = Map.new()
     let f_seen_edge: Set<str> = Set.new()
     for ei in 0..g.data.edges.len() {
@@ -398,6 +538,11 @@ pub fn find_circular_dependencies(g: IndexedGraph, max_cycles: u64) -> Vec<Vec<s
         let sf = g.data.nodes[e.src_idx.to_u64()].file_path
         let tf = g.data.nodes[e.dst_idx.to_u64()].file_path
         if sf.is_empty() || tf.is_empty() || sf == tf { continue }
+        if e.kind_code == 1u8 && e.prov_code == 2u8 && hier_file_pairs.contains("$tf\0$sf") {
+            let sn = g.data.nodes[e.src_idx.to_u64()]
+            let tn = g.data.nodes[e.dst_idx.to_u64()]
+            if sn.kind == "method" && tn.kind == "method" && sn.name == tn.name { continue }
+        }
         let ek = "$sf\0$tf"
         if f_seen_edge.contains(ek) { continue }
         f_seen_edge.insert(ek)
@@ -495,6 +640,311 @@ pub fn get_node_metrics(g: IndexedGraph, symbol: str) -> Result<NodeMetrics, str
 // 3. Task-Driven `build_context` Subgraph Packer (`S007` / `S008`)
 // ---------------------------------------------------------------------------
 
+/// Extracts lowercased project/module name tokens from `go.mod`, `package.json`, or `Cargo.toml`
+/// for `#720` project-name down-weighting (prevents `<ProjectName>Frontend/` from burying backend hits).
+priv fn detect_project_name_tokens(root: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    if root.is_empty() { return out }
+    let raw_names: Vec<str> = []
+    if read_text_opt("$root/go.mod") is .Some(gm) {
+        let ls = gm.lines()
+        for i in 0..ls.len() {
+            let t = ls[i].trim()
+            if t.starts_with("module ") {
+                let mp = t[7..t.len()].trim()
+                let sl = try { mp.rfind("/")? } catch { std.NotFound => std.u64.MAX }
+                let nm = if sl != std.u64.MAX && sl + 1u64 < mp.len() { mp[(sl + 1u64)..mp.len()].clone() } else { mp.clone() }
+                if !nm.is_empty() { raw_names.push(nm) }
+                break
+            }
+        }
+    }
+    if read_text_opt("$root/package.json") is .Some(pj) {
+        let ls = pj.lines()
+        for i in 0..ls.len() {
+            let t = ls[i].trim()
+            if t.contains("\"name\"") && t.contains(":") {
+                let col = try { t.find(":")? } catch { std.NotFound => std.u64.MAX }
+                if col != std.u64.MAX && col + 1u64 < t.len() {
+                    let rhs = t[(col + 1u64)..t.len()].trim()
+                    let q1 = try { rhs.find("\"")? } catch { std.NotFound => std.u64.MAX }
+                    if q1 != std.u64.MAX && q1 + 1u64 < rhs.len() {
+                        let rest = rhs[(q1 + 1u64)..rhs.len()]
+                        let q2 = try { rest.find("\"")? } catch { std.NotFound => std.u64.MAX }
+                        if q2 != std.u64.MAX && q2 > 0u64 {
+                            let pn = rest[0..q2].clone()
+                            let sl = try { pn.rfind("/")? } catch { std.NotFound => std.u64.MAX }
+                            let nm = if sl != std.u64.MAX && sl + 1u64 < pn.len() { pn[(sl + 1u64)..pn.len()].clone() } else { pn }
+                            if !nm.is_empty() { raw_names.push(nm) }
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    if read_text_opt("$root/Cargo.toml") is .Some(ct) {
+        let ls = ct.lines()
+        for i in 0..ls.len() {
+            let t = ls[i].trim()
+            if t.starts_with("name") && t.contains("=") {
+                let eq = try { t.find("=")? } catch { std.NotFound => std.u64.MAX }
+                if eq != std.u64.MAX && eq + 1u64 < t.len() {
+                    let rhs = t[(eq + 1u64)..t.len()].trim().replace("\"", "")
+                    if !rhs.is_empty() { raw_names.push(rhs) }
+                }
+                break
+            }
+        }
+    }
+    for i in 0..raw_names.len() {
+        let rn = raw_names[i]
+        let low = ascii_lower(rn)
+        if low.len() >= 3u64 { out.insert(low) }
+        let segs = split_identifier_segments(rn)
+        for si in 0..segs.len() {
+            if segs[si].len() >= 3u64 { out.insert(segs[si].clone()) }
+        }
+    }
+    out
+}
+
+/// Strips leading/trailing non-identifier punctuation from a whitespace-split query token.
+priv fn trim_query_token(raw: str) -> str {
+    let b: [u8] = raw
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi {
+        let c = b[lo]
+        if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+            || c == ',' || c == ';' || c == '?' || c == '!' || c == '"' || c == '\'' || c == '`' {
+            lo += 1u64
+        } else { break }
+    }
+    while hi > lo {
+        let c = b[hi - 1u64]
+        if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+            || c == ',' || c == ';' || c == '?' || c == '!' || c == '"' || c == '\'' || c == '`' || c == '.' {
+            hi -= 1u64
+        } else { break }
+    }
+    if lo < hi { raw[lo..hi].clone() } else { "" }
+}
+
+/// Ranks context seeds with common-word dampening (`CaptureIntroScreen` > `FLAT`),
+/// `#720` project-name down-weighting, and multi-term path/symbol corroboration.
+/// Returns `(ordered_seeds, is_low_confidence)`.
+priv fn rank_context_seeds(g: IndexedGraph, task_query: str) -> (Vec<SearchHit>, bool) needs { std.sys.Fs } {
+    let q_trim = task_query.trim()
+    if q_trim.is_empty() { return ([], true) }
+
+    let proj_tokens = detect_project_name_tokens(g.data.root)
+    let raw_split = q_trim.split(" ")
+    let raw_toks: Vec<str> = []
+    for i in 0..raw_split.len() {
+        let tk = trim_query_token(raw_split[i].trim())
+        if tk.len() >= 2u64 { raw_toks.push(tk) }
+    }
+    let is_multi_word = raw_toks.len() >= 2u64
+
+    // Single-token or field-qualified queries delegate straight to `search_symbols_qualified`
+    if !is_multi_word || q_trim.contains("kind:") || q_trim.contains("lang:") || q_trim.contains("language:") || q_trim.contains("path:") || q_trim.contains("name:") {
+        let seeds = search_symbols_qualified(g, q_trim, "", 8u64)
+        if seeds.is_empty() { return ([], true) }
+        let low_c = seeds[0].score < 350i32
+        return (seeds, low_c)
+    }
+
+    // Multi-word query: score by exact matches (with common-word dampening), segment/stem matches, and path corroboration
+    let non_stop_terms: Vec<(str, bool, bool)> = [] // (term_low, is_proj, is_compound_src)
+    let seen_terms: Set<str> = Set.new()
+    let scores: Map<u64, i32> = Map.new()
+    let matched_terms_per_node: Map<u64, Set<str>> = Map.new()
+    let distinctive_hit: Set<u64> = Set.new()
+    let cand_order: Vec<u64> = []
+
+    for ti in 0..raw_toks.len() {
+        let rt = raw_toks[ti]
+        let rt_low = ascii_lower(rt)
+        let is_comp = is_compound_identifier(rt)
+        let is_proj = proj_tokens.contains(rt_low)
+        let is_stop = !is_comp && is_prose_stopword(rt_low)
+
+        // Exact symbol name match for token `rt`
+        if !is_stop && g.name_to_bucket.lookup(rt_low) is .Some(bi) {
+            let idxs = g.name_buckets[bi]
+            for k in 0..idxs.len() {
+                let idx = idxs[k]
+                let nd = g.data.nodes[idx]
+                if nd.kind == "file" { continue }
+                let nd_comp = is_compound_identifier(nd.name)
+                let add_sc: i32 = if is_proj {
+                    80i32
+                } else if is_comp || nd_comp {
+                    1000i32
+                } else {
+                    // Bare English word exact match (e.g. `FLAT`) dampened in multi-word prose queries
+                    180i32
+                }
+                if is_comp || nd_comp { distinctive_hit.insert(idx) }
+                let prev = scores.lookup(idx) ?? 0i32
+                if !scores.contains(idx) { cand_order.push(idx) }
+                scores.insert(idx, prev + add_sc)
+                if matched_terms_per_node.lookup(idx) is .Some(ms) {
+                    ms.insert(rt_low.clone())
+                    matched_terms_per_node.insert(idx, ms)
+                } else {
+                    let ms: Set<str> = Set.new()
+                    ms.insert(rt_low.clone())
+                    matched_terms_per_node.insert(idx, ms)
+                }
+            }
+        }
+
+        if is_comp {
+            let segs = split_identifier_segments(rt)
+            for si in 0..segs.len() {
+                let sg = segs[si]
+                let sg_proj = is_proj || proj_tokens.contains(sg)
+                if sg.len() >= 2u64 && !seen_terms.contains(sg) {
+                    seen_terms.insert(sg.clone())
+                    non_stop_terms.push((sg.clone(), sg_proj, true))
+                }
+            }
+        } else if !is_stop && rt_low.len() >= 3u64 && !seen_terms.contains(rt_low) {
+            seen_terms.insert(rt_low.clone())
+            non_stop_terms.push((rt_low, is_proj, false))
+        }
+    }
+
+    // Segment + stem lookup for each non-stopword term
+    for ti in 0..non_stop_terms.len() {
+        let (term, is_proj, is_comp_src) = non_stop_terms[ti]
+        let vars = segment_lookup_variants(term)
+        let stems = stem_variants(term)
+        for si in 0..stems.len() {
+            if !vars.contains(stems[si]) { vars.push(stems[si].clone()) }
+        }
+        let hit_nodes: Set<u64> = Set.new()
+        for vi in 0..vars.len() {
+            if g.seg_to_bucket.lookup(vars[vi]) is .Some(sbi) {
+                let nms = g.seg_buckets[sbi]
+                for ni in 0..nms.len() {
+                    let nl = ascii_lower(nms[ni])
+                    if g.name_to_bucket.lookup(nl) is .Some(nbi) {
+                        let idxs = g.name_buckets[nbi]
+                        for k in 0..idxs.len() {
+                            let idx = idxs[k]
+                            if hit_nodes.contains(idx) { continue }
+                            hit_nodes.insert(idx)
+                            let nd = g.data.nodes[idx]
+                            if nd.kind == "file" { continue }
+                            let add_sc: i32 = if is_proj { 30i32 } else if is_comp_src { 280i32 } else { 240i32 }
+                            let prev = scores.lookup(idx) ?? 0i32
+                            if !scores.contains(idx) { cand_order.push(idx) }
+                            scores.insert(idx, prev + add_sc)
+                            if matched_terms_per_node.lookup(idx) is .Some(ms) {
+                                ms.insert(term.clone())
+                                matched_terms_per_node.insert(idx, ms)
+                            } else {
+                                let ms: Set<str> = Set.new()
+                                ms.insert(term.clone())
+                                matched_terms_per_node.insert(idx, ms)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Path-token corroboration (with #720 project-name down-weighting!)
+    for ni in 0..g.data.nodes.len() {
+        let nd = g.data.nodes[ni]
+        if nd.kind == "file" || nd.kind == "import" { continue }
+        let p_segs = split_identifier_segments(nd.file_path)
+        if p_segs.is_empty() { continue }
+        let p_bonus: i32 = 0i32
+        let p_matched: Vec<str> = []
+        for ti in 0..non_stop_terms.len() {
+            let (term, is_proj, _) = non_stop_terms[ti]
+            let matched_p = false
+            for pi in 0..p_segs.len() {
+                if p_segs[pi] == term { matched_p = true; break }
+            }
+            if matched_p {
+                p_bonus += if is_proj { 20i32 } else { 160i32 }
+                if !is_proj { p_matched.push(term.clone()) }
+            }
+        }
+        if p_bonus > 0i32 {
+            let prev = scores.lookup(ni) ?? 0i32
+            if !scores.contains(ni) { cand_order.push(ni) }
+            scores.insert(ni, prev + p_bonus)
+            if !p_matched.is_empty() {
+                if matched_terms_per_node.lookup(ni) is .Some(ms) {
+                    for pi in 0..p_matched.len() { ms.insert(p_matched[pi].clone()) }
+                    matched_terms_per_node.insert(ni, ms)
+                } else {
+                    let ms: Set<str> = Set.new()
+                    for pi in 0..p_matched.len() { ms.insert(p_matched[pi].clone()) }
+                    matched_terms_per_node.insert(ni, ms)
+                }
+            }
+        }
+    }
+
+    if cand_order.is_empty() {
+        let fb = search_symbols_qualified(g, q_trim, "", 8u64)
+        return (fb, true)
+    }
+
+    // Finalize scores with corroboration bonus (multi-term corroborated identifiers strictly outrank 1-word matches)
+    let scored: Vec<(i32, u64, u64)> = Vec.with_capacity<(i32, u64, u64)>(cand_order.len())
+    for ci in 0..cand_order.len() {
+        let idx = cand_order[ci]
+        let nd = g.data.nodes[idx]
+        let base_sc = scores.lookup(idx) ?? 0i32
+        let mcnt = match matched_terms_per_node.lookup(idx) {
+            .Some(ms) => ms.len()
+            .None => 0u64
+        }
+        let corrob_bonus: i32 = if mcnt >= 2u64 { (mcnt.to_i32() - 1i32) * 300i32 } else { 0i32 }
+        let exp_b: i32 = if nd.is_exported { 30i32 } else { 0i32 }
+        let test_p: i32 = if is_test_path(nd.file_path) { -80i32 } else { 0i32 }
+        let fn_b: i32 = if nd.kind == "function" || nd.kind == "method" || nd.kind == "class" { 40i32 } else { 0i32 }
+        let tot = base_sc + corrob_bonus + exp_b + test_p + fn_b
+        scored.push((tot, mcnt, idx))
+    }
+    scored.sort_by { a, b =>
+        match b.0.cmp(a.0) {
+            .Equal => b.1.cmp(a.1)
+            other => other
+        }
+    }
+
+    let take_n = if scored.len() > 8u64 { 8u64 } else { scored.len() }
+    let hits: Vec<SearchHit> = Vec.with_capacity<SearchHit>(take_n)
+    for ti in 0..take_n {
+        let (sc, _, idx) = scored[ti]
+        let nd = g.data.nodes[idx]
+        hits.push(SearchHit {
+            id: nd.id.clone(), kind: nd.kind.clone(), name: nd.name.clone(),
+            qualified_name: nd.qualified_name.clone(), file_path: nd.file_path.clone(),
+            start_line: nd.start_line, end_line: nd.end_line, signature: nd.signature.clone(),
+            score: sc,
+        })
+    }
+
+    // Low-confidence check: multi-word query where top hit matched <= 1 non-stopword term
+    // AND did NOT match a distinctive compound identifier (e.g. `"flat object thing"` -> only `FLAT`)
+    let top_idx = scored[0].2
+    let top_mcnt = scored[0].1
+    let top_dist = distinctive_hit.contains(top_idx)
+    let low_conf = !top_dist && top_mcnt <= 1u64 && non_stop_terms.len() >= 2u64
+    (hits, low_conf)
+}
+
 /// Builds a token/character-budgeted task context markdown packet:
 /// NL tokenization -> multi-seed scoring -> multi-entry BFS with budget split ->
 /// Call paths -> `#527`/`#383`-guarded truncated code blocks -> Related Symbols -> ASCII tree.
@@ -506,28 +956,12 @@ pub fn build_task_context(
     max_code_block_size: u64,
 ) -> str needs { std.sys.Fs } {
     let lim_nodes = if max_nodes > 0u64 { max_nodes } else { CONTEXT_DEFAULT_MAX_NODES }
-    let lim_blocks = if max_code_blocks > 0u64 { max_code_blocks } else { CONTEXT_DEFAULT_MAX_CODE_BLOCKS }
+    let lim_blocks = max_code_blocks
     let lim_chars = if max_code_block_size > 0u64 { max_code_block_size } else { CONTEXT_DEFAULT_MAX_CODE_BLOCK_SIZE }
 
-    let seeds = search_symbols_qualified(g, task_query, "", 8u64)
-    if seeds.is_empty() && task_query.contains(" ") {
-        let seen_s: Set<str> = Set.new()
-        let toks = task_query.split(" ")
-        for ti in 0..toks.len() {
-            let tok = toks[ti].trim()
-            if tok.len() < 2u64 { continue }
-            let sub = search_symbols_qualified(g, tok, "", 4u64)
-            for si in 0..sub.len() {
-                if !seen_s.contains(sub[si].id) {
-                    seen_s.insert(sub[si].id.clone())
-                    seeds.push(sub[si].clone())
-                }
-            }
-            if seeds.len() >= 8u64 { break }
-        }
-    }
+    let (seeds, low_conf) = rank_context_seeds(g, task_query)
     if seeds.is_empty() {
-        return "$LOW_CONFIDENCE_MARKER\nNo symbols matched task \"$task_query\"."
+        return "$LOW_CONFIDENCE_MARKER\nNo symbols matched task \"$task_query\".\nTry `spannercg_explore` with concrete symbol names, file paths, or domain terms."
     }
 
     // Re-sort generated files last so primary implementation code dominates context budget
@@ -541,12 +975,22 @@ pub fn build_task_context(
     for i in 0..gen_seeds.len() { ordered_seeds.push(gen_seeds[i].clone()) }
 
     let out = std.bytes.Bytes.with_capacity(8192u64)
-    let low_conf = ordered_seeds[0].score < 350i32
     if low_conf {
         out.push_str("$LOW_CONFIDENCE_MARKER\n")
+        out.push_str("> Low-confidence match: query matched only generic terms. Use `spannercg_explore` with specific symbol names or paths.\n\n")
     }
-    out.push_str("# Context: $task_query\n")
+    out.push_str("## Code Context\n")
+    out.push_str("**Query:** $task_query\n")
     out.push_str("Summary: ${ordered_seeds.len()} seed symbol(s) · budget ${lim_nodes} nodes / ${lim_blocks} code blocks\n\n")
+    out.push_str("### Entry Points\n")
+    for ei in 0..ordered_seeds.len() {
+        let es = ordered_seeds[ei]
+        out.push_str("- `${es.name}` (${es.kind}, ${es.file_path}:${es.start_line})\n")
+    }
+    out.push_byte('\n')
+    if lim_blocks > 0u64 {
+        out.push_str("### Code\n\n")
+    }
 
     // Multi-entry BFS budget split + call-path synthesis
     let related_by_file: Map<str, Vec<str>> = Map.new()
@@ -586,7 +1030,9 @@ pub fn build_task_context(
             }
             tree_lines.push("  -> ${callees[ci].name} [${callees[ci].edge_kind}]")
         }
-        if code_blocks_emitted < lim_blocks && !is_config_leaf_node(nd.kind, nd.language) {
+        let is_cfg_secret = is_config_leaf_node(nd.kind, nd.language)
+            || is_config_leaf_node("constant", detect_language(nd.file_path))
+        if code_blocks_emitted < lim_blocks && !is_cfg_secret {
             if validate_path_within_root(g.data.root, nd.file_path, false) is .Some(real_p) {
                 let raw = (read_text_opt(real_p) ?? "")
                 if !raw.is_empty() {
@@ -637,4 +1083,24 @@ pub fn build_task_context(
         out.push_str("```\n")
     }
     (bytes_into_str_opt(move out) ?? "")
+}
+
+@derive(std.Json)
+pub struct TaskContextJson {
+    pub query: str
+    pub entry_points: Vec<SearchHit>
+    pub markdown: str
+}
+
+/// JSON-formatted `build_context` payload (upstream `context.test.ts` `format: 'json'` parity).
+pub fn build_task_context_json(
+    g: IndexedGraph,
+    task_query: str,
+    max_nodes: u64,
+    max_code_blocks: u64,
+    max_code_block_size: u64,
+) -> str needs { std.sys.Fs } {
+    let seeds = search_symbols_qualified(g, task_query, "", 8u64)
+    let md = build_task_context(g, task_query, max_nodes, max_code_blocks, max_code_block_size)
+    std.json.encode(TaskContextJson { query: task_query.clone(), entry_points: seeds, markdown: md })
 }

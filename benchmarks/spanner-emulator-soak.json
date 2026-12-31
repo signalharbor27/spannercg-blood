@@ -1,66 +1,66 @@
 {
-  "emulator_port": 45045,
+  "emulator_port": 23821,
   "phases": {
     "init_and_preflight": {
-      "init_ms": 9.25,
-      "reinit_ms": 4.44,
-      "preflight_ms": 3.81,
-      "preflight": "Spanner preflight OK (emulator 127.0.0.1:45045 projects/local-project/instances/local-instance/databases/codegraph)"
+      "init_ms": 8.27,
+      "reinit_ms": 5.15,
+      "preflight_ms": 4.29,
+      "preflight": "Spanner preflight OK (omni 127.0.0.1:23821 projects/omni-local/instances/omni-instance/databases/codegraph)"
     },
     "polyglot_14_roundtrip": {
       "files": 14,
-      "nodes": 75,
-      "edges": 75,
-      "push_ms": 10.89,
-      "hydrate_ms": 12.01,
+      "nodes": 74,
+      "edges": 76,
+      "push_ms": 10.17,
+      "hydrate_ms": 9.37,
       "push_rpcs": 2,
       "committed_groups": 3,
       "exact_sqlite_parity": true
     },
     "scale_corpus_soak": {
       "corpus": "spannercg-orig-clean",
-      "files": 516,
-      "nodes": 13248,
-      "edges": 48951,
-      "index_ms": 193.51,
-      "push_ms": 3173.64,
-      "push_rpcs": 10,
-      "committed_groups": 152,
-      "hydrate_ms": 491.94,
+      "files": 554,
+      "nodes": 13667,
+      "edges": 53642,
+      "index_ms": 689.65,
+      "push_ms": 3407.03,
+      "push_rpcs": 11,
+      "committed_groups": 159,
+      "hydrate_ms": 530.16,
       "exact_sqlite_parity": true,
-      "hydrated_callers_verified": 15
+      "hydrated_callers_verified": 6
     },
     "live_single_file_push_delta": {
       "file": "src/db/spanner-store.ts",
       "lines_inserted": 28,
-      "shifted_symbols_verified": 299,
+      "shifted_symbols_verified": 268,
       "mutation_groups": 1,
       "decoupled_row_mutations": 2,
-      "legacy_total_mutations": 10774,
+      "legacy_total_mutations": 11078,
       "nodes_mutated": 0,
       "edges_mutated": 0,
-      "incoming_edges_spared": 782,
-      "span_blob_bytes": 14418,
+      "incoming_edges_spared": 802,
+      "span_blob_bytes": 12930,
       "rpcs": 1,
-      "local_diff_ms": 21,
+      "local_diff_ms": 30,
       "rpc_ms": 1,
-      "cli_wall_ms": 27.22,
+      "cli_wall_ms": 37.39,
       "exact_shifted_line_parity": true
     },
     "multi_repo_and_drop_cascade": {
       "repos_pushed": 5,
       "shards_used": 3,
       "repush_symbol_verified": true,
-      "drop_ms": 7.81,
+      "drop_ms": 4.61,
       "dropped_repo_after_hydrate": {
         "repo_id": "soak-repo-0",
         "shard_id": 0,
-        "db_path": "/srv/data/tmp/ubuntu/scg_spanner_soak__wey216i/h0_post/.spannercg-blood/graph.bcg",
+        "db_path": "/srv/data/tmp/ubuntu/scg_spanner_soak_8jeyni78/h0_post/.spannercg-blood/graph.bcg",
         "files": 0,
         "file_spans": 0,
         "nodes": 0,
         "edges": 0,
-        "hydrate_ms": 214
+        "hydrate_ms": 229
       },
       "same_shard_sibling_intact": true,
       "cross_shard_sibling_intact": true

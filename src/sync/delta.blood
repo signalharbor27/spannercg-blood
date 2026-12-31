@@ -327,6 +327,387 @@ priv fn resolve_delta_edges_for_changed(
     (out_edges, per_delta_edge_counts)
 }
 
+/// Case-insensitive hash of `owner` in `file.java::Owner.method` (0 if no owner).
+@inline @overflow(wrap)
+priv fn owner_lower_hash_from_qname(qn: str) -> u64 {
+    let b: [u8] = qn
+    let n = b.len()
+    let sep: u64 = 0u64
+    let i = n
+    while i >= 2u64 {
+        i -= 1u64
+        if b[i] == ':' && b[i - 1u64] == ':' { sep = i + 1u64; break }
+    }
+    let k = n
+    while k > sep {
+        k -= 1u64
+        if b[k] == '.' {
+            if k > sep { return fnv1a_lower_str(qn[sep..k]) }
+            return 0u64
+        }
+    }
+    0u64
+}
+
+/// Fast zero-alloc raw-byte scan of a `.bcg` snapshot's `EXT6`/`EXT5` trailer to check
+/// whether any unresolved reference is still in `"pending"` status (#1187).
+priv fn bcg_has_pending_unresolved_refs(bcg_path: str) -> bool needs { std.sys.Fs } {
+    let mapped = match open_mmap_ro(bcg_path) {
+        .Ok(m) => move m
+        .Err(_) => return false
+    }
+    let d = mapped.view_of()
+    let h = match parse_bcg_header(d) {
+        .Ok(hdr) => hdr
+        .Err(_) => { close_mmap_ro(move mapped); return false }
+    }
+    let has_pend = false
+    let px = h.off_scip
+    if px + 16u64 <= d.len() {
+        let _root = read_len_str(d, mut px)
+        let _sh = read_len_str(d, mut px)
+        let n_defs = read_u32_le(d, mut px).to_u64()
+        if n_defs <= (d.len() - px) / 16u64 {
+            for _ in 0..n_defs {
+                let _a = read_len_str(d, mut px)
+                let _b = read_len_str(d, mut px)
+                let _c = read_len_str(d, mut px)
+                let _d = read_len_str(d, mut px)
+            }
+            let n_ext = read_u32_le(d, mut px).to_u64()
+            if n_ext <= (d.len() - px) / 24u64 {
+                for _ in 0..n_ext {
+                    let _a = read_len_str(d, mut px)
+                    let _b = read_len_str(d, mut px)
+                    let _c = read_len_str(d, mut px)
+                    let _d = read_len_str(d, mut px)
+                    let _e = read_u32_le(d, mut px)
+                    let _f = read_u32_le(d, mut px)
+                }
+                if px + 20u64 <= d.len() && d[px] == 'E' && d[px + 1u64] == 'X' && d[px + 2u64] == 'T' && d[px + 3u64] == '6' {
+                    px += 4u64
+                    let _ev = read_u32_le(d, mut px)
+                    let _sv = read_u32_le(d, mut px)
+                    let _uc = read_u32_le(d, mut px)
+                    let n_ur = read_u32_le(d, mut px).to_u64()
+                    if n_ur <= (d.len() - px) / 14u64 {
+                        for _ in 0..n_ur {
+                            if px + 14u64 > d.len() { break }
+                            px += 4u64
+                            let rnm_len = peek_u16_le(d, px).to_u64()
+                            px += 2u64
+                            if rnm_len + 8u64 > d.len() - px { break }
+                            px += rnm_len + 7u64
+                            let st_b = d[px]
+                            px += 1u64
+                            if st_b == 1u8 { has_pend = true; break }
+                        }
+                    }
+                } else if px + 20u64 <= d.len() && d[px] == 'E' && d[px + 1u64] == 'X' && d[px + 2u64] == 'T' && d[px + 3u64] == '5' {
+                    px += 4u64
+                    let _ev = read_u32_le(d, mut px)
+                    let _sv = read_u32_le(d, mut px)
+                    let _uc = read_u32_le(d, mut px)
+                    let n_ur = read_u32_le(d, mut px).to_u64()
+                    if n_ur <= (d.len() - px) / 12u64 {
+                        for _ in 0..n_ur {
+                            let _a = read_len_str(d, mut px)
+                            let _b = read_len_str(d, mut px)
+                            let _c = read_len_str(d, mut px)
+                            let _d = read_len_str(d, mut px)
+                            if px + 7u64 > d.len() { break }
+                            px += 7u64
+                            let ust = read_len_str(d, mut px)
+                            if ust == "pending" { has_pend = true; break }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    close_mmap_ro(move mapped)
+    has_pend
+}
+
+/// Resolves a single `"pending"` unresolved ref against the persisted graph's symbols,
+/// existing import edges, directory structure, and owner qualifiers.
+priv fn resolve_pending_ref_in_graph(
+    nodes: Vec<GraphNode>,
+    by_name_slot: Map<str, u32>,
+    by_name_vecs: Vec<Vec<u32>>,
+    imp_slot: Map<str, u32>,
+    imp_sets: Vec<Set<str>>,
+    file_dir: Map<str, str>,
+    src_idx: u32,
+    ur: PersistedUnresolvedRef,
+) -> u32 {
+    if src_idx.to_u64() >= nodes.len() { return std.u32.MAX }
+    let caller_nd = nodes[src_idx.to_u64()]
+    let caller_fp = caller_nd.file_path
+    let lang = caller_nd.language
+    let rb: [u8] = ur.reference_name
+    if is_builtin_bytes(lang, rb, 0u64, rb.len()) { return std.u32.MAX }
+    let (q_lo, q_hi, nm_lo, nm_hi) = split_qualifier_bytes(rb)
+    let has_qual = q_hi > q_lo
+    if !has_qual && is_builtin_bytes(lang, rb, nm_lo, nm_hi) { return std.u32.MAX }
+    let tail = if !ur.name_tail.is_empty() { ur.name_tail } else { reference_name_tail(ur.reference_name) }
+    if tail.is_empty() { return std.u32.MAX }
+    let .Some(sl) = by_name_slot.lookup(tail) else { return std.u32.MAX }
+    let cands = by_name_vecs[sl.to_u64()]
+    if cands.is_empty() { return std.u32.MAX }
+
+    let has_imps = imp_slot.lookup(caller_fp) is .Some(_)
+    let imp_i: u64 = match imp_slot.lookup(caller_fp) {
+        .Some(v) => v.to_u64()
+        .None => 0u64
+    }
+    let caller_dir = file_dir.lookup(caller_fp) ?? ""
+
+    // 1. Qualified owner match (exact or case-insensitive, e.g. `memberDescriptionSupport.getSuperVipName` -> `MemberDescriptionSupport`)
+    if has_qual {
+        let qual_s = std.text.from_utf8_lossy(rb[q_lo..q_hi])
+        let qh_exact = fnv1a_str(qual_s)
+        let qh_lower = fnv1a_lower_str(qual_s)
+        let best_imp: u32 = std.u32.MAX
+        let best_glob: u32 = std.u32.MAX
+        for ci in 0..cands.len() {
+            let cid = cands[ci]
+            if cid == src_idx { continue }
+            let nd = nodes[cid.to_u64()]
+            let oh = owner_hash_from_qname(nd.qualified_name)
+            let olh = owner_lower_hash_from_qname(nd.qualified_name)
+            if (oh != 0u64 && oh == qh_exact) || (olh != 0u64 && olh == qh_lower) {
+                if nd.file_path == caller_fp { return cid }
+                if has_imps && imp_sets[imp_i].contains(nd.file_path) && best_imp == std.u32.MAX {
+                    best_imp = cid
+                }
+                if !is_test_path(nd.file_path) && best_glob == std.u32.MAX {
+                    best_glob = cid
+                }
+            }
+        }
+        if best_imp != std.u32.MAX { return best_imp }
+        if best_glob != std.u32.MAX { return best_glob }
+    }
+
+    // 2. Same-file candidate
+    for ci in 0..cands.len() {
+        let cid = cands[ci]
+        if cid != src_idx && nodes[cid.to_u64()].file_path == caller_fp { return cid }
+    }
+
+    // 3. Imported-file candidate
+    if has_imps {
+        for ci in 0..cands.len() {
+            let cid = cands[ci]
+            if cid != src_idx && imp_sets[imp_i].contains(nodes[cid.to_u64()].file_path) { return cid }
+        }
+    }
+
+    // 4. Same-directory candidate (deterministic smallest path)
+    let best_dir: u32 = std.u32.MAX
+    let best_dir_fp = ""
+    for ci in 0..cands.len() {
+        let cid = cands[ci]
+        if cid == src_idx { continue }
+        let fp = nodes[cid.to_u64()].file_path
+        if (file_dir.lookup(fp) ?? "") == caller_dir {
+            if best_dir == std.u32.MAX || fp < best_dir_fp {
+                best_dir = cid
+                best_dir_fp = fp.clone()
+            }
+        }
+    }
+    if best_dir != std.u32.MAX { return best_dir }
+
+    // 5. Unique non-test exported candidate
+    let exp_id: u32 = std.u32.MAX
+    let exp_cnt: u32 = 0u32
+    let nt_id: u32 = std.u32.MAX
+    let nt_cnt: u32 = 0u32
+    for ci in 0..cands.len() {
+        let cid = cands[ci]
+        if cid == src_idx { continue }
+        let nd = nodes[cid.to_u64()]
+        if is_test_path(nd.file_path) { continue }
+        nt_id = cid
+        nt_cnt += 1u32
+        if nd.is_exported {
+            exp_id = cid
+            exp_cnt += 1u32
+        }
+    }
+    if exp_cnt == 1u32 { return exp_id }
+    if nt_cnt == 1u32 { return nt_id }
+    std.u32.MAX
+}
+
+/// Heals interrupted resolution runs (#1187) when 0 files changed on disk but `"pending"`
+/// `unresolved_refs` remain: sweeps EVERY pending row (never stopping at an unresolvable
+/// prefix), emits resolved edges, and retires permanently unresolvable rows to `"failed"`
+/// so repeat syncs are strictly idempotent.
+priv fn sweep_pending_unresolved_refs(
+    root: str,
+    bcg_path: str,
+    db_path: str,
+    write_sqlite: bool,
+    t_start: u64,
+    t_walk: u64,
+) -> Result<SyncStats, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let old_g = match load_binary_graph_par_opt(bcg_path, true) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    let nn = old_g.nodes.len()
+    let by_name_slot: Map<str, u32> = Map.with_capacity<str, u32>(nn + 16u64)
+    let by_name_vecs: Vec<Vec<u32>> = []
+    let id_to_idx: Map<str, u32> = Map.with_capacity<str, u32>(nn + 16u64)
+    for ni in 0..nn {
+        let nd = old_g.nodes[ni]
+        let ni32 = ni.to_u32()
+        id_to_idx.insert(nd.id.clone(), ni32)
+        if nd.kind == "file" || nd.kind == "import" || nd.name.is_empty() { continue }
+        if by_name_slot.lookup(nd.name) is .Some(sl) {
+            by_name_vecs[sl.to_u64()].push(ni32)
+        } else {
+            by_name_slot.insert(nd.name.clone(), by_name_vecs.len().to_u32())
+            by_name_vecs.push([ni32])
+        }
+    }
+
+    let file_dir: Map<str, str> = Map.with_capacity<str, str>(old_g.files.len() + 16u64)
+    for fi in 0..old_g.files.len() {
+        let fp = old_g.files[fi].path
+        let sl = try { fp.rfind("/")? } catch { std.NotFound => 0u64 }
+        let dr = if sl > 0u64 { fp[0..sl].clone() } else { "" }
+        file_dir.insert(fp.clone(), dr)
+    }
+
+    let imp_slot: Map<str, u32> = Map.new()
+    let imp_sets: Vec<Set<str>> = []
+    let seen_edges: Set<(u64, u64)> = Set.with_capacity<(u64, u64)>(old_g.edges.len() + 64u64)
+    for ei in 0..old_g.edges.len() {
+        let e = old_g.edges[ei]
+        seen_edges.insert(compact_edge_exact_key(e))
+        if e.kind_code == 2u8 && e.src_idx.to_u64() < nn && e.dst_idx.to_u64() < nn {
+            let sfp = old_g.nodes[e.src_idx.to_u64()].file_path
+            let dfp = old_g.nodes[e.dst_idx.to_u64()].file_path
+            if imp_slot.lookup(sfp) is .Some(isl) {
+                imp_sets[isl.to_u64()].insert(dfp.clone())
+            } else {
+                let s: Set<str> = Set.new()
+                s.insert(dfp.clone())
+                imp_slot.insert(sfp.clone(), imp_sets.len().to_u32())
+                imp_sets.push(s)
+            }
+        }
+    }
+
+    let new_edges = old_g.edges
+    let heur_edges_cnt = old_g.heuristic_edges
+    let next_unres: Vec<PersistedUnresolvedRef> = Vec.with_capacity<PersistedUnresolvedRef>(old_g.unresolved_refs.len())
+    let healed_edges: u32 = 0u32
+    let old_ur_owned = move old_g.unresolved_refs
+    for ur in move old_ur_owned {
+        if ur.status != "pending" {
+            next_unres.push(move ur)
+            continue
+        }
+        let src_idx: u32 = if ur.from_node_idx.to_u64() < nn {
+            ur.from_node_idx
+        } else {
+            id_to_idx.lookup(ur.from_node_id) ?? std.u32.MAX
+        }
+        let dst_idx = if src_idx != std.u32.MAX {
+            resolve_pending_ref_in_graph(old_g.nodes, by_name_slot, by_name_vecs, imp_slot, imp_sets, file_dir, src_idx, ur)
+        } else {
+            std.u32.MAX
+        }
+        if dst_idx != std.u32.MAX && dst_idx != src_idx {
+            let ce = CompactEdge {
+                src_idx,
+                dst_idx,
+                line: ur.line.to_i32(),
+                col: ur.col,
+                kind_code: ur.reference_kind,
+                prov_code: 2u8,
+            }
+            let ek = compact_edge_exact_key(ce)
+            if !seen_edges.contains(ek) {
+                seen_edges.insert(ek)
+                new_edges.push(ce)
+                heur_edges_cnt += 1u32
+                healed_edges += 1u32
+            }
+        } else {
+            ur.status = "failed"
+            next_unres.push(move ur)
+        }
+    }
+
+    let t_splice = std.perf.now_ns()
+    let updated = CodeGraphData {
+        root: root.clone(),
+        files: old_g.files,
+        nodes: old_g.nodes,
+        edges: new_edges,
+        unresolved_count: next_unres.len().to_u32(),
+        segments: old_g.segments,
+        scip_defs: old_g.scip_defs,
+        scip_ext_refs: old_g.scip_ext_refs,
+        scip_covered_files: old_g.scip_covered_files,
+        scip_edges: old_g.scip_edges,
+        heuristic_edges: heur_edges_cnt,
+        scip_corpus_hash: old_g.scip_corpus_hash,
+        unresolved_refs: next_unres,
+        extraction_version: EXTRACTION_VERSION,
+        schema_version: SCHEMA_VERSION,
+    }
+    let nf_out = updated.files.len().to_u32()
+    let nn_out = updated.nodes.len().to_u32()
+    let ne_out = updated.edges.len().to_u32()
+
+    if write_sqlite {
+        let store_res: Vec<Result<(), str>> = std.tasks.par_map([0u8, 1u8]) { sid =>
+            if sid == 0u8 {
+                match save_binary_graph(bcg_path, updated) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+            } else {
+                match save_bsqlite_graph(db_path, updated) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+            }
+        }
+        for sr in move store_res {
+            if sr is .Err(e) { return .Err(e) }
+        }
+    } else {
+        match save_binary_graph(bcg_path, updated) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    let t_store = std.perf.now_ns()
+
+    .Ok(SyncStats {
+        mode: "orphan-sweep",
+        total_files: nf_out,
+        changed_files: 0u32,
+        added_files: 0u32,
+        deleted_files: 0u32,
+        unchanged_files: nf_out,
+        nodes_count: nn_out,
+        edges_count: ne_out,
+        mutations_emitted: healed_edges,
+        mutation_groups: if healed_edges > 0u32 { 1u32 } else { 0u32 },
+        rpc_chunks: if healed_edges > 0u32 { 1u32 } else { 0u32 },
+        cascaded_edge_deletes: 0u32,
+        naive_groups_saved: 0u32,
+        walk_ms: (t_walk - t_start) / 1_000_000u64,
+        extract_ms: 0u64,
+        splice_ms: (t_splice - t_walk) / 1_000_000u64,
+        store_ms: (t_store - t_splice) / 1_000_000u64,
+        total_ms: (t_store - t_start) / 1_000_000u64,
+    })
+}
+
 /// True Delta-Only Incremental Ingestion (`spannercg-blood sync`):
 /// 1. Parallel BLAKE3 diff against `mmap`'d `files` header (`load_binary_file_hashes`).
 /// 2. Re-extracts ONLY modified + added files (`extract_repo_parallel` on delta paths ONLY!).
@@ -342,6 +723,16 @@ pub fn run_sync_delta(
     let t_start = std.perf.now_ns()
     let bcg_path = "$root/.spannercg-blood/graph.bcg"
     let db_path = "$root/.spannercg-blood/graph.db"
+
+    // Validate all `--scip` inputs upfront before touching disk or advancing `scip_corpus_hash`!
+    let scip_blobs_validated: Vec<Vec<u8>> = if !scip_inputs.is_empty() {
+        match load_and_validate_scip_blobs(scip_inputs) {
+            .Ok(bs) => bs
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        []
+    }
 
     let (old_hdr, old_meta) = match load_binary_file_meta(bcg_path) {
         .Ok(hm) => hm
@@ -381,10 +772,17 @@ pub fn run_sync_delta(
     let cur_set: Set<str> = Set.with_capacity<str>(cur_paths.len() + 16u64)
     for i in 0..cur_paths.len() {
         let p = cur_paths[i]
-        let lg = detect_language(p)
-        if !is_indexable_language(lg) { continue }
-        let (role, _) = classify_file(p)
-        if role == FileRole.Fixture { continue }
+        let lg = if proj_cfg.extensions.is_empty() {
+            detect_language(p)
+        } else {
+            detect_language_with_overrides(p, proj_cfg.extensions)
+        }
+        if lg == "unknown" && p.ends_with(".twig") { lg = "twig" }
+        else if lg == "unknown" && p.ends_with(".json") && (p.starts_with("templates/") || p.contains("/templates/")) {
+            lg = "shopify-json"
+        }
+        let is_tracked_extra = lg == "yaml" || lg == "properties" || lg == "twig" || lg == "shopify-json"
+        if !is_indexable_language(lg) && !is_tracked_extra { continue }
         cur_set.insert(p.clone())
         indexable.push(p.clone())
     }
@@ -508,8 +906,11 @@ pub fn run_sync_delta(
     }
     let t_walk = std.perf.now_ns()
 
-    // Fast path: 0 changed, 0 added, 0 deleted (reuses `old_hdr` — ZERO reopen!)
+    // Fast path: 0 changed, 0 added, 0 deleted (still checks for #1187 orphaned pending refs!)
     if delta_paths.is_empty() && deleted_paths.is_empty() && scip_inputs.is_empty() {
+        if bcg_has_pending_unresolved_refs(bcg_path) {
+            return sweep_pending_unresolved_refs(root, bcg_path, db_path, write_sqlite, t_start, t_walk)
+        }
         let ms = (std.perf.now_ns() - t_start) / 1_000_000u64
         return .Ok(SyncStats {
             mode: "up-to-date",
@@ -557,14 +958,14 @@ pub fn run_sync_delta(
 
     // 2. TRUE DELTA EXTRACTION: extract ONLY modified + added files!
     let delta_extracted = if !delta_paths.is_empty() {
-        extract_repo_parallel(root, delta_paths)
+        extract_repo_with_ext_overrides(root, delta_paths, proj_cfg.extensions)
     } else { [] }
     let t_extract = std.perf.now_ns()
 
     // 2b. Zero-Decode Binary Splice Fast Path (when no SCIP/SQLite & small delta on `SCGB0004+EXT6`):
     //     Splices unchanged files' raw compact node bytes, sorted `sym_idx`, sorted `seg_idx`,
     //     CSR edges, and raw `EXT6` unresolved refs directly from `mmap` (~10× faster, ~5× less RSS!).
-    if scip_inputs.is_empty() && !write_sqlite && old_hdr.scip_covered_files == 0u32 && delta_total <= 256u64 {
+    if scip_inputs.is_empty() && !write_sqlite && proj_cfg.extensions.is_empty() && old_hdr.scip_covered_files == 0u32 && delta_total <= 256u64 {
         let go_prefix_fast = read_go_module_prefix(root)
         let fast_res = sync_binary_splice_zero_decode(
             root, bcg_path, mut delta_extracted, mut changed_set, deleted_set,
@@ -678,13 +1079,38 @@ pub fn run_sync_delta(
             }
         }
         if !rebind_paths.is_empty() {
-            let rb_ext = extract_repo_parallel(root, rebind_paths)
+            let rb_ext = extract_repo_with_ext_overrides(root, rebind_paths, proj_cfg.extensions)
             for rx in move rb_ext { delta_extracted.push(move rx) }
         }
     }
 
     let old_nn = old_g.nodes.len()
     let old_to_new: Vec<u32> = Vec.filled(old_nn, std.u32.MAX)
+
+    // Precompute exact old synthesized callback/dispatch bridge keys BEFORE moving `old_g.nodes`
+    // so stale `calls` (kind 1) and `overrides` (kind 10) bridges from dropped `implements`/`extends`
+    // are cleanly stripped during edge splicing while preserving all real user-written calls.
+    let old_has_hier = false
+    let old_synth_keys: Set<(u64, u64)> = Set.new()
+    if old_nn <= 25000u64 {
+        for ei in 0..old_g.edges.len() {
+            let kc = old_g.edges[ei].kind_code
+            if kc == 4u8 || kc == 5u8 || kc == 10u8 { old_has_hier = true; break }
+        }
+        if old_has_hier {
+            let old_hier_input: Vec<CompactEdge> = Vec.with_capacity<CompactEdge>(old_g.edges.len())
+            for ei in 0..old_g.edges.len() {
+                let e = old_g.edges[ei]
+                if e.kind_code == 0u8 || e.kind_code == 4u8 || e.kind_code == 5u8 {
+                    old_hier_input.push(e)
+                }
+            }
+            let old_synth = synthesize_graph_callback_edges(old_g.nodes, old_hier_input)
+            for si in 0..old_synth.len() {
+                old_synth_keys.insert(compact_edge_exact_key(old_synth[si]))
+            }
+        }
+    }
 
     // Count outgoing edges per old file for `ON DELETE CASCADE` accounting ONLY when files were deleted!
     let old_file_out_edges: Vec<u32> = Vec.filled(old_g.files.len(), 0u32)
@@ -755,15 +1181,23 @@ pub fn run_sync_delta(
     let changed_node_counts: Vec<u32> = Vec.with_capacity<u32>(delta_extracted.len())
     let changed_seg_counts: Vec<u32> = Vec.with_capacity<u32>(delta_extracted.len())
 
+    let max_delta_mt: u64 = 0u64
+    for di in 0..delta_extracted.len() {
+        if delta_extracted[di].file.mtime_ns > max_delta_mt { max_delta_mt = delta_extracted[di].file.mtime_ns }
+    }
+    let sync_indexed_at_ms = current_indexed_at_ms("$root/.spannercg-blood", max_delta_mt)
+
     for di in 0..delta_extracted.len() {
         let ex = delta_extracted[di]
         let base = new_nodes.len().to_u32()
         delta_file_base.push(base)
         let nc = ex.nodes.len().to_u32()
+        let mod_ms: i64 = if ex.file.mtime_ns > 0u64 { (ex.file.mtime_ns / 1_000_000u64).to_i64() } else { 0i64 }
         new_files.push(FileRecord {
             path: ex.file.path.clone(), content_hash: ex.file.content_hash.clone(),
             language: ex.file.language.clone(), size: ex.file.size,
             node_count: nc, scip_doc_hash: "", mtime_ns: ex.file.mtime_ns,
+            modified_at: mod_ms, indexed_at: sync_indexed_at_ms,
         })
         changed_paths_vec.push(ex.file.path.clone())
         changed_node_counts.push(nc)
@@ -795,6 +1229,9 @@ pub fn run_sync_delta(
     let d_node_cut = delta_nodes_start.to_u32()
     for ei in 0..old_g.edges.len() {
         let e = old_g.edges[ei]
+        if old_has_hier && e.prov_code == 2u8 && old_synth_keys.contains(compact_edge_exact_key(e)) {
+            continue
+        }
         let s_old = e.src_idx.to_u64()
         let d_old = e.dst_idx.to_u64()
         if s_old >= old_nn || d_old >= old_nn { continue }
@@ -845,66 +1282,50 @@ pub fn run_sync_delta(
     let scip_cov_cnt_out: u32 = 0u32
     let scip_hash_out: str = old_g.scip_corpus_hash
 
-    if !scip_inputs.is_empty() {
-        let scip_files = collect_scip_paths(scip_inputs)
-        if scip_files.is_empty() {
-            return .Err("SCIP input invalid: no .scip files found")
+    if !scip_blobs_validated.is_empty() {
+        let file_ranges: Map<str, (u32, u32)> = Map.with_capacity<str, (u32, u32)>(new_files.len() + 16u64)
+        let r_cur: u32 = 0u32
+        for fi in 0..new_files.len() {
+            let nc = new_files[fi].node_count
+            file_ranges.insert(new_files[fi].path.clone(), (r_cur, r_cur + nc))
+            r_cur += nc
         }
-        let blobs: Vec<Vec<u8>> = []
-        for si in 0..scip_files.len() {
-            let blob = try { std.sys.Fs.read(scip_files[si])? } catch {
-                _ => return .Err("failed to read SCIP artifact: ${scip_files[si]}")
-            }
-            if blob.is_empty() {
-                return .Err("SCIP input invalid: empty 0-byte artifact ${scip_files[si]}")
-            }
-            blobs.push(blob)
+        let dummy_base: Vec<u32> = []
+        let (cov, dh, se, sd, sx, ch) = apply_scip_overlay_with_nodes(scip_blobs_validated, mut new_files, mut new_nodes, mut dummy_base, mut new_edges, mut file_ranges, true)
+        scip_cov_delta = cov
+        scip_defs_out = sd
+        scip_ext_out = sx
+        scip_cov_cnt_out = scip_cov_delta.len().to_u32()
+        scip_hash_out = ch
+        // Apply returned `scip_doc_hash` onto `new_files` so sync --scip matches fresh index --scip!
+        for fi in 0..new_files.len() {
+            new_files[fi].scip_doc_hash = dh.lookup(new_files[fi].path) ?? ""
         }
-        if !blobs.is_empty() {
-            let file_ranges: Map<str, (u32, u32)> = Map.with_capacity<str, (u32, u32)>(new_files.len() + 16u64)
-            let r_cur: u32 = 0u32
-            for fi in 0..new_files.len() {
-                let nc = new_files[fi].node_count
-                file_ranges.insert(new_files[fi].path.clone(), (r_cur, r_cur + nc))
-                r_cur += nc
+        let filtered: Vec<CompactEdge> = Vec.with_capacity<CompactEdge>(new_edges.len() + se.len())
+        seen_edges.clear()
+        scip_edges_cnt = 0u32
+        heur_edges_cnt = 0u32
+        for ei in 0..new_edges.len() {
+            let e = new_edges[ei]
+            if e.prov_code == 1u8 { continue }
+            if e.prov_code == 2u8 && scip_cov_delta.contains(new_nodes[e.src_idx.to_u64()].file_path) { continue }
+            let ek = compact_edge_exact_key(e)
+            if !seen_edges.contains(ek) {
+                seen_edges.insert(ek)
+                filtered.push(e)
+                if e.prov_code == 2u8 { heur_edges_cnt += 1u32 }
             }
-            let dummy_base: Vec<u32> = []
-            let (cov, dh, se, sd, sx, ch) = apply_scip_overlay_with_nodes(blobs, mut new_files, mut new_nodes, mut dummy_base, mut new_edges, mut file_ranges, true)
-            scip_cov_delta = cov
-            scip_defs_out = sd
-            scip_ext_out = sx
-            scip_cov_cnt_out = scip_cov_delta.len().to_u32()
-            scip_hash_out = ch
-            // Apply returned `scip_doc_hash` onto `new_files` so sync --scip matches fresh index --scip!
-            for fi in 0..new_files.len() {
-                new_files[fi].scip_doc_hash = dh.lookup(new_files[fi].path) ?? ""
-            }
-            let filtered: Vec<CompactEdge> = Vec.with_capacity<CompactEdge>(new_edges.len() + se.len())
-            seen_edges.clear()
-            scip_edges_cnt = 0u32
-            heur_edges_cnt = 0u32
-            for ei in 0..new_edges.len() {
-                let e = new_edges[ei]
-                if e.prov_code == 1u8 { continue }
-                if e.prov_code == 2u8 && scip_cov_delta.contains(new_nodes[e.src_idx.to_u64()].file_path) { continue }
-                let ek = compact_edge_exact_key(e)
-                if !seen_edges.contains(ek) {
-                    seen_edges.insert(ek)
-                    filtered.push(e)
-                    if e.prov_code == 2u8 { heur_edges_cnt += 1u32 }
-                }
-            }
-            for ei in 0..se.len() {
-                let e = se[ei]
-                let ek = compact_edge_exact_key(e)
-                if !seen_edges.contains(ek) {
-                    seen_edges.insert(ek)
-                    filtered.push(e)
-                    scip_edges_cnt += 1u32
-                }
-            }
-            new_edges = filtered
         }
+        for ei in 0..se.len() {
+            let e = se[ei]
+            let ek = compact_edge_exact_key(e)
+            if !seen_edges.contains(ek) {
+                seen_edges.insert(ek)
+                filtered.push(e)
+                scip_edges_cnt += 1u32
+            }
+        }
+        new_edges = filtered
     } else {
         // Without `--scip`, prune stale SCIP metadata for modified/deleted files AND invalidate stale `scip_corpus_hash`!
         let scip_pruned = false
@@ -1026,6 +1447,7 @@ pub fn run_sync_delta(
                 }
             }
             if !resolved_now {
+                if ur.status == "pending" { ur.status = "failed" }
                 next_unres_refs.push(move ur)
             }
         }
@@ -1053,6 +1475,58 @@ pub fn run_sync_delta(
                     })
                 }
             }
+        }
+    }
+
+    // Reconcile heuristic interface/supertype dispatch & override bridges (`sync-bridge-resynthesis`):
+    // matches `run_index` (`filter_synthesized_callback_edges(synthesize_graph_callback_edges(...))`)
+    // on add-impl, supertype line shift, and drop-`implements` while respecting SCIP-covered files
+    // and the `<= 25k` node budget.
+    let bridges_reconciled = old_has_hier
+    if scip_cov_cnt_out < new_files.len().to_u32() && new_nodes.len() <= 25000u64 {
+        let has_hier = old_has_hier
+        if !has_hier {
+            for ei in 0..new_edges.len() {
+                let kc = new_edges[ei].kind_code
+                if kc == 4u8 || kc == 5u8 || kc == 10u8 { has_hier = true; break }
+            }
+        }
+        if has_hier {
+            let eff_scip_cov: Set<str> = Set.new()
+            if scip_cov_cnt_out > 0u32 {
+                for fi in 0..new_files.len() {
+                    if !new_files[fi].scip_doc_hash.is_empty() { eff_scip_cov.insert(new_files[fi].path.clone()) }
+                }
+            }
+            let stripped: Vec<CompactEdge> = Vec.with_capacity<CompactEdge>(new_edges.len())
+            let stripped_seen: Set<(u64, u64)> = Set.with_capacity<(u64, u64)>(new_edges.len() + 64u64)
+            heur_edges_cnt = 0u32
+            for ei in 0..new_edges.len() {
+                let e = new_edges[ei]
+                if e.kind_code == 10u8 && e.prov_code == 2u8 { continue }
+                let ek = compact_edge_exact_key(e)
+                if !stripped_seen.contains(ek) {
+                    stripped_seen.insert(ek)
+                    stripped.push(e)
+                    if e.prov_code == 2u8 { heur_edges_cnt += 1u32 }
+                }
+            }
+            let synth_edges = filter_synthesized_callback_edges(
+                synthesize_graph_callback_edges(new_nodes, stripped),
+                new_nodes,
+                eff_scip_cov,
+            )
+            for sei in 0..synth_edges.len() {
+                let se = synth_edges[sei]
+                let ek = compact_edge_exact_key(se)
+                if !stripped_seen.contains(ek) {
+                    stripped_seen.insert(ek)
+                    stripped.push(se)
+                    heur_edges_cnt += 1u32
+                }
+            }
+            new_edges = stripped
+            bridges_reconciled = true
         }
     }
 
@@ -1106,7 +1580,7 @@ pub fn run_sync_delta(
     let ne_out = updated.edges.len().to_u32()
 
     if write_sqlite {
-        let full_sql = !scip_inputs.is_empty()
+        let full_sql = !scip_inputs.is_empty() || bridges_reconciled
         let store_res: Vec<Result<(), str>> = std.tasks.par_map([0u8, 1u8]) { sid =>
             if sid == 0u8 {
                 match save_binary_graph(bcg_path, updated) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }

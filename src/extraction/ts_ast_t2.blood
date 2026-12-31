@@ -127,6 +127,7 @@ pub struct SwiftAstSyms {
     pub init_decl: u16
     pub cls_decl: u16
     pub cls_decl2: u16
+    pub cls_decl3: u16
     pub proto_decl: u16
     pub type_alias: u16
     pub type_alias2: u16
@@ -275,6 +276,7 @@ pub fn resolve_kotlin_syms(lang: tree_sitter.Language) -> KotlinAstSyms {
 pub fn resolve_swift_syms(lang: tree_sitter.Language) -> SwiftAstSyms {
     let fn1 = ts_sym(lang, b"function_declaration")
     let cl1 = ts_sym(lang, b"class_declaration")
+    let cl2 = ts_sym2(lang, b"class_declaration", cl1)
     let ta1 = ts_sym(lang, b"typealias_declaration")
     let pr1 = ts_sym(lang, b"property_declaration")
     let ce1 = ts_sym(lang, b"call_expression")
@@ -283,7 +285,8 @@ pub fn resolve_swift_syms(lang: tree_sitter.Language) -> SwiftAstSyms {
         fn_decl2: ts_sym2(lang, b"function_declaration", fn1),
         init_decl: ts_sym(lang, b"init_declaration"),
         cls_decl: cl1,
-        cls_decl2: ts_sym2(lang, b"class_declaration", cl1),
+        cls_decl2: cl2,
+        cls_decl3: ts_sym2(lang, b"class_declaration", cl2),
         proto_decl: ts_sym(lang, b"protocol_declaration"),
         type_alias: ta1,
         type_alias2: ts_sym2(lang, b"typealias_declaration", ta1),
@@ -466,6 +469,12 @@ pub fn ts_augment_cpp(
         let nd = flat[i]
         let sym = nd.sym
         if sym == s.cls_spec || sym == s.cls_spec2 || sym == s.struct_spec || sym == s.enum_spec || sym == s.ns_def {
+            // Skip C++ forward declarations (`class ForwardOnly;`) that have no body `{...}`!
+            let sb_c = nd.start_byte.to_u64()
+            let eb_c = nd.end_byte.to_u64()
+            if sym != s.ns_def && eb_c > sb_c && eb_c <= src.len() && !b_contains(src, sb_c, eb_c, b"{") {
+                continue
+            }
             let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
             if nm_i != std.u32.MAX {
                 let k = if sym == s.cls_spec || sym == s.cls_spec2 { "class" }
@@ -492,7 +501,11 @@ pub fn ts_augment_cpp(
                     if ch.sym == s.qual_id || ch.sym == s.qual_id2 {
                         let sc_i = ast_find_direct_field(flat, dk, s.f_scope)
                         let nm_i = ast_find_direct_field(flat, dk, s.f_name)
-                        if sc_i != std.u32.MAX { owner = ast_text(src, flat[sc_i.to_u64()]) }
+                        if sc_i != std.u32.MAX {
+                            let raw_own = ast_text(src, flat[sc_i.to_u64()])
+                            let lt_p = try { raw_own.find("<")? } catch { std.NotFound => raw_own.len() }
+                            owner = if lt_p < raw_own.len() { raw_own[0..lt_p].trim().clone() } else { raw_own }
+                        }
                         if nm_i != std.u32.MAX { fn_nm = ast_text(src, flat[nm_i.to_u64()]) }
                         break
                     } else if ch.sym == s.field_id || ch.sym == s.ident {
@@ -531,7 +544,10 @@ pub fn ts_augment_csharp(
         {
             let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
             if nm_i != std.u32.MAX {
-                let k = if sym == s.cls_decl || sym == s.rec_decl { "class" }
+                let sb_r = nd.start_byte.to_u64()
+                let hd_r = if nd.end_byte.to_u64() > sb_r + 80u64 { sb_r + 80u64 } else { nd.end_byte.to_u64() }
+                let k = if sym == s.rec_decl && hd_r > sb_r && hd_r <= src.len() && b_contains(src, sb_r, hd_r, b"record struct") { "struct" }
+                    else if sym == s.cls_decl || sym == s.rec_decl { "class" }
                     else if sym == s.struct_decl { "struct" }
                     else if sym == s.iface_decl { "interface" }
                     else if sym == s.enum_decl { "enum" }
@@ -799,22 +815,51 @@ pub fn ts_augment_kotlin(
             let nm_i = ast_find_direct_sym(flat, i.to_u32(), s.simple_id)
             if nm_i != std.u32.MAX {
                 let nm = ast_text(src, flat[nm_i.to_u64()])
-                // Find enclosing class/object owner (Kotlin has FIELD_COUNT=0 so walk parents by sym)
+                // Find enclosing class/object owner (Kotlin has FIELD_COUNT=0 so walk parents by sym,
+                // traversing companion_object / class_body wrappers up to 16 hops)
                 let owner = ""
                 let cur = nd.parent
                 let hops: u32 = 0u32
-                while cur != 0u32 && cur != std.u32.MAX && hops < 6u32 {
+                while cur != 0u32 && cur != std.u32.MAX && hops < 16u32 {
                     let pn = flat[cur.to_u64()]
                     if pn.sym == s.cls_decl || pn.sym == s.obj_decl {
                         let on_i = ast_find_direct_sym(flat, cur, s.type_id)
                         if on_i == std.u32.MAX { on_i = ast_find_direct_sym(flat, cur, s.simple_id) }
-                        if on_i != std.u32.MAX { owner = ast_text(src, flat[on_i.to_u64()]) }
-                        break
+                        if on_i == std.u32.MAX {
+                            // Fallback: first type_identifier / simple_identifier inside class header before `{`
+                            let psb = pn.start_byte.to_u64()
+                            let peb = pn.end_byte.to_u64()
+                            let body_lb = if peb > psb && peb <= src.len() { std.bytes.find_byte(src, psb, peb, '{') } else { peb }
+                            let ck = cur + 1u32
+                            while ck < pn.end_idx {
+                                let cnd = flat[ck.to_u64()]
+                                if cnd.start_byte.to_u64() >= body_lb { break }
+                                if cnd.sym == s.type_id || cnd.sym == s.simple_id {
+                                    on_i = ck; break
+                                }
+                                ck += 1u32
+                            }
+                        }
+                        if on_i != std.u32.MAX {
+                            owner = ast_text(src, flat[on_i.to_u64()])
+                            if !owner.is_empty() { break }
+                        }
                     }
                     cur = pn.parent
                     hops += 1u32
                 }
-                let k = if owner.is_empty() { "function" } else { "method" }
+                let k = if !owner.is_empty() {
+                    "method"
+                } else {
+                    let ex_k = "function"
+                    let k_nl = mix_u64(fnv1a_str(nm), (nd.start_row + 1u32).to_u64())
+                    if by_nl.lookup(k_nl) is .Some(ei_k) {
+                        if ei_k.to_u64() < ex.nodes.len() && ex.nodes[ei_k.to_u64()].kind == "method" {
+                            ex_k = "method"
+                        }
+                    }
+                    ex_k
+                }
                 ast_upsert_node(mut ex, mut by_nl, k, nm, owner, nd, true, src)
             }
         } else if sym == s.prop_decl {
@@ -852,7 +897,7 @@ pub fn ts_augment_swift(
     for i in 1..nf {
         let nd = flat[i]
         let sym = nd.sym
-        if sym == s.cls_decl || sym == s.cls_decl2 {
+        if sym == s.cls_decl || sym == s.cls_decl2 || sym == s.cls_decl3 {
             let nm_i = ast_find_direct_field(flat, i.to_u32(), s.f_name)
             if nm_i == std.u32.MAX { nm_i = ast_find_direct_sym(flat, i.to_u32(), s.type_id) }
             if nm_i != std.u32.MAX {
@@ -895,8 +940,34 @@ pub fn ts_augment_swift(
                 if nm_i != std.u32.MAX { ast_text(src, flat[nm_i.to_u64()]) } else { "" }
             }
             if !nm.is_empty() {
-                let owner = ast_enclosing_owner_name(flat, src, i.to_u32(), s.cls_decl, s.cls_decl2, s.proto_decl, s.f_name)
-                let k = if owner.is_empty() { "function" } else { "method" }
+                let owner = ""
+                let cur = nd.parent
+                let hops: u32 = 0u32
+                while cur != 0u32 && cur != std.u32.MAX && hops < 10u32 {
+                    let pn = flat[cur.to_u64()]
+                    if pn.sym == s.cls_decl || pn.sym == s.cls_decl2 || pn.sym == s.cls_decl3 || pn.sym == s.proto_decl {
+                        let on_i = ast_find_direct_field(flat, cur, s.f_name)
+                        if on_i == std.u32.MAX { on_i = ast_find_direct_sym(flat, cur, s.type_id) }
+                        if on_i != std.u32.MAX {
+                            owner = ast_text(src, flat[on_i.to_u64()])
+                            if !owner.is_empty() { break }
+                        }
+                    }
+                    cur = pn.parent
+                    hops += 1u32
+                }
+                let k = if !owner.is_empty() {
+                    "method"
+                } else {
+                    let ex_k = "function"
+                    let k_nl = mix_u64(fnv1a_str(nm), (nd.start_row + 1u32).to_u64())
+                    if by_nl.lookup(k_nl) is .Some(ei_k) {
+                        if ei_k.to_u64() < ex.nodes.len() && ex.nodes[ei_k.to_u64()].kind == "method" {
+                            ex_k = "method"
+                        }
+                    }
+                    ex_k
+                }
                 ast_upsert_node(mut ex, mut by_nl, k, nm, owner, nd, true, src)
             }
         } else if sym == s.call_expr || sym == s.call_expr2 {
@@ -967,7 +1038,7 @@ test "ts_ast_t2: Pure-Blood Tree-Sitter zero-error CST + AST extraction for Pyth
             if nd.kind == "namespace" && nd.name == "core" { cpp_ns = true }
             if nd.kind == "class" && nd.name == "Engine" { cpp_cls = true }
             if nd.kind == "enum_member" && nd.name == "Fast" { cpp_em = true }
-            if nd.kind == "method" && nd.name == "run" && nd.qualified_name.contains("Engine.run") { cpp_meth = true }
+            if nd.kind == "method" && nd.name == "run" && (nd.qualified_name.contains("Engine::run") || nd.qualified_name.contains("Engine.run")) { cpp_meth = true }
         }
         assert cpp_ns && cpp_cls && cpp_em && cpp_meth
 

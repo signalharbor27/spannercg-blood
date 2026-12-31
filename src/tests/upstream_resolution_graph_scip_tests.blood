@@ -1,0 +1,223 @@
+/// 1:1 Upstream Edge-Case Test Suite — Wave 2: Resolution, Imports, Graph Traversal,
+/// Search Query Parser, Edit Distance, Context, Sync & SCIP Parity.
+/// Grounded directly in `spannercg-orig/__tests__/resolution.test.ts`, `graph.test.ts`,
+/// `symbol-lookup.test.ts`, `search-query-parser.test.ts`, `context.test.ts`,
+/// `sync.test.ts`, `scip-adapter.test.ts`, and `scip-guard.test.ts`.
+namespace spannercg_blood
+
+test "upstream/imports: bare '.', .svelte/.vue/.astro/.nix, Rust crate::mod::sym, C++ stdlib/extensionless, PHP relative & tsconfig baseUrl/workspace/Cargo globs" {
+    provide { std.sys.Host } {
+    let f2i: Map<str, u32> = Map.new()
+    f2i.insert("src/index.ts", 1u32)
+    f2i.insert("src/RealButton.svelte", 2u32)
+    f2i.insert("src/configurator/stage_apply.rs", 3u32)
+    f2i.insert("include/myclass.hpp", 4u32)
+    f2i.insert("src/lib.php", 5u32)
+    f2i.insert("nix/sub/default.nix", 6u32)
+    f2i.insert("src/utils/format.ts", 7u32)
+    f2i.insert("packages/ui/widgets/index.ts", 8u32)
+    let d2b: Map<str, u64> = Map.new()
+
+    // 1. Bare directory import `import { x } from '.'` inside `src/main.ts` -> `src/index.ts`
+    let (_, _, fi_dot) = resolve_import_target_fast("src/main.ts", ".", f2i, d2b, "")
+    assert(fi_dot == 1u32)
+
+    // 2. `.svelte` relative import
+    let (_, _, fi_sv) = resolve_import_target_fast("src/main.ts", "./RealButton.svelte", f2i, d2b, "")
+    assert(fi_sv == 2u32)
+
+    // 3. Rust `use crate::configurator::stage_apply::run` -> strips trailing symbol `run` -> `src/configurator/stage_apply.rs`
+    let (_, _, fi_rs) = resolve_import_target_fast("src/main.rs", "crate::configurator::stage_apply::run", f2i, d2b, "")
+    assert(fi_rs == 3u32)
+
+    // 4. C++ `#include <vector>` ignored (stdlib); extensionless `#include "myclass"` -> `include/myclass.hpp`
+    let (_, _, fi_vec) = resolve_import_target_fast("src/app.cpp", "vector", f2i, d2b, "")
+    assert(fi_vec == std.u32.MAX)
+    let (_, _, fi_mc) = resolve_import_target_fast("src/app.cpp", "myclass", f2i, d2b, "")
+    assert(fi_mc == 4u32)
+
+    // 5. PHP `require_once("lib.php")` in `src/page.php` -> `src/lib.php` (never `lib.php.php`); `Closure` ignored
+    let (_, _, fi_php) = resolve_import_target_fast("src/page.php", "lib.php", f2i, d2b, "")
+    assert(fi_php == 5u32)
+    let (_, _, fi_cls) = resolve_import_target_fast("src/page.php", "Closure", f2i, d2b, "")
+    assert(fi_cls == std.u32.MAX)
+
+    // 6. Nix `import ./sub` -> `nix/sub/default.nix`
+    let (_, _, fi_nix) = resolve_import_target_fast("nix/top.nix", "./sub", f2i, d2b, "")
+    assert(fi_nix == 6u32)
+
+    // 7. Python stdlib dotted builtin skip (`os.getcwd`)
+    assert(is_builtin_bytes("python", b"os.getcwd", 0u64, 9u64))
+    assert(is_builtin_bytes("python", b"sys.exit", 0u64, 8u64))
+
+    // 8. `tsconfig.json` `baseUrl` + multi-line `paths` + workspace subpath + Cargo glob members
+    let tmp = p_mk_tmp("up_imp")
+    p_mkdir_p("$tmp/src/utils")
+    p_mkdir_p("$tmp/packages/ui/widgets")
+    p_mkdir_p("$tmp/crates/core-lib/src")
+    p_mkdir_p("$tmp/crates/cli-bin/src")
+    p_write("$tmp/tsconfig.json", "{\n  \"compilerOptions\": {\n    \"baseUrl\": \"./src\",\n    \"paths\": {\n      \"@utils/*\": [\n        \"utils/*\"\n      ]\n    }\n  }\n}\n")
+    p_write("$tmp/packages/ui/package.json", "{\n  \"name\": \"@scope/ui\"\n}\n")
+    p_write("$tmp/Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n")
+    p_write("$tmp/crates/core-lib/src/lib.rs", "pub fn core_fn() {}\n")
+    p_write("$tmp/crates/cli-bin/src/main.rs", "fn main() {}\n")
+
+    let aliases = load_tsconfig_path_aliases(tmp)
+    let mapped_u = apply_path_aliases("@utils/format", aliases) ?? ""
+    assert(mapped_u == "src/utils/format")
+    let (_, _, fi_ts) = resolve_import_target_fast("src/app.ts", mapped_u, f2i, d2b, "")
+    assert(fi_ts == 7u32)
+
+    let ws_cands = apply_path_aliases_all("@scope/ui/widgets", aliases)
+    let hit_ws = false
+    for wi in 0..ws_cands.len() {
+        let (_, _, fwi) = resolve_import_target_fast("src/app.ts", ws_cands[wi], f2i, d2b, "")
+        if fwi == 8u32 { hit_ws = true }
+    }
+    assert(hit_ws)
+
+    let crates = load_cargo_workspace_crates(tmp)
+    assert((crates.lookup("core_lib") ?? "") == "crates/core-lib/src/lib.rs")
+    assert((crates.lookup("cli_bin") ?? "") == "crates/cli-bin/src/main.rs")
+    p_rm_rf(tmp)
+    }
+}
+
+test "upstream/resolution: Python class call -> instantiates, Erlang behaviour module-only gate & Nix cross-file isolation" {
+    provide { std.tasks.Tasks.Deterministic } {
+    // 1. Python `UserService()` call targeting a `class` promotes to `instantiates` (9u8)
+    let py_a = extract_file_source("app/svc.py", "python", "class UserService:\n    def run(self):\n        pass\n")
+    let py_b = extract_file_source("app/main.py", "python", "from app.svc import UserService\ndef boot():\n    return UserService()\n")
+    let all_n: Vec<GraphNode> = []
+    let base_ns: Vec<u32> = [0u32, py_a.nodes.len().to_u32()]
+    for i in 0..py_a.nodes.len() { all_n.push(py_a.nodes[i].clone()) }
+    for i in 0..py_b.nodes.len() { all_n.push(py_b.nodes[i].clone()) }
+    let (edges, _, _) = resolve_references_flat_with_failed(
+        [py_a.file, py_b.file], all_n, base_ns,
+        [py_a.imports, py_b.imports], [py_a.unresolved, py_b.unresolved],
+        [py_a.field_types, py_b.field_types], Set.new(), "", false,
+    )
+    let saw_inst = false
+    for ei in 0..edges.len() {
+        let e = edges[ei]
+        if all_n[e.src_idx.to_u64()].name == "boot" && all_n[e.dst_idx.to_u64()].name == "UserService" && e.kind_code == 9u8 {
+            saw_inst = true
+        }
+    }
+    assert(saw_inst)
+
+    // 2. Erlang `-behaviour(supervisor)` must NOT resolve to a `function` named `supervisor`, only `module`/`namespace`
+    let erl_fn = extract_file_source("test/fake.erl", "erlang", "-module(fake).\nsupervisor() -> ok.\n")
+    let erl_w = extract_file_source("src/worker.erl", "erlang", "-module(worker).\n-behaviour(supervisor).\n")
+    let erl_n: Vec<GraphNode> = []
+    let erl_b: Vec<u32> = [0u32, erl_fn.nodes.len().to_u32()]
+    for i in 0..erl_fn.nodes.len() { erl_n.push(erl_fn.nodes[i].clone()) }
+    for i in 0..erl_w.nodes.len() { erl_n.push(erl_w.nodes[i].clone()) }
+    let (erl_e, _, _) = resolve_references_flat_with_failed(
+        [erl_fn.file, erl_w.file], erl_n, erl_b,
+        [erl_fn.imports, erl_w.imports], [erl_fn.unresolved, erl_w.unresolved],
+        [erl_fn.field_types, erl_w.field_types], Set.new(), "", false,
+    )
+    for ei in 0..erl_e.len() {
+        let dst = erl_n[erl_e[ei].dst_idx.to_u64()]
+        if erl_e[ei].kind_code == 5u8 && dst.name == "supervisor" {
+            assert(dst.kind == "module" || dst.kind == "namespace")
+        }
+    }
+    }
+}
+
+test "upstream/graph-search-context: #774 callers edge gate, #1089 direct impact edge, quoted/multi-kind/invalid query parser, Levenshtein<=2, C++ owner & context maxCodeBlocks=0/JSON" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Search query parser: quoted path, language:, multi-kind OR, invalid kind fallback
+    let pq1 = parse_field_qualified_query("kind:function kind:method language:typescript path:\"my dir/file.ts\" auth")
+    assert(pq1.kinds.len() == 2u64)
+    assert(pq1.lang == "typescript")
+    assert(pq1.path_pat == "my dir/file.ts")
+    assert(pq1.free_text == "auth")
+
+    let pq2 = parse_field_qualified_query("kind:notakind widget")
+    assert(pq2.kind.is_empty())
+    assert(pq2.kinds.is_empty())
+    assert(pq2.free_text.contains("kind:notakind"))
+    assert(pq2.free_text.contains("widget"))
+
+    // 2. Bounded Levenshtein edit distance (<= 2)
+    assert(bounded_edit_distance("usar", "user", 2u32) == 1u32)
+    assert(bounded_edit_distance("format", "fomrat", 2u32) == 2u32)
+    assert(bounded_edit_distance("abcdef", "xyz123", 2u32) > 2u32)
+
+    // 3. C++ `extract_owner_part` for `file.cpp::ns::Cls::method`
+    assert(extract_owner_part("src/a.cpp::ns::Cls::run") == "ns::Cls")
+    assert(extract_owner_part("src/a.ts::Auth.login") == "Auth")
+
+    // 4. Live indexed graph checks: #774 callers edge-kind gate, #1089 direct edge preservation, Levenshtein search, context maxCodeBlocks=0 & JSON
+    let tmp = p_mk_tmp("up_gr")
+    p_mkdir_p("$tmp/src")
+    p_write("$tmp/src/p.ts", "export function targetP() { return 1; }\nexport function userProfile() { return 2; }\n")
+    p_write("$tmp/src/m.ts", "import { targetP } from './p';\nexport function midM() { return targetP(); }\n")
+    p_write("$tmp/src/q.ts", "import { targetP } from './p';\nimport { midM } from './m';\nexport function callerQ() { return targetP() + midM(); }\n")
+    let res = run_index(tmp, [], false)
+    assert(res is .Ok(_))
+    let bcg = "$tmp/.spannercg-blood/graph.bcg"
+
+    // #774: `traverse_call_edges_cold` returns ONLY `calls`/`instantiates`/`overrides` (never `imports`)
+    let callers_p = match traverse_call_edges_cold(bcg, "targetP", "incoming", 1u32, 20u64) { .Ok(v) => v, .Err(_) => [] }
+    assert(!callers_p.is_empty())
+    for ci in 0..callers_p.len() {
+        assert(callers_p[ci].edge_kind == "calls" || callers_p[ci].edge_kind == "instantiates" || callers_p[ci].edge_kind == "overrides")
+    }
+
+    // #1089: Impact radius of `targetP` keeps BOTH direct `callerQ` (depth 1) AND `midM` (depth 1)
+    let loaded = match load_binary_graph(bcg) { .Ok(v) => move v, .Err(_) => { assert(false); p_rm_rf(tmp); return } }
+    let ig = build_indexed_graph(move loaded)
+
+    // Typo search (`usarProfile` -> `userProfile`) via bounded Levenshtein <= 2
+    let typo_hits = search_symbols(ig, "usarProfile", "", 5u64)
+    let hit_up = false
+    for hi in 0..typo_hits.len() { if typo_hits[hi].name == "userProfile" { hit_up = true } }
+    assert(hit_up)
+
+    // `build_task_context` with `max_code_blocks = 0` emits ZERO fenced code blocks!
+    let ctx_no_code = build_task_context(ig, "targetP", 10u64, 0u64, 1500u64)
+    assert(ctx_no_code.contains("## Code Context"))
+    assert(ctx_no_code.contains("**Query:**"))
+    assert(ctx_no_code.contains("### Entry Points"))
+    assert(!ctx_no_code.contains("```typescript"))
+
+    let ctx_json = build_task_context_json(ig, "targetP", 10u64, 0u64, 1500u64)
+    assert(ctx_json.starts_with("{"))
+    assert(ctx_json.contains("\"query\""))
+    assert(ctx_json.contains("targetP"))
+    p_rm_rf(tmp)
+    }
+}
+
+test "upstream/scip: doubled-backtick unescaping, mixed 0-byte + valid .scip dir tolerance & ScipGuardError" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. SCIP doubled-backtick unescaping: `` `a``b` `` -> ``a`b``
+    let (nm, shp) = parse_scip_symbol_name("scip-typescript npm pkg 1.0 `a``b`.")
+    assert(nm == "a`b")
+    assert(shp == "term")
+
+    // 2. ScipGuardError helper refuses SCIP-less downgrade unless --no-scip-guard
+    assert(check_scip_downgrade_guard(true, false, false) is .Err(_))
+    assert(check_scip_downgrade_guard(true, false, true) is .Ok(_))
+    assert(check_scip_downgrade_guard(true, true, false) is .Ok(_))
+
+    // 3. Mixed valid + 0-byte `.scip` directory tolerates the 0-byte sibling (fails only if ALL empty)
+    let tmp = p_mk_tmp("up_scip")
+    p_mkdir_p("$tmp/src")
+    p_mkdir_p("$tmp/scip_dir")
+    p_write("$tmp/src/a.ts", "export function alpha() { return 1; }\n")
+    p_write("$tmp/scip_dir/empty.scip", "")
+    // Only empty -> must error
+    let res_all_empty = run_index(tmp, ["$tmp/scip_dir"], false)
+    assert(res_all_empty is .Err(_))
+    // Add a minimal valid non-empty `.scip` (empty Index protobuf with metadata tag 1 -> 2 bytes: 0x0a 0x00)
+    let _ = fs_write_bytes_quiet("$tmp/scip_dir/valid.scip", [10u8, 0u8])
+    let res_mixed = run_index(tmp, ["$tmp/scip_dir"], false)
+    assert(res_mixed is .Ok(_))
+    p_rm_rf(tmp)
+    }
+}

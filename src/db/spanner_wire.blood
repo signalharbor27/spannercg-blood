@@ -263,7 +263,7 @@ pub fn encode_semantic_diff_batch_write(session: str, d: SemanticFileDiff, now_m
         pb_grp_push_delete(mut grp, w.view_of())
     }
 
-    // 4. `nodes` inserts (op=1) and updates (op=2) — 0 rows on pure line shifts!
+    // 4. `nodes` upserts (op=3, idempotent insert_or_update) and updates (op=2) — 0 rows on pure line shifts!
     let node_cols: Vec<str> = [
         "shard_id", "repo_id", "id", "kind", "name", "qualified_name",
         "file_path", "language", "docstring", "signature", "visibility",
@@ -275,7 +275,7 @@ pub fn encode_semantic_diff_batch_write(session: str, d: SemanticFileDiff, now_m
             push_node_lv(mut lv, sh_i, d.repo_id, d.nodes_insert[i], now_ms)
             pb_push_bytes_msg(mut w, 3u32, lv.view_of())
         }
-        pb_grp_push_write(mut grp, 1u32, w.view_of())
+        pb_grp_push_write(mut grp, 3u32, w.view_of())
     }
     if !d.nodes_update.is_empty() {
         write_hdr_columns(mut w, "nodes", node_cols)
@@ -315,7 +315,7 @@ pub fn encode_semantic_diff_batch_write(session: str, d: SemanticFileDiff, now_m
             push_edge_lv(mut lv, sh_i, d.repo_id, d.file.path, d.edges_insert[i])
             pb_push_bytes_msg(mut w, 3u32, lv.view_of())
         }
-        pb_grp_push_write(mut grp, 1u32, w.view_of())
+        pb_grp_push_write(mut grp, 3u32, w.view_of())
     }
     if !d.edges_update.is_empty() {
         write_hdr_columns(mut w, "edges", ["shard_id", "repo_id", "id", "target", "kind", "occ_ordinal", "rel_line", "col", "provenance"])

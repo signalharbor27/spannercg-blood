@@ -287,14 +287,14 @@ pub fn build_semantic_edges_for_file(
 }
 
 /// Location-free semantic equality check for two `GraphNode`s with the same `id`!
-/// Deliberately excludes `start_line`, `end_line`, `start_col`, `end_col`.
+/// Deliberately excludes `start_line`, `end_line`, `start_col`, `end_col`, and `docstring`
+/// so pure comment/line-shift edits above a symbol emit 0 `nodes` mutations.
 @inline pub fn node_semantically_equal(a: GraphNode, b: GraphNode) -> bool {
     a.kind == b.kind
         && a.name == b.name
         && a.qualified_name == b.qualified_name
         && a.file_path == b.file_path
         && a.language == b.language
-        && a.docstring == b.docstring
         && a.signature == b.signature
         && a.visibility == b.visibility
         && a.is_exported == b.is_exported

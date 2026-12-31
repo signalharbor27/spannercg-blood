@@ -35,6 +35,16 @@ namespace spannercg_blood
     true
 }
 
+@inline @overflow(wrap) priv fn b_ends_cs(d: [u8], lo: u64, hi: u64, pat: [u8]) -> bool {
+    let m = pat.len()
+    if hi - lo < m { return false }
+    let st = hi - m
+    for i in 0..m {
+        if d[st + i] != pat[i] { return false }
+    }
+    true
+}
+
 @inline @overflow(wrap) priv fn b_contains_ci(d: [u8], lo: u64, hi: u64, pat: [u8]) -> bool {
     let m = pat.len()
     if m == 0u64 { return true }
@@ -70,7 +80,10 @@ pub fn detect_language(rel_path: str) -> str {
         if c == '.' { dot = i; break }
         if c == '/' { break }
     }
-    if dot == n || dot + 1u64 >= n { return "unknown" }
+    if dot == n || dot + 1u64 >= n {
+        if rel_path == "conf/routes" || rel_path.ends_with("/conf/routes") { return "play-routes" }
+        return "unknown"
+    }
     let ext_lo = dot + 1u64
     let elen = n - ext_lo
     let c0 = ascii_lo_b(b[ext_lo])
@@ -140,6 +153,8 @@ pub fn detect_language(rel_path: str) -> str {
         if b_eq_ci(b, ext_lo, n, b"java") { return "java" }
         if b_eq_ci(b, ext_lo, n, b"dart") { return "dart" }
         if b_eq_ci(b, ext_lo, n, b"yaml") { return "yaml" }
+        if b_eq_ci(b, ext_lo, n, b"twig") { return "twig" }
+        if b_eq_ci(b, ext_lo, n, b"xsjs") { return "javascript" }
         if b_eq_ci(b, ext_lo, n, b"luau") { return "luau" }
         if b_eq_ci(b, ext_lo, n, b"tofu") { return "terraform" }
         if b_eq_ci(b, ext_lo, n, b"rake") { return "ruby" }
@@ -154,23 +169,61 @@ pub fn detect_language(rel_path: str) -> str {
         if b_eq_ci(b, ext_lo, n, b"proto") { return "proto" }
         if b_eq_ci(b, ext_lo, n, b"metal") { return "cpp" }
         if b_eq_ci(b, ext_lo, n, b"razor") { return "razor" }
+        if b_eq_ci(b, ext_lo, n, b"theme") { return "php" }
         return "unknown"
     }
     if b_eq_ci(b, ext_lo, n, b"svelte") { return "svelte" }
     if b_eq_ci(b, ext_lo, n, b"tfvars") { return "terraform" }
     if b_eq_ci(b, ext_lo, n, b"cshtml") { return "razor" }
     if b_eq_ci(b, ext_lo, n, b"liquid") { return "liquid" }
+    if b_eq_ci(b, ext_lo, n, b"module") { return "php" }
+    if b_eq_ci(b, ext_lo, n, b"install") { return "php" }
+    if b_eq_ci(b, ext_lo, n, b"xsjslib") { return "javascript" }
+    if b_eq_ci(b, ext_lo, n, b"routes") { return "play-routes" }
     if b_eq_ci(b, ext_lo, n, b"escript") { return "erlang" }
     if b_eq_ci(b, ext_lo, n, b"properties") { return "properties" }
     "unknown"
+}
+
+/// Content-aware language detection (disambiguates `.h` headers into `objc` / `cpp` / `c`
+/// and detects extensionless Play `conf/routes` files).
+pub fn detect_language_with_content(rel_path: str, content: str) -> str {
+    let base = detect_language(rel_path)
+    if base == "c" && (rel_path.ends_with(".h") || rel_path.ends_with(".H")) {
+        if content.contains("@interface ") || content.contains("@implementation ")
+            || content.contains("@protocol ") || content.contains("NS_ASSUME_NONNULL")
+        {
+            return "objc"
+        }
+        if content.contains("class ") || content.contains("namespace ")
+            || content.contains("template<") || content.contains("template <")
+            || content.contains("std::") || content.contains("public:")
+            || content.contains("private:") || content.contains("protected:")
+            || content.contains(": public ") || content.contains(": private ")
+            || content.contains(": protected ")
+            || content.contains("virtual ") || content.contains("constexpr ")
+            || content.contains("nullptr") || content.contains("typename ")
+            || content.contains("UCLASS(") || content.contains("USTRUCT(")
+            || content.contains("GENERATED_BODY()")
+            || content.contains("__global__") || content.contains("<<<")
+        {
+            return "cpp"
+        }
+    }
+    base
 }
 
 /// Detects language with optional `spannercg.json` extension overrides (e.g. `{".inc": "php"}`).
 pub fn detect_language_with_overrides(rel_path: str, overrides: Map<str, str>) -> str {
     if !overrides.is_empty() {
         let dot = try { rel_path.rfind(".")? } catch { std.NotFound => rel_path.len() }
-        if dot < rel_path.len() {
-            let ext = rel_path[dot..rel_path.len()]
+        let slash_opt: Option<u64> = try { .Some(rel_path.rfind("/")?) } catch { std.NotFound => .None }
+        let after_slash = match slash_opt {
+            .Some(sl) => dot > sl + 1u64
+            .None => dot > 0u64
+        }
+        if dot < rel_path.len() && after_slash {
+            let ext = ascii_lower(rel_path[dot..rel_path.len()].clone())
             if overrides.lookup(ext) is .Some(mapped) { return mapped }
         }
     }
@@ -178,7 +231,7 @@ pub fn detect_language_with_overrides(rel_path: str, overrides: Map<str, str>) -
 }
 
 pub fn is_indexable_language(lang: str) -> bool {
-    lang != "unknown" && lang != "yaml" && lang != "toml" && lang != "ini" && lang != "dotenv" && lang != "properties"
+    lang != "unknown" && lang != "toml" && lang != "ini" && lang != "dotenv"
 }
 
 /// Generated-file heuristic matching SpannerCG `isGeneratedFile` (all 35+ patterns, ZERO heap allocations!).
@@ -186,7 +239,15 @@ pub fn is_indexable_language(lang: str) -> bool {
 pub fn is_generated_path(rel_path: str) -> bool {
     let b: [u8] = rel_path
     let n = b.len()
+    let base_lo: u64 = 0u64
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' { base_lo = i + 1u64; break }
+    }
     b_ends_ci(b, 0u64, n, b".pb.go") || b_ends_ci(b, 0u64, n, b".pb.ts")
+        || b_ends_ci(b, 0u64, n, b".pulsar.go")
+        || (b_starts_ci(b, base_lo, n, b"mock_") && b_ends_ci(b, base_lo, n, b".go"))
         || b_ends_ci(b, 0u64, n, b".pb.cc") || b_ends_ci(b, 0u64, n, b".pb.h")
         || b_ends_ci(b, 0u64, n, b".pb.dart") || b_ends_ci(b, 0u64, n, b".pbgrpc.dart")
         || b_ends_ci(b, 0u64, n, b".pbobjc.m") || b_ends_ci(b, 0u64, n, b".pbobjc.h")
@@ -211,23 +272,43 @@ pub fn is_generated_path(rel_path: str) -> bool {
 pub fn is_test_path(rel_path: str) -> bool {
     let b: [u8] = rel_path
     let n = b.len()
+    let seg_lo: u64 = 0u64
     let base_lo: u64 = 0u64
-    let i = n
-    while i > 0u64 {
-        i -= 1u64
-        if b[i] == '/' { base_lo = i + 1u64; break }
+    for i in 0..n {
+        if b[i] == '/' {
+            if i > seg_lo {
+                if b_eq_ci(b, seg_lo, i, b"__tests__")
+                    || b_eq_ci(b, seg_lo, i, b"tests")
+                    || b_eq_ci(b, seg_lo, i, b"test")
+                    || b_ends_cs(b, seg_lo, i, b"Test")
+                    || b_ends_cs(b, seg_lo, i, b"Tests")
+                {
+                    return true
+                }
+            }
+            seg_lo = i + 1u64
+            base_lo = i + 1u64
+        }
     }
     b_ends_ci(b, base_lo, n, b"_test.go") || b_ends_ci(b, base_lo, n, b"_test.rs")
         || b_ends_ci(b, base_lo, n, b"_tests.blood") || b_ends_ci(b, base_lo, n, b"_test.py")
+        || b_ends_ci(b, base_lo, n, b"_test.rb") || b_ends_ci(b, base_lo, n, b"_spec.rb")
         || b_starts_ci(b, base_lo, n, b"test_")
         || b_contains_ci(b, base_lo, n, b".test.") || b_contains_ci(b, base_lo, n, b".spec.")
-        || b_ends_ci(b, base_lo, n, b"test.java") || b_ends_ci(b, base_lo, n, b"tests.java")
-        || b_ends_ci(b, base_lo, n, b"test.kt") || b_ends_ci(b, base_lo, n, b"tests.cs")
-        || b_contains_ci(b, 0u64, n, b"/__tests__/") || b_starts_ci(b, 0u64, n, b"__tests__/")
+        || b_ends_cs(b, base_lo, n, b"Test.java") || b_ends_cs(b, base_lo, n, b"Tests.java")
+        || b_ends_cs(b, base_lo, n, b"TestCase.java")
+        || b_ends_cs(b, base_lo, n, b"Test.kt") || b_ends_cs(b, base_lo, n, b"Tests.kt")
+        || b_ends_cs(b, base_lo, n, b"Spec.kt")
+        || b_ends_cs(b, base_lo, n, b"Test.swift") || b_ends_cs(b, base_lo, n, b"Tests.swift")
+        || b_ends_cs(b, base_lo, n, b"Test.cs") || b_ends_cs(b, base_lo, n, b"Tests.cs")
+        || b_ends_cs(b, base_lo, n, b"Test.scala") || b_ends_cs(b, base_lo, n, b"Spec.scala")
+        || b_ends_cs(b, base_lo, n, b"Test.php")
+        || b_ends_cs(b, base_lo, n, b"Test.dart")
 }
 
 /// Checks whether a directory segment should always be skipped while walking.
 pub fn is_ignored_dir_name(name: str) -> bool {
+    if name.starts_with(".spannercg-") { return true }
     match name {
         ".git" | ".hg" | ".svn" | ".spannercg" | ".spannercg-blood"
         | "node_modules" | "vendor" | "target" | "dist" | "build" | "out"
@@ -237,6 +318,33 @@ pub fn is_ignored_dir_name(name: str) -> bool {
     }
 }
 
+/// Upstream census test-file rule (`\.(test|spec)\.[a-z0-9]+$`, `_test\.[a-z0-9]+$`, `/__tests__/`).
+/// Distinct from `is_test_path` so `src/FooTest.java` classifies as `.Code` in `census`.
+@overflow(wrap)
+priv fn is_census_test_path(rel_path: str) -> bool {
+    let b: [u8] = rel_path
+    let n = b.len()
+    if b_contains_ci(b, 0u64, n, b"/__tests__/") || b_starts_ci(b, 0u64, n, b"__tests__/") {
+        return true
+    }
+    let base_lo: u64 = 0u64
+    let last_dot: u64 = n
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '.' && last_dot == n { last_dot = i }
+        if b[i] == '/' { base_lo = i + 1u64; break }
+    }
+    if last_dot == n || last_dot <= base_lo || last_dot + 1u64 >= n { return false }
+    for ei in (last_dot + 1u64)..n {
+        let c = ascii_lo_b(b[ei])
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false }
+    }
+    b_ends_ci(b, base_lo, last_dot, b".test")
+        || b_ends_ci(b, base_lo, last_dot, b".spec")
+        || b_ends_ci(b, base_lo, last_dot, b"_test")
+}
+
 /// Exact SpannerCG `classifyFile` precedence: fixture dir > generated > test > code.
 /// Zero-allocation raw-byte segment scan!
 @overflow(wrap)
@@ -244,27 +352,25 @@ pub fn classify_file(rel_path: str) -> (FileRole, str) {
     let b: [u8] = rel_path
     let n = b.len()
     let seg_lo: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= n {
-        if i == n || b[i] == '/' {
+    for i in 0..n {
+        if b[i] == '/' {
             let slen = i - seg_lo
             if slen == 8u64 {
                 if b_eq_ci(b, seg_lo, i, b"testdata") { return (.Fixture, "**/testData/") }
-                if b_eq_ci(b, seg_lo, i, b"fixtures") && b[seg_lo] == 'f' { return (.Fixture, "**/fixtures/") }
+                if b_eq_ci(b, seg_lo, i, b"fixtures") { return (.Fixture, "**/fixtures/") }
             } else if slen == 9u64 {
-                if b_eq_ci(b, seg_lo, i, b"__mocks__") && b[seg_lo + 2u64] == 'm' { return (.Fixture, "**/__mocks__/") }
+                if b_eq_ci(b, seg_lo, i, b"__mocks__") { return (.Fixture, "**/__mocks__/") }
             } else if slen == 12u64 {
                 if b_eq_ci(b, seg_lo, i, b"testfixtures") { return (.Fixture, "**/testFixtures/") }
-                if b_eq_ci(b, seg_lo, i, b"__fixtures__") && b[seg_lo + 2u64] == 'f' { return (.Fixture, "**/__fixtures__/") }
+                if b_eq_ci(b, seg_lo, i, b"__fixtures__") { return (.Fixture, "**/__fixtures__/") }
             } else if slen == 13u64 {
-                if b_eq_ci(b, seg_lo, i, b"__snapshots__") && b[seg_lo + 2u64] == 's' { return (.Fixture, "**/__snapshots__/") }
+                if b_eq_ci(b, seg_lo, i, b"__snapshots__") { return (.Fixture, "**/__snapshots__/") }
             }
             seg_lo = i + 1u64
         }
-        i += 1u64
     }
     if is_generated_path(rel_path) { return (.Generated, "") }
-    if is_test_path(rel_path) { return (.Test, "") }
+    if is_census_test_path(rel_path) { return (.Test, "") }
     (.Code, "")
 }
 
@@ -297,32 +403,322 @@ pub fn scip_advice(lang: str) -> (str, str) {
     }
 }
 
+priv fn is_hard_ignored_dir_name(name: str) -> bool {
+    if name.starts_with(".spannercg-") { return true }
+    match name {
+        ".git" | ".hg" | ".svn" | "node_modules" | ".spannercg" | ".spannercg-blood" => true,
+        _ => false,
+    }
+}
+
+/// #1047: Excludes Android `res/<type>(-<qualifier>)?/` resource dirs by default
+/// while keeping `res/raw/`, Java, MyBatis XML, and `pom.xml`.
+priv fn is_android_res_dir(parent_rel: str, dir_name: str) -> bool {
+    if parent_rel != "res" && !parent_rel.ends_with("/res") { return false }
+    let dash = try { dir_name.find("-")? } catch { std.NotFound => dir_name.len() }
+    let base = dir_name[0..dash]
+    match base {
+        "layout" | "values" | "drawable" | "menu" | "mipmap"
+        | "anim" | "animator" | "color" | "font" | "interpolator"
+        | "navigation" | "transition" | "xml" => true,
+        _ => false,
+    }
+}
+
+/// #848: Detects nested linked git worktrees (`.git` regular file pointing to `.git/worktrees/`
+/// or carrying a `commondir` marker) while keeping genuine git submodules and embedded clones.
+priv fn is_linked_git_worktree_dir(full_dir: str, entries: Vec<std.sys.DirEntry>) -> bool needs { std.sys.Fs } {
+    let has_git_file = false
+    for i in 0..entries.len() {
+        if entries[i].name == ".git" && entries[i].kind == std.sys.FileKind.File {
+            has_git_file = true
+            break
+        }
+    }
+    if !has_git_file { return false }
+    let .Some(txt) = read_text_opt("$full_dir/.git") else { return false }
+    let t = txt.trim()
+    if !t.starts_with("gitdir:") { return false }
+    let gd = t[7..t.len()].trim().replace("\\", "/")
+    if gd.contains("/.git/worktrees/") || gd.starts_with(".git/worktrees/") || gd.contains(".git/worktrees/") {
+        return true
+    }
+    let abs_gd = if gd.starts_with("/") { gd } else { std.path.normalize("$full_dir/$gd") }
+    fs_exists_quiet("$abs_gd/commondir")
+}
+
+priv struct WalkMatchers {
+    exclude_rules: Vec<IgnoreRule>
+    include_rules: Vec<IgnoreRule>
+    include_exact: Vec<str>
+    include_ancestors: Vec<str>
+    has_wildcard_include: bool
+}
+
+priv fn add_walk_include_pattern(
+    raw_entry: str,
+    mut include_rules: Vec<IgnoreRule>,
+    mut include_exact: Vec<str>,
+    mut include_ancestors: Vec<str>,
+    mut has_wildcard_include: bool,
+) {
+    let t = raw_entry.trim()
+    if t.is_empty() { return }
+    let no_lead = if t.starts_with("/") && t.len() > 1u64 {
+        t[1..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    if no_lead == "node_modules" || no_lead.starts_with("node_modules/") { return }
+    let parsed = parse_gitignore_rules(t, "")
+    for r in move parsed { include_rules.push(move r) }
+
+    let segs = no_lead.split("/")
+    let lit: Vec<str> = []
+    let hit_glob = false
+    for si in 0..segs.len() {
+        let s = segs[si]
+        if s.is_empty() { continue }
+        if s.contains("*") || s.contains("?") || s.contains("[") {
+            hit_glob = true
+            break
+        }
+        lit.push(s.clone())
+    }
+    if lit.is_empty() {
+        if hit_glob { has_wildcard_include = true }
+        return
+    }
+    let pref = std.text.join(lit, "/")
+    if pref == "node_modules" || pref.starts_with("node_modules/") { return }
+    include_ancestors.push(pref.clone())
+    if !hit_glob || no_lead.ends_with("/**") || no_lead.ends_with("/*") {
+        include_exact.push(pref)
+    }
+}
+
+priv fn build_walk_matchers(cfg: ProjectConfig) -> WalkMatchers {
+    let exclude_rules: Vec<IgnoreRule> = []
+    for ei in 0..cfg.exclude.len() {
+        let raw_e = cfg.exclude[ei].trim()
+        if raw_e.is_empty() { continue }
+        let parsed = parse_gitignore_rules(raw_e, "")
+        for r in move parsed { exclude_rules.push(move r) }
+        // Census recommends case-insensitive fixture patterns (`**/testData/`, `**/testFixtures/`);
+        // also emit lowercase gitignore rules so POSIX paths (`testdata/`, `testfixtures/`) match!
+        let low_e = ascii_lower(raw_e)
+        if low_e != raw_e && (low_e == "**/testdata/" || low_e == "**/testfixtures/" || low_e == "**/testdata/**" || low_e == "**/testfixtures/**") {
+            let parsed_low = parse_gitignore_rules(low_e, "")
+            for r in move parsed_low { exclude_rules.push(move r) }
+        }
+        if raw_e.ends_with("/**") && raw_e.len() > 3u64 {
+            let dir_pat = "${raw_e[0..(raw_e.len() - 3u64)]}/"
+            let dp = parse_gitignore_rules(dir_pat, "")
+            for r in move dp { exclude_rules.push(move r) }
+        }
+    }
+    let include_rules: Vec<IgnoreRule> = []
+    let include_exact: Vec<str> = []
+    let include_ancestors: Vec<str> = []
+    let has_wildcard_include = false
+    for i in 0..cfg.include_ignored.len() {
+        add_walk_include_pattern(cfg.include_ignored[i], mut include_rules, mut include_exact, mut include_ancestors, mut has_wildcard_include)
+    }
+    for i in 0..cfg.include.len() {
+        add_walk_include_pattern(cfg.include[i], mut include_rules, mut include_exact, mut include_ancestors, mut has_wildcard_include)
+    }
+    WalkMatchers {
+        exclude_rules,
+        include_rules,
+        include_exact,
+        include_ancestors,
+        has_wildcard_include,
+    }
+}
+
+priv fn is_explicitly_included(m: WalkMatchers, rel_path: str, nm: str, is_dir: bool) -> bool {
+    if nm == "node_modules" || rel_path == "node_modules" || rel_path.starts_with("node_modules/") || rel_path.contains("/node_modules/") {
+        return false
+    }
+    for i in 0..m.include_exact.len() {
+        if m.include_exact[i] == rel_path { return true }
+    }
+    !m.include_rules.is_empty() && is_ignored_by_rules(m.include_rules, rel_path, is_dir)
+}
+
+priv fn is_include_ancestor(m: WalkMatchers, dir_rel: str) -> bool {
+    if dir_rel == "node_modules" || dir_rel.ends_with("/node_modules") { return false }
+    if m.has_wildcard_include { return true }
+    for i in 0..m.include_ancestors.len() {
+        let p = m.include_ancestors[i]
+        if p == dir_rel || p.starts_with("$dir_rel/") { return true }
+    }
+    false
+}
+
+priv fn is_shopify_json_template(rel_path: str) -> bool {
+    let b: [u8] = rel_path
+    if !b_ends_ci(b, 0u64, b.len(), b".json") { return false }
+    rel_path.starts_with("templates/") || rel_path.contains("/templates/")
+}
+
+priv fn is_walkable_source_file(rel_path: str, ext_overrides: Map<str, str>) -> bool {
+    let lang = detect_language_with_overrides(rel_path, ext_overrides)
+    if is_indexable_language(lang) { return true }
+    lang == "unknown" && is_shopify_json_template(rel_path)
+}
+
+priv fn walk_dir_step(
+    root: str,
+    rel: str,
+    canon: str,
+    move rules: Vec<IgnoreRule>,
+    inherited_gitignored: bool,
+    matchers: WalkMatchers,
+    ext_overrides: Map<str, str>,
+    tracked_set: Set<str>,
+    shared_visited: Set<str>,
+    mut local_visited: Set<str>,
+    mut out_dirs: Vec<(str, str, Vec<IgnoreRule>, bool)>,
+    mut out_files: Vec<str>,
+    mut out_errors: Vec<str>,
+) needs { std.sys.Fs } {
+    let full_dir = if rel.is_empty() { root } else { "$root/$rel" }
+    let entries_res: Result<Vec<std.sys.DirEntry>, str> = try {
+        .Ok(std.sys.Fs.list(full_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(if rel.is_empty() { "." } else { rel.clone() })
+    }
+    let entries = match entries_res {
+        .Ok(es) => es
+        .Err(bad_dir) => {
+            out_errors.push(bad_dir)
+            return
+        }
+    }
+    if !rel.is_empty() && is_linked_git_worktree_dir(full_dir, entries) {
+        return
+    }
+    let active_rules = rules
+    if !rel.is_empty() {
+        let has_gi = false
+        for ei in 0..entries.len() {
+            if entries[ei].name == ".gitignore" && entries[ei].kind == std.sys.FileKind.File {
+                has_gi = true
+                break
+            }
+        }
+        if has_gi {
+            let sub_gi = read_text_opt("$full_dir/.gitignore") ?? ""
+            if !sub_gi.is_empty() {
+                let next_rules = active_rules.clone()
+                let parsed = parse_gitignore_rules(sub_gi, rel)
+                for r in move parsed { next_rules.push(move r) }
+                active_rules = next_rules
+            }
+        }
+    }
+
+    // Pass 1: real Dir and File entries (real dirs claim canonical paths ahead of symlinks)
+    for ei in 0..entries.len() {
+        let e = entries[ei]
+        if e.kind == std.sys.FileKind.Symlink { continue }
+        let nm = e.name
+        if nm.is_empty() || nm == "." || nm == ".." { continue }
+        let child_rel = if rel.is_empty() { nm.clone() } else { "$rel/$nm" }
+        if child_rel.len() > MAX_FILE_PATH_BYTES { continue }
+        if e.kind == std.sys.FileKind.Dir {
+            if is_hard_ignored_dir_name(nm) { continue }
+            if !matchers.exclude_rules.is_empty() && is_ignored_by_rules(matchers.exclude_rules, child_rel, true) { continue }
+            let force_in = is_explicitly_included(matchers, child_rel, nm, true)
+            let dir_ignored = inherited_gitignored
+                || is_ignored_dir_name(nm)
+                || is_android_res_dir(rel, nm)
+                || is_ignored_by_rules(active_rules, child_rel, true)
+            let next_inh = false
+            if force_in {
+                next_inh = false
+            } else if !dir_ignored {
+                next_inh = false
+            } else if is_include_ancestor(matchers, child_rel) {
+                next_inh = true
+            } else {
+                continue
+            }
+            let child_canon = if canon == "/" { "/$nm" } else { "$canon/$nm" }
+            if shared_visited.contains(child_canon) || local_visited.contains(child_canon) { continue }
+            local_visited.insert(child_canon.clone())
+            out_dirs.push((child_rel, child_canon, active_rules.clone(), next_inh))
+        } else if e.kind == std.sys.FileKind.File {
+            if !is_walkable_source_file(child_rel, ext_overrides) { continue }
+            if !matchers.exclude_rules.is_empty() && is_ignored_by_rules(matchers.exclude_rules, child_rel, false) { continue }
+            let force_in = is_explicitly_included(matchers, child_rel, nm, false)
+            if !force_in {
+                if inherited_gitignored { continue }
+                if !tracked_set.contains(child_rel) && is_ignored_by_rules(active_rules, child_rel, false) { continue }
+            }
+            out_files.push(child_rel)
+        }
+    }
+
+    // Pass 2: Symlink entries (follow valid dir/file symlinks with canonical dedup & cycle guard; skip broken links)
+    for ei in 0..entries.len() {
+        let e = entries[ei]
+        if e.kind != std.sys.FileKind.Symlink { continue }
+        let nm = e.name
+        if nm.is_empty() || nm == "." || nm == ".." { continue }
+        let child_rel = if rel.is_empty() { nm.clone() } else { "$rel/$nm" }
+        if child_rel.len() > MAX_FILE_PATH_BYTES { continue }
+        let child_full = if rel.is_empty() { "$root/$nm" } else { "$full_dir/$nm" }
+        let .Some(target_canon) = canonicalize_path_bounded(child_full) else { continue }
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(target_canon)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(st) = st_opt else { continue }
+        if st.kind == std.sys.FileKind.Dir {
+            if is_hard_ignored_dir_name(nm) { continue }
+            if !matchers.exclude_rules.is_empty() && is_ignored_by_rules(matchers.exclude_rules, child_rel, true) { continue }
+            let force_in = is_explicitly_included(matchers, child_rel, nm, true)
+            let dir_ignored = inherited_gitignored
+                || is_ignored_dir_name(nm)
+                || is_android_res_dir(rel, nm)
+                || is_ignored_by_rules(active_rules, child_rel, true)
+            let next_inh = false
+            if force_in {
+                next_inh = false
+            } else if !dir_ignored {
+                next_inh = false
+            } else if is_include_ancestor(matchers, child_rel) {
+                next_inh = true
+            } else {
+                continue
+            }
+            if shared_visited.contains(target_canon) || local_visited.contains(target_canon) { continue }
+            local_visited.insert(target_canon.clone())
+            out_dirs.push((child_rel, target_canon, active_rules.clone(), next_inh))
+        } else if st.kind == std.sys.FileKind.File {
+            if !is_walkable_source_file(child_rel, ext_overrides) { continue }
+            if !matchers.exclude_rules.is_empty() && is_ignored_by_rules(matchers.exclude_rules, child_rel, false) { continue }
+            let force_in = is_explicitly_included(matchers, child_rel, nm, false)
+            if !force_in {
+                if inherited_gitignored { continue }
+                if !tracked_set.contains(child_rel) && is_ignored_by_rules(active_rules, child_rel, false) { continue }
+            }
+            out_files.push(child_rel)
+        }
+    }
+}
+
 /// Zero-subprocess repo file walker with full nested `.gitignore` glob/negation rules,
-/// `spannercg.json` `include`/`exclude`/`includeIgnored` rules, `MAX_FILE_PATH_BYTES` cap,
+/// `spannercg.json` `include`/`exclude`/`includeIgnored` rules, symlink dedup/cycle guard,
+/// Android resource XML exclusion, linked git worktree skipping, `MAX_FILE_PATH_BYTES` cap,
 /// and explicit directory-read error reporting (never silently treats unreadable dirs as empty!).
 pub fn walk_repo_files_checked(root: str, cfg: ProjectConfig) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
     let root_rules: Vec<IgnoreRule> = []
-    let root_gi = (read_text_opt("$root/.gitignore") ?? "")
+    let root_gi = read_text_opt("$root/.gitignore") ?? ""
     if !root_gi.is_empty() {
         let parsed = parse_gitignore_rules(root_gi, "")
         for r in move parsed { root_rules.push(move r) }
     }
-    let cfg_exclude_rules: Vec<IgnoreRule> = []
-    for ei in 0..cfg.exclude.len() {
-        let parsed = parse_gitignore_rules(cfg.exclude[ei], "")
-        for r in move parsed { cfg_exclude_rules.push(move r) }
-    }
-    let cfg_include_rules: Vec<IgnoreRule> = []
-    for ii in 0..cfg.include.len() {
-        let parsed = parse_gitignore_rules(cfg.include[ii], "")
-        for r in move parsed { cfg_include_rules.push(move r) }
-    }
-    let include_ignored_set: Set<str> = Set.new()
-    for i in 0..cfg.include_ignored.len() {
-        let t = cfg.include_ignored[i].trim()
-        let c = if t.ends_with("/") && t.len() > 1u64 { t[0..(t.len() - 1u64)].clone() } else { t.clone() }
-        if !c.is_empty() { include_ignored_set.insert(c) }
-    }
+    let matchers = build_walk_matchers(cfg)
 
     let tracked_opt: Option<Vec<str>> = try git.index.tracked_under(root, git.index.Options.default())
     let tracked: Vec<str> = tracked_opt ?? []
@@ -331,69 +727,17 @@ pub fn walk_repo_files_checked(root: str, cfg: ProjectConfig) -> (Vec<str>, Vec<
         if !tracked[i].is_empty() { tracked_set.insert(tracked[i].clone()) }
     }
 
-    // Iterative working-tree walk carrying scoped nested `.gitignore` rules!
+    let root_canon = canonicalize_path_bounded(root) ?? std.path.normalize(root)
+    let empty_shared: Set<str> = Set.new()
+    let visited_dirs: Set<str> = Set.new()
+    visited_dirs.insert(root_canon.clone())
+
     let files: Vec<str> = Vec.with_capacity<str>(if tracked.len() > 64u64 { tracked.len() } else { 256u64 })
     let dir_errors: Vec<str> = []
-    let stack: Vec<(str, Vec<IgnoreRule>)> = [("", root_rules)]
+    let stack: Vec<(str, str, Vec<IgnoreRule>, bool)> = [("", root_canon, root_rules, false)]
     while !stack.is_empty() {
-        let (rel, rules) = try { stack.pop()? } catch { NotFound => break }
-        let full_dir = if rel.is_empty() { root } else { "$root/$rel" }
-        let entries_res: Result<Vec<std.sys.DirEntry>, str> = try {
-            .Ok(std.sys.Fs.list(full_dir)?)
-        } catch {
-            std.sys.IoError { .. } => .Err(if rel.is_empty() { "." } else { rel.clone() })
-        }
-        let entries = match entries_res {
-            .Ok(es) => es
-            .Err(bad_dir) => {
-                dir_errors.push(bad_dir)
-                continue
-            }
-        }
-        // Load nested `.gitignore` ONLY if `.gitignore` actually exists in `entries` (eliminates 4,000+ failing open() syscalls!)
-        let active_rules = rules
-        if !rel.is_empty() {
-            let has_gi = false
-            for ei in 0..entries.len() {
-                if entries[ei].name == ".gitignore" && entries[ei].kind == std.sys.FileKind.File {
-                    has_gi = true; break
-                }
-            }
-            if has_gi {
-                let sub_gi = (read_text_opt("$full_dir/.gitignore") ?? "")
-                if !sub_gi.is_empty() {
-                    let next_rules = active_rules.clone()
-                    let parsed = parse_gitignore_rules(sub_gi, rel)
-                    for r in move parsed { next_rules.push(move r) }
-                    active_rules = next_rules
-                }
-            }
-        }
-        for ei in 0..entries.len() {
-            let e = entries[ei]
-            let nm = e.name
-            if nm.is_empty() || nm == "." || nm == ".." { continue }
-            let child_rel = if rel.is_empty() { nm.clone() } else { "$rel/$nm" }
-            if child_rel.len() > MAX_FILE_PATH_BYTES { continue }
-            let force_in = include_ignored_set.contains(child_rel) || include_ignored_set.contains(nm)
-            if e.kind == std.sys.FileKind.Dir {
-                if !force_in && is_ignored_dir_name(nm) { continue }
-                if !force_in && is_ignored_by_rules(active_rules, child_rel, true) { continue }
-                if !force_in && !cfg_exclude_rules.is_empty() && is_ignored_by_rules(cfg_exclude_rules, child_rel, true) { continue }
-                stack.push((child_rel, active_rules.clone()))
-            } else if e.kind == std.sys.FileKind.File {
-                if !force_in && !tracked_set.contains(child_rel) && is_ignored_by_rules(active_rules, child_rel, false) {
-                    continue
-                }
-                if !force_in && !cfg_exclude_rules.is_empty() && is_ignored_by_rules(cfg_exclude_rules, child_rel, false) {
-                    continue
-                }
-                if !cfg_include_rules.is_empty() && !is_ignored_by_rules(cfg_include_rules, child_rel, false) {
-                    continue
-                }
-                files.push(child_rel)
-            }
-        }
+        let (rel, canon, rules, inh) = try { stack.pop()? } catch { NotFound => break }
+        walk_dir_step(root, rel, canon, move rules, inh, matchers, cfg.extensions, tracked_set, empty_shared, mut visited_dirs, mut stack, mut files, mut dir_errors)
     }
     files.sort()
     (files, dir_errors)
@@ -403,27 +747,12 @@ pub fn walk_repo_files_checked(root: str, cfg: ProjectConfig) -> (Vec<str>, Vec<
 /// workers so 14k–50k file monorepos walk in ~30 ms instead of ~180 ms!
 pub fn walk_repo_files_parallel(root: str, cfg: ProjectConfig) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
     let root_rules: Vec<IgnoreRule> = []
-    let root_gi = (read_text_opt("$root/.gitignore") ?? "")
+    let root_gi = read_text_opt("$root/.gitignore") ?? ""
     if !root_gi.is_empty() {
         let parsed = parse_gitignore_rules(root_gi, "")
         for r in move parsed { root_rules.push(move r) }
     }
-    let cfg_exclude_rules: Vec<IgnoreRule> = []
-    for ei in 0..cfg.exclude.len() {
-        let parsed = parse_gitignore_rules(cfg.exclude[ei], "")
-        for r in move parsed { cfg_exclude_rules.push(move r) }
-    }
-    let cfg_include_rules: Vec<IgnoreRule> = []
-    for ii in 0..cfg.include.len() {
-        let parsed = parse_gitignore_rules(cfg.include[ii], "")
-        for r in move parsed { cfg_include_rules.push(move r) }
-    }
-    let include_ignored_set: Set<str> = Set.new()
-    for i in 0..cfg.include_ignored.len() {
-        let t = cfg.include_ignored[i].trim()
-        let c = if t.ends_with("/") && t.len() > 1u64 { t[0..(t.len() - 1u64)].clone() } else { t.clone() }
-        if !c.is_empty() { include_ignored_set.insert(c) }
-    }
+    let matchers = build_walk_matchers(cfg)
 
     let tracked_opt: Option<Vec<str>> = try git.index.tracked_under(root, git.index.Options.default())
     let tracked: Vec<str> = tracked_opt ?? []
@@ -432,88 +761,43 @@ pub fn walk_repo_files_parallel(root: str, cfg: ProjectConfig) -> (Vec<str>, Vec
         if !tracked[i].is_empty() { tracked_set.insert(tracked[i].clone()) }
     }
 
-    let root_entries_res: Result<Vec<std.sys.DirEntry>, str> = try {
-        .Ok(std.sys.Fs.list(root)?)
-    } catch {
-        std.sys.IoError { .. } => .Err(".")
-    }
-    let root_entries = match root_entries_res {
-        .Ok(es) => es
-        .Err(bad) => return ([], [bad])
-    }
+    let root_canon = canonicalize_path_bounded(root) ?? std.path.normalize(root)
+    let empty_shared: Set<str> = Set.new()
+    let visited_dirs: Set<str> = Set.new()
+    visited_dirs.insert(root_canon.clone())
 
     let root_files: Vec<str> = []
-    let top_dirs: Vec<str> = []
-    for ei in 0..root_entries.len() {
-        let e = root_entries[ei]
-        let nm = e.name
-        if nm.is_empty() || nm == "." || nm == ".." { continue }
-        if nm.len() > MAX_FILE_PATH_BYTES { continue }
-        let force_in = include_ignored_set.contains(nm)
-        if e.kind == std.sys.FileKind.Dir {
-            if !force_in && is_ignored_dir_name(nm) { continue }
-            if !force_in && is_ignored_by_rules(root_rules, nm, true) { continue }
-            if !force_in && !cfg_exclude_rules.is_empty() && is_ignored_by_rules(cfg_exclude_rules, nm, true) { continue }
-            top_dirs.push(nm.clone())
-        } else if e.kind == std.sys.FileKind.File {
-            if !force_in && !tracked_set.contains(nm) && is_ignored_by_rules(root_rules, nm, false) { continue }
-            if !force_in && !cfg_exclude_rules.is_empty() && is_ignored_by_rules(cfg_exclude_rules, nm, false) { continue }
-            if !cfg_include_rules.is_empty() && !is_ignored_by_rules(cfg_include_rules, nm, false) { continue }
-            root_files.push(nm.clone())
-        }
+    let top_dirs: Vec<(str, str, Vec<IgnoreRule>, bool)> = []
+    let dir_errors: Vec<str> = []
+    walk_dir_step(
+        root,
+        "",
+        root_canon,
+        move root_rules,
+        false,
+        matchers,
+        cfg.extensions,
+        tracked_set,
+        empty_shared,
+        mut visited_dirs,
+        mut top_dirs,
+        mut root_files,
+        mut dir_errors,
+    )
+    if !dir_errors.is_empty() && root_files.is_empty() && top_dirs.is_empty() {
+        return ([], dir_errors)
     }
 
-    // Also expand level-2 subdirs for better load balance on repos with few huge top-level dirs (like k8s `pkg/`, `staging/`)!
-    let seed_dirs: Vec<(str, Vec<IgnoreRule>)> = []
-    let dir_errors: Vec<str> = []
-    for ti in 0..top_dirs.len() {
-        let td = top_dirs[ti]
-        let td_full = "$root/$td"
-        let sub_res: Result<Vec<std.sys.DirEntry>, str> = try {
-            .Ok(std.sys.Fs.list(td_full)?)
-        } catch {
-            std.sys.IoError { .. } => .Err(td.clone())
-        }
-        let sub_es = match sub_res {
-            .Ok(es) => es
-            .Err(bad) => { dir_errors.push(bad); continue }
-        }
-        let td_rules = root_rules.clone()
-        let has_gi = false
-        for si in 0..sub_es.len() {
-            if sub_es[si].name == ".gitignore" && sub_es[si].kind == std.sys.FileKind.File { has_gi = true; break }
-        }
-        if has_gi {
-            let sgi = (read_text_opt("$td_full/.gitignore") ?? "")
-            if !sgi.is_empty() {
-                let parsed = parse_gitignore_rules(sgi, td)
-                for r in move parsed { td_rules.push(move r) }
-            }
-        }
-        for si in 0..sub_es.len() {
-            let e = sub_es[si]
-            let nm = e.name
-            if nm.is_empty() || nm == "." || nm == ".." { continue }
-            let child_rel = "$td/$nm"
-            if child_rel.len() > MAX_FILE_PATH_BYTES { continue }
-            let force_in = include_ignored_set.contains(child_rel) || include_ignored_set.contains(nm)
-            if e.kind == std.sys.FileKind.Dir {
-                if !force_in && is_ignored_dir_name(nm) { continue }
-                if !force_in && is_ignored_by_rules(td_rules, child_rel, true) { continue }
-                if !force_in && !cfg_exclude_rules.is_empty() && is_ignored_by_rules(cfg_exclude_rules, child_rel, true) { continue }
-                seed_dirs.push((child_rel, td_rules.clone()))
-            } else if e.kind == std.sys.FileKind.File {
-                if !force_in && !tracked_set.contains(child_rel) && is_ignored_by_rules(td_rules, child_rel, false) { continue }
-                if !force_in && !cfg_exclude_rules.is_empty() && is_ignored_by_rules(cfg_exclude_rules, child_rel, false) { continue }
-                if !cfg_include_rules.is_empty() && !is_ignored_by_rules(cfg_include_rules, child_rel, false) { continue }
-                root_files.push(child_rel)
-            }
-        }
+    // Expand level-2 subdirs for better load balance on repos with few huge top-level dirs
+    let seed_dirs: Vec<(str, str, Vec<IgnoreRule>, bool)> = []
+    for td in move top_dirs {
+        let (rel, canon, rules, inh) = td
+        walk_dir_step(root, rel, canon, move rules, inh, matchers, cfg.extensions, tracked_set, empty_shared, mut visited_dirs, mut seed_dirs, mut root_files, mut dir_errors)
     }
 
     let nw: u64 = if seed_dirs.len() >= 12u64 { 12u64 } else if seed_dirs.len() >= 2u64 { seed_dirs.len() } else { 1u64 }
     let sub_outs: Vec<(Vec<str>, Vec<str>)> = if nw > 1u64 {
-        let bkts: Vec<Vec<(str, Vec<IgnoreRule>)>> = Vec.with_capacity<Vec<(str, Vec<IgnoreRule>)>>(nw)
+        let bkts: Vec<Vec<(str, str, Vec<IgnoreRule>, bool)>> = Vec.with_capacity<Vec<(str, str, Vec<IgnoreRule>, bool)>>(nw)
         for _ in 0..nw { bkts.push([]) }
         let idx: u64 = 0u64
         for sd in move seed_dirs {
@@ -523,52 +807,11 @@ pub fn walk_repo_files_parallel(root: str, cfg: ProjectConfig) -> (Vec<str>, Vec
         std.tasks.par_map(bkts) { bkt =>
             let lf: Vec<str> = Vec.with_capacity<str>(256u64)
             let le: Vec<str> = []
-            let stack: Vec<(str, Vec<IgnoreRule>)> = bkt.clone()
+            let local_visited: Set<str> = Set.new()
+            let stack: Vec<(str, str, Vec<IgnoreRule>, bool)> = bkt.clone()
             while !stack.is_empty() {
-                let (rel, rules) = try { stack.pop()? } catch { NotFound => break }
-                let full_dir = "$root/$rel"
-                let es_res: Result<Vec<std.sys.DirEntry>, str> = try {
-                    .Ok(std.sys.Fs.list(full_dir)?)
-                } catch {
-                    std.sys.IoError { .. } => .Err(rel.clone())
-                }
-                let entries = match es_res {
-                    .Ok(es) => es
-                    .Err(bad) => { le.push(bad); continue }
-                }
-                let active_rules = rules
-                let has_gi = false
-                for ei in 0..entries.len() {
-                    if entries[ei].name == ".gitignore" && entries[ei].kind == std.sys.FileKind.File { has_gi = true; break }
-                }
-                if has_gi {
-                    let sub_gi = (read_text_opt("$full_dir/.gitignore") ?? "")
-                    if !sub_gi.is_empty() {
-                        let next_rules = active_rules.clone()
-                        let parsed = parse_gitignore_rules(sub_gi, rel)
-                        for r in move parsed { next_rules.push(move r) }
-                        active_rules = next_rules
-                    }
-                }
-                for ei in 0..entries.len() {
-                    let e = entries[ei]
-                    let nm = e.name
-                    if nm.is_empty() || nm == "." || nm == ".." { continue }
-                    let child_rel = "$rel/$nm"
-                    if child_rel.len() > MAX_FILE_PATH_BYTES { continue }
-                    let force_in = include_ignored_set.contains(child_rel) || include_ignored_set.contains(nm)
-                    if e.kind == std.sys.FileKind.Dir {
-                        if !force_in && is_ignored_dir_name(nm) { continue }
-                        if !force_in && is_ignored_by_rules(active_rules, child_rel, true) { continue }
-                        if !force_in && !cfg_exclude_rules.is_empty() && is_ignored_by_rules(cfg_exclude_rules, child_rel, true) { continue }
-                        stack.push((child_rel, active_rules.clone()))
-                    } else if e.kind == std.sys.FileKind.File {
-                        if !force_in && !tracked_set.contains(child_rel) && is_ignored_by_rules(active_rules, child_rel, false) { continue }
-                        if !force_in && !cfg_exclude_rules.is_empty() && is_ignored_by_rules(cfg_exclude_rules, child_rel, false) { continue }
-                        if !cfg_include_rules.is_empty() && !is_ignored_by_rules(cfg_include_rules, child_rel, false) { continue }
-                        lf.push(child_rel)
-                    }
-                }
+                let (rel, canon, rules, inh) = try { stack.pop()? } catch { NotFound => break }
+                walk_dir_step(root, rel, canon, move rules, inh, matchers, cfg.extensions, tracked_set, visited_dirs, mut local_visited, mut stack, mut lf, mut le)
             }
             (lf, le)
         }
@@ -577,50 +820,8 @@ pub fn walk_repo_files_parallel(root: str, cfg: ProjectConfig) -> (Vec<str>, Vec
         let le: Vec<str> = []
         let stack = seed_dirs
         while !stack.is_empty() {
-            let (rel, rules) = try { stack.pop()? } catch { NotFound => break }
-            let full_dir = "$root/$rel"
-            let es_res: Result<Vec<std.sys.DirEntry>, str> = try {
-                .Ok(std.sys.Fs.list(full_dir)?)
-            } catch {
-                std.sys.IoError { .. } => .Err(rel.clone())
-            }
-            let entries = match es_res {
-                .Ok(es) => es
-                .Err(bad) => { le.push(bad); continue }
-            }
-            let active_rules = rules
-            let has_gi = false
-            for ei in 0..entries.len() {
-                if entries[ei].name == ".gitignore" && entries[ei].kind == std.sys.FileKind.File { has_gi = true; break }
-            }
-            if has_gi {
-                let sub_gi = (read_text_opt("$full_dir/.gitignore") ?? "")
-                if !sub_gi.is_empty() {
-                    let next_rules = active_rules.clone()
-                    let parsed = parse_gitignore_rules(sub_gi, rel)
-                    for r in move parsed { next_rules.push(move r) }
-                    active_rules = next_rules
-                }
-            }
-            for ei in 0..entries.len() {
-                let e = entries[ei]
-                let nm = e.name
-                if nm.is_empty() || nm == "." || nm == ".." { continue }
-                let child_rel = "$rel/$nm"
-                if child_rel.len() > MAX_FILE_PATH_BYTES { continue }
-                let force_in = include_ignored_set.contains(child_rel) || include_ignored_set.contains(nm)
-                if e.kind == std.sys.FileKind.Dir {
-                    if !force_in && is_ignored_dir_name(nm) { continue }
-                    if !force_in && is_ignored_by_rules(active_rules, child_rel, true) { continue }
-                    if !force_in && !cfg_exclude_rules.is_empty() && is_ignored_by_rules(cfg_exclude_rules, child_rel, true) { continue }
-                    stack.push((child_rel, active_rules.clone()))
-                } else if e.kind == std.sys.FileKind.File {
-                    if !force_in && !tracked_set.contains(child_rel) && is_ignored_by_rules(active_rules, child_rel, false) { continue }
-                    if !force_in && !cfg_exclude_rules.is_empty() && is_ignored_by_rules(cfg_exclude_rules, child_rel, false) { continue }
-                    if !cfg_include_rules.is_empty() && !is_ignored_by_rules(cfg_include_rules, child_rel, false) { continue }
-                    lf.push(child_rel)
-                }
-            }
+            let (rel, canon, rules, inh) = try { stack.pop()? } catch { NotFound => break }
+            walk_dir_step(root, rel, canon, move rules, inh, matchers, cfg.extensions, tracked_set, empty_shared, mut visited_dirs, mut stack, mut lf, mut le)
         }
         [(lf, le)]
     }
@@ -667,7 +868,8 @@ pub fn apply_census_excludes(root: str, report: CensusReport) -> Result<u32, str
 /// Runs SpannerCG `census` across `root` (zero subprocesses, pure classification).
 pub fn run_census(root: str) -> CensusReport needs { std.sys.Fs } {
     let t0 = std.perf.now_ns()
-    let all_files = walk_repo_files(root)
+    let proj_cfg = load_project_config(root)
+    let (all_files, _) = walk_repo_files_checked(root, proj_cfg)
 
     let total_files: u32 = 0u32
     let indexable_files: u32 = 0u32
@@ -685,7 +887,7 @@ pub fn run_census(root: str) -> CensusReport needs { std.sys.Fs } {
 
     for i in 0..all_files.len() {
         let p = all_files[i]
-        let lang = detect_language(p)
+        let lang = detect_language_with_overrides(p, proj_cfg.extensions)
         if !is_indexable_language(lang) { continue }
         total_files += 1u32
 

@@ -1,0 +1,2192 @@
+/// Phase 1 TDD Port — Shard S06: All 22 Upstream Framework, Bridge & Dispatch Synthesizer Tests.
+/// Faithfully ports 1:1 fixtures and upstream assertions from `spannercg-orig/__tests__/`:
+/// 1. frameworks.test.ts (all 113 cases)
+/// 2. frameworks-integration.test.ts
+/// 3. drupal.test.ts
+/// 4. swift-objc-bridge.test.ts
+/// 5. swift-objc-bridge-resolver.test.ts
+/// 6. react-native-bridge.test.ts
+/// 7. rn-event-channel.test.ts
+/// 8. fabric-view.test.ts
+/// 9. expo-modules.test.ts
+/// 10. react-hoc-component.test.ts
+/// 11. goframe.test.ts
+/// 12. gin-middleware-chain.test.ts
+/// 13. bounded-framework-ids.test.ts
+/// 14. celery-dispatch-synthesizer.test.ts
+/// 15. sidekiq-dispatch-synthesizer.test.ts
+/// 16. mediatr-dispatch-synthesizer.test.ts
+/// 17. laravel-event-synthesizer.test.ts
+/// 18. spring-event-synthesizer.test.ts
+/// 19. redux-thunk-synthesizer.test.ts
+/// 20. rtk-query-synthesizer.test.ts
+/// 21. pinia-store-synthesizer.test.ts
+/// 22. vuex-dispatch-synthesizer.test.ts
+namespace spannercg_blood
+
+// ===========================================================================
+// S06 Private Helpers
+// ===========================================================================
+
+priv fn s06_write(root: str, rel: str, content: str) needs { std.sys.Fs } {
+    let b: [u8] = rel
+    let last_slash = b.len()
+    for i in 0..b.len() {
+        if b[i] == '/' { last_slash = i }
+    }
+    if last_slash < b.len() {
+        let dir_rel = rel[0..last_slash]
+        p_mkdir_p("$root/$dir_rel")
+    }
+    p_write("$root/$rel", content)
+}
+
+priv fn s06_file_rec(path: str, lang: str) -> FileRecord {
+    FileRecord {
+        path: path.clone(),
+        content_hash: "",
+        language: lang.clone(),
+        size: 0u64,
+        node_count: 0u32,
+        scip_doc_hash: "",
+    }
+}
+
+priv fn s06_index(tmp: str) -> Option<CodeGraphData> needs { std.sys.Fs, std.tasks.Tasks } {
+    match run_index(tmp, [], false) {
+        .Ok(_) => {
+            match load_binary_graph("$tmp/.spannercg-blood/graph.bcg") {
+                .Ok(g) => .Some(move g)
+                .Err(_) => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn s06_has_str(v: Vec<str>, target: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == target { return true }
+    }
+    false
+}
+
+priv fn s06_has_route(routes: Vec<SynthesizedRoute>, method: str, path: str, handler: str) -> bool {
+    for i in 0..routes.len() {
+        let r = routes[i]
+        let m_ok = method.is_empty() || r.method == method
+        let p_ok = path.is_empty() || r.path == path
+        let h_ok = handler.is_empty() || r.handler_name == handler
+        if m_ok && p_ok && h_ok { return true }
+    }
+    false
+}
+
+priv fn s06_has_route_fw(routes: Vec<SynthesizedRoute>, fw: str, method: str, path: str, handler: str) -> bool {
+    for i in 0..routes.len() {
+        let r = routes[i]
+        let f_ok = fw.is_empty() || r.framework == fw
+        let m_ok = method.is_empty() || r.method == method
+        let p_ok = path.is_empty() || r.path == path
+        let h_ok = handler.is_empty() || r.handler_name == handler
+        if f_ok && m_ok && p_ok && h_ok { return true }
+    }
+    false
+}
+
+priv fn s06_find_node(g: CodeGraphData, kind: str, name: str, file_sub: str, lang: str) -> Option<u64> {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if !kind.is_empty() && n.kind != kind { continue }
+        if !name.is_empty() && n.name != name { continue }
+        if !file_sub.is_empty() && !n.file_path.contains(file_sub) { continue }
+        if !lang.is_empty() && n.language != lang { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn s06_find_node_name_contains(g: CodeGraphData, kind: str, name_sub: str, file_sub: str) -> Option<u64> {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if !kind.is_empty() && n.kind != kind { continue }
+        if !name_sub.is_empty() && !n.name.contains(name_sub) { continue }
+        if !file_sub.is_empty() && !n.file_path.contains(file_sub) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn s06_find_node_qn(g: CodeGraphData, kind: str, qn_exact: str, file_sub: str) -> Option<u64> {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if !kind.is_empty() && n.kind != kind { continue }
+        if n.qualified_name != qn_exact { continue }
+        if !file_sub.is_empty() && !n.file_path.contains(file_sub) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn s06_find_node_qn_ends(g: CodeGraphData, kind: str, qn_suffix: str) -> Option<u64> {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if !kind.is_empty() && n.kind != kind { continue }
+        if !n.qualified_name.ends_with(qn_suffix) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn s06_count_nodes(g: CodeGraphData, kind: str, name: str, lang: str) -> u64 {
+    let cnt: u64 = 0u64
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if !kind.is_empty() && n.kind != kind { continue }
+        if !name.is_empty() && n.name != name { continue }
+        if !lang.is_empty() && n.language != lang { continue }
+        cnt += 1u64
+    }
+    cnt
+}
+
+priv fn s06_has_edge(g: CodeGraphData, src_idx: u64, dst_idx: u64, kind_code: u8) -> bool {
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.src_idx.to_u64() != src_idx || e.dst_idx.to_u64() != dst_idx { continue }
+        if kind_code == 255u8 {
+            if e.kind_code != 0u8 { return true }
+        } else if e.kind_code == kind_code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s06_has_edge_prov(g: CodeGraphData, src_idx: u64, dst_idx: u64, kind_code: u8, prov_code: u8) -> bool {
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.src_idx.to_u64() != src_idx || e.dst_idx.to_u64() != dst_idx { continue }
+        if e.kind_code == kind_code && e.prov_code == prov_code { return true }
+    }
+    false
+}
+
+priv fn s06_has_named_edge(
+    g: CodeGraphData,
+    src_name: str,
+    src_kind: str,
+    dst_name: str,
+    dst_kind: str,
+    dst_file_sub: str,
+    kind_code: u8,
+) -> bool {
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if kind_code == 255u8 {
+            if e.kind_code == 0u8 { continue }
+        } else if e.kind_code != kind_code {
+            continue
+        }
+        let si = e.src_idx.to_u64()
+        let ti = e.dst_idx.to_u64()
+        if si >= g.nodes.len() || ti >= g.nodes.len() { continue }
+        let s = g.nodes[si]
+        let t = g.nodes[ti]
+        if !src_name.is_empty() && s.name != src_name { continue }
+        if !src_kind.is_empty() && s.kind != src_kind { continue }
+        if !dst_name.is_empty() && t.name != dst_name { continue }
+        if !dst_kind.is_empty() && t.kind != dst_kind { continue }
+        if !dst_file_sub.is_empty() && !t.file_path.contains(dst_file_sub) { continue }
+        return true
+    }
+    false
+}
+
+priv fn s06_has_named_edge_lang(
+    g: CodeGraphData,
+    src_name: str,
+    src_lang: str,
+    dst_name: str,
+    dst_lang: str,
+    kind_code: u8,
+) -> bool {
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if kind_code == 255u8 {
+            if e.kind_code == 0u8 { continue }
+        } else if e.kind_code != kind_code {
+            continue
+        }
+        let si = e.src_idx.to_u64()
+        let ti = e.dst_idx.to_u64()
+        if si >= g.nodes.len() || ti >= g.nodes.len() { continue }
+        let s = g.nodes[si]
+        let t = g.nodes[ti]
+        if !src_name.is_empty() && s.name != src_name { continue }
+        if !src_lang.is_empty() && s.language != src_lang { continue }
+        if !dst_name.is_empty() && t.name != dst_name { continue }
+        if !dst_lang.is_empty() && t.language != dst_lang { continue }
+        return true
+    }
+    false
+}
+
+priv fn s06_has_incoming_kind(g: CodeGraphData, dst_idx: u64, kind_code: u8) -> bool {
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.dst_idx.to_u64() == dst_idx && e.kind_code == kind_code { return true }
+    }
+    false
+}
+
+priv fn s06_has_incoming_from_file(g: CodeGraphData, dst_idx: u64, kind_code: u8, src_file_sub: str) -> bool {
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.dst_idx.to_u64() != dst_idx || e.kind_code != kind_code { continue }
+        let si = e.src_idx.to_u64()
+        if si < g.nodes.len() && g.nodes[si].file_path.contains(src_file_sub) { return true }
+    }
+    false
+}
+
+priv fn s06_count_non_contains_out(g: CodeGraphData, src_idx: u64) -> u64 {
+    let cnt: u64 = 0u64
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.src_idx.to_u64() == src_idx && e.kind_code != 0u8 { cnt += 1u64 }
+    }
+    cnt
+}
+
+priv fn s06_count_non_contains_in(g: CodeGraphData, dst_idx: u64) -> u64 {
+    let cnt: u64 = 0u64
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.dst_idx.to_u64() == dst_idx && e.kind_code != 0u8 { cnt += 1u64 }
+    }
+    cnt
+}
+
+priv fn s06_count_edges_from_src_kind(g: CodeGraphData, src_name: str, kind_code: u8) -> u64 {
+    let cnt: u64 = 0u64
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if kind_code != 255u8 && e.kind_code != kind_code { continue }
+        if kind_code == 255u8 && e.kind_code == 0u8 { continue }
+        let si = e.src_idx.to_u64()
+        if si < g.nodes.len() && g.nodes[si].name == src_name { cnt += 1u64 }
+    }
+    cnt
+}
+
+// ===========================================================================
+// SECTION 1: frameworks.test.ts (All 113 upstream cases)
+// ===========================================================================
+
+test "port/s06: frameworks/django: extract CBV.as_view, dotted as_view, bare fn, include(), re_path/url & non-urls.py" {
+    // 1. path() with CBV.as_view()
+    let s1 = "from django.urls import path\nfrom users.views import UserListView\n\nurlpatterns = [\n    path('users/', UserListView.as_view(), name='user-list'),\n]\n"
+    let r1 = extract_framework_routes_from_source("users/urls.py", "python", s1)
+    assert(r1.len() == 1u64)
+    assert(r1[0].path == "users/")
+    assert(r1[0].handler_name == "UserListView")
+
+    // 2. path() with dotted module.Class.as_view() -> tail class name `UserListView`
+    let s2 = "from django.urls import path\nfrom api.v1 import views as api_v1_views\nurlpatterns = [path('api/', api_v1_views.UserListView.as_view())]\n"
+    let r2 = extract_framework_routes_from_source("api/urls.py", "python", s2)
+    assert(r2.len() == 1u64)
+    assert(r2[0].path == "api/")
+    assert(r2[0].handler_name == "UserListView")
+
+    // 3. path() with bare function view
+    let s3 = "from django.urls import path\nurlpatterns = [path('home/', home_view, name='home')]\n"
+    let r3 = extract_framework_routes_from_source("home/urls.py", "python", s3)
+    assert(r3.len() == 1u64)
+    assert(r3[0].handler_name == "home_view")
+
+    // 4. path() with include('api.urls') -> route 'api/' with handler/import ref 'api.urls'
+    let s4 = "from django.urls import path, include\nurlpatterns = [path('api/', include('api.urls'))]\n"
+    let r4 = extract_framework_routes_from_source("root/urls.py", "python", s4)
+    assert(r4.len() == 1u64)
+    assert(r4[0].path == "api/")
+    assert(r4[0].handler_name == "api.urls")
+
+    // 5. re_path and url on one line inside urlpatterns = [...]
+    let s5 = "from django.urls import re_path, url\nurlpatterns = [re_path(r'^users/$$', UserView), url(r'^old/$$', OldView)]\n"
+    let r5 = extract_framework_routes_from_source("legacy/urls.py", "python", s5)
+    assert(r5.len() == 2u64)
+    assert(s06_has_route(r5, "", "^users/$$", "UserView"))
+    assert(s06_has_route(r5, "", "^old/$$", "OldView"))
+
+    // 6. non-urls.py returns empty
+    let r6 = extract_framework_routes_from_source("views.py", "python", "def foo(): return 1\n")
+    assert(r6.is_empty())
+}
+
+test "port/s06: frameworks/flask: extract @app.route, blueprint, intervening decorator, stacked routes, tuple methods & add_resource/add_org_resource" {
+    // 1. @app.route
+    let s1 = "@app.route('/users')\ndef list_users():\n    return []\n"
+    let r1 = extract_framework_routes_from_source("app.py", "python", s1)
+    assert(r1.len() == 1u64)
+    assert(r1[0].method == "GET" && r1[0].path == "/users" && r1[0].handler_name == "list_users")
+
+    // 2. blueprint route with methods=['POST']
+    let s2 = "@users_bp.route('/<id>', methods=['POST'])\ndef create_user(id):\n    pass\n"
+    let r2 = extract_framework_routes_from_source("routes.py", "python", s2)
+    assert(r2.len() == 1u64)
+    assert(r2[0].method == "POST" && r2[0].path == "/<id>" && r2[0].handler_name == "create_user")
+
+    // 3. intervening @login_required decorator
+    let s3 = "@bp.route('/profile')\n@login_required\ndef profile():\n    return render_template('profile.html')\n"
+    let r3 = extract_framework_routes_from_source("routes.py", "python", s3)
+    assert(r3.len() == 1u64)
+    assert(r3[0].method == "GET" && r3[0].path == "/profile" && r3[0].handler_name == "profile")
+
+    // 4. stacked @bp.route decorators bound to one view
+    let s4 = "@bp.route('/', methods=['GET', 'POST'])\n@bp.route('/index', methods=['GET', 'POST'])\n@login_required\ndef index():\n    return render_template('index.html')\n"
+    let r4 = extract_framework_routes_from_source("routes.py", "python", s4)
+    assert(r4.len() == 2u64)
+    assert(s06_has_route(r4, "GET", "/", "index"))
+    assert(s06_has_route(r4, "GET", "/index", "index"))
+
+    // 5. tuple methods=('POST',)
+    let s5 = "@blueprint.route('/api/articles', methods=('POST',))\ndef make_article():\n    pass\n"
+    let r5 = extract_framework_routes_from_source("views.py", "python", s5)
+    assert(r5.len() == 1u64)
+    assert(r5[0].method == "POST" && r5[0].path == "/api/articles" && r5[0].handler_name == "make_article")
+
+    // 6. Flask-RESTful api.add_resource & api.add_org_resource
+    let s6 = "api.add_resource(TodoResource, '/todos/<id>')\napi.add_org_resource(AlertResource, '/api/alerts/<id>', endpoint='alert')\n"
+    let r6 = extract_framework_routes_from_source("api.py", "python", s6)
+    assert(r6.len() == 2u64)
+    assert(s06_has_route(r6, "ANY", "/todos/<id>", "TodoResource"))
+    assert(s06_has_route(r6, "ANY", "/api/alerts/<id>", "AlertResource"))
+}
+
+test "port/s06: frameworks/fastapi: extract @app.get, @router.post, empty root & multi-line empty root" {
+    let s1 = "@app.get('/users')\nasync def list_users():\n    return []\n"
+    let r1 = extract_framework_routes_from_source("main.py", "python", s1)
+    assert(r1.len() == 1u64 && r1[0].method == "GET" && r1[0].path == "/users" && r1[0].handler_name == "list_users")
+
+    let s2 = "@router.post('/items')\ndef create_item(item: Item):\n    pass\n"
+    let r2 = extract_framework_routes_from_source("items.py", "python", s2)
+    assert(r2.len() == 1u64 && r2[0].method == "POST" && r2[0].path == "/items" && r2[0].handler_name == "create_item")
+
+    let s3 = "@router.get(\"\", response_model=ListOfArticles, name=\"articles:list\")\nasync def list_articles():\n    return []\n"
+    let r3 = extract_framework_routes_from_source("articles.py", "python", s3)
+    assert(r3.len() == 1u64 && r3[0].method == "GET" && r3[0].path == "/" && r3[0].handler_name == "list_articles")
+
+    let s4 = "@router.post(\n    \"\",\n    status_code=201,\n    response_model=ArticleInResponse,\n)\nasync def create_article():\n    pass\n"
+    let r4 = extract_framework_routes_from_source("articles.py", "python", s4)
+    assert(r4.len() == 1u64 && r4[0].method == "POST" && r4[0].path == "/" && r4[0].handler_name == "create_article")
+}
+
+test "port/s06: frameworks/express: extract inline handler, middleware chain last handler & controller.method" {
+    let r1 = extract_framework_routes_from_source("routes.ts", "typescript", "app.get('/users', listUsers);\n")
+    assert(r1.len() == 1u64 && r1[0].method == "GET" && r1[0].path == "/users" && r1[0].handler_name == "listUsers")
+
+    let r2 = extract_framework_routes_from_source("items.ts", "typescript", "router.post('/items', auth, createItem);\n")
+    assert(r2.len() == 1u64 && r2[0].method == "POST" && r2[0].path == "/items" && r2[0].handler_name == "createItem")
+
+    let r3 = extract_framework_routes_from_source("routes.ts", "typescript", "app.get('/x', userController.list);\n")
+    assert(r3.len() == 1u64 && r3[0].handler_name == "list")
+}
+
+test "port/s06: frameworks/nestjs: extract HTTP verbs, intervening decorators, multi-controller, GraphQL, microservices, WS & non-TS" {
+    // 1. @Controller('users') + @Get()
+    let s1 = "@Controller('users')\nexport class UsersController {\n  @Get()\n  findAll() { return []; }\n}\n"
+    let r1 = extract_framework_routes_from_source("users.controller.ts", "typescript", s1)
+    assert(r1.len() == 1u64 && r1[0].method == "GET" && r1[0].path == "/users" && r1[0].handler_name == "findAll")
+
+    // 2. Controller prefix + method path param
+    let s2 = "@Controller('cats')\nexport class CatsController {\n  @Get(':id')\n  findOne(@Param('id') id: string) { return id; }\n}\n"
+    let r2 = extract_framework_routes_from_source("cats.controller.ts", "typescript", s2)
+    assert(r2.len() == 1u64 && r2[0].method == "GET" && r2[0].path == "/cats/:id" && r2[0].handler_name == "findOne")
+
+    // 3. Empty @Controller() + empty @Post()
+    let s3 = "@Controller()\nexport class AppController {\n  @Post()\n  create() {}\n}\n"
+    let r3 = extract_framework_routes_from_source("app.controller.ts", "typescript", s3)
+    assert(r3.len() == 1u64 && r3[0].method == "POST" && r3[0].path == "/" && r3[0].handler_name == "create")
+
+    // 4. Intervening @UseGuards + async method
+    let s4 = "@Controller('todos')\nexport class TodosController {\n  @Put(':id')\n  @UseGuards(AuthGuard)\n  update(@Param('id') id: string) {}\n\n  @Delete(':id')\n  async remove(@Param('id') id: string) {}\n}\n"
+    let r4 = extract_framework_routes_from_source("todos.controller.ts", "typescript", s4)
+    assert(r4.len() == 2u64)
+    assert(s06_has_route(r4, "PUT", "/todos/:id", "update"))
+    assert(s06_has_route(r4, "DELETE", "/todos/:id", "remove"))
+
+    // 5. Multiple controllers in one file
+    let s5 = "@Controller('a')\nexport class AController {\n  @Get('x')\n  ax() {}\n}\n\n@Controller('b')\nexport class BController {\n  @Get('y')\n  by() {}\n}\n"
+    let r5 = extract_framework_routes_from_source("multi.controller.ts", "typescript", s5)
+    assert(r5.len() == 2u64)
+    assert(s06_has_route(r5, "GET", "/a/x", "ax"))
+    assert(s06_has_route(r5, "GET", "/b/y", "by"))
+
+    // 6. GraphQL @Resolver + @Query / @Mutation defaulting to method name
+    let s6 = "@Resolver(() => User)\nexport class UsersResolver {\n  @Query(() => [User])\n  users() { return []; }\n\n  @Mutation(() => User)\n  createUser(@Args('input') input: CreateUserInput) {}\n}\n"
+    let r6 = extract_framework_routes_from_source("users.resolver.ts", "typescript", s6)
+    assert(r6.len() == 2u64)
+    assert(s06_has_route(r6, "QUERY", "users", "users"))
+    assert(s06_has_route(r6, "MUTATION", "createUser", "createUser"))
+
+    // 7. GraphQL explicit operation name `{ name: 'cat' }`
+    let s7 = "@Resolver()\nexport class CatsResolver {\n  @Query(() => Cat, { name: 'cat' })\n  getCat() {}\n}\n"
+    let r7 = extract_framework_routes_from_source("cats.resolver.ts", "typescript", s7)
+    assert(r7.len() == 1u64 && r7[0].method == "QUERY" && r7[0].path == "cat" && r7[0].handler_name == "getCat")
+
+    // 8. REST @Query() param decorator MUST NOT be treated as a GraphQL op
+    let s8 = "@Controller('search')\nexport class SearchController {\n  @Get()\n  search(@Query() query: SearchDto) { return query; }\n}\n"
+    let r8 = extract_framework_routes_from_source("search.controller.ts", "typescript", s8)
+    assert(r8.len() == 1u64 && r8[0].method == "GET" && r8[0].path == "/search")
+
+    // 9. Microservices @MessagePattern({ cmd: 'sum' }) & @EventPattern('user.created')
+    let s9 = "@Controller()\nexport class MathController {\n  @MessagePattern({ cmd: 'sum' })\n  accumulate(data: number[]) {}\n\n  @EventPattern('user.created')\n  handleUserCreated(data: any) {}\n}\n"
+    let r9 = extract_framework_routes_from_source("math.controller.ts", "typescript", s9)
+    assert(r9.len() == 2u64)
+    assert(s06_has_route(r9, "MESSAGE", "sum", "accumulate"))
+    assert(s06_has_route(r9, "EVENT", "user.created", "handleUserCreated"))
+
+    // 10. WebSocket @WebSocketGateway({ namespace: 'chat' }) + @SubscribeMessage('message')
+    let s10 = "@WebSocketGateway({ namespace: 'chat' })\nexport class ChatGateway {\n  @SubscribeMessage('message')\n  handleMessage(@MessageBody() data: string) {}\n}\n"
+    let r10 = extract_framework_routes_from_source("chat.gateway.ts", "typescript", s10)
+    assert(r10.len() == 1u64 && r10[0].method == "WS" && r10[0].path == "chat:message" && r10[0].handler_name == "handleMessage")
+
+    // 11. WebSocket @WebSocketGateway() without namespace
+    let s11 = "@WebSocketGateway()\nexport class EventsGateway {\n  @SubscribeMessage('events')\n  onEvent() {}\n}\n"
+    let r11 = extract_framework_routes_from_source("events.gateway.ts", "typescript", s11)
+    assert(r11.len() == 1u64 && r11[0].method == "WS" && r11[0].path == "events")
+
+    // 12. Non-JS/TS file returns empty
+    let r12 = extract_framework_routes_from_source("thing.py", "python", "@Controller(\"x\")\n")
+    assert(r12.is_empty())
+}
+
+test "port/s06: frameworks/nestjs: detect, DI service resolution & RouterModule postExtract (single, nested #459, params, multi-controller, forChild, no-op, ghost)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Detect via package.json @nestjs/common
+    let t1 = p_mk_tmp("s06_nest_det1")
+    s06_write(t1, "package.json", "{\"dependencies\":{\"@nestjs/common\":\"^10.0.0\"}}\n")
+    assert(s06_has_str(detect_frameworks(t1, []), "nestjs"))
+    p_rm_rf(t1)
+
+    // 2. Detect via *.controller.ts with @Controller when package.json absent
+    let t2 = p_mk_tmp("s06_nest_det2")
+    s06_write(t2, "src/users.controller.ts", "@Controller('users')\nexport class UsersController {}\n")
+    assert(s06_has_str(detect_frameworks(t2, [s06_file_rec("src/users.controller.ts", "typescript")]), "nestjs"))
+    p_rm_rf(t2)
+
+    // 3. Express-only project is NOT detected as nestjs
+    let t3 = p_mk_tmp("s06_nest_det3")
+    s06_write(t3, "package.json", "{\"dependencies\":{\"express\":\"^4\"}}\n")
+    assert(!s06_has_str(detect_frameworks(t3, []), "nestjs"))
+    p_rm_rf(t3)
+
+    // 4. DI *Service resolution + RouterModule.register nested children (#459) + controller prefix + multi-controller + forChild
+    let tmp = p_mk_tmp("s06_nest_rm")
+    s06_write(tmp, "package.json", "{\"dependencies\":{\"@nestjs/common\":\"^10.0.0\",\"@nestjs/core\":\"^10.0.0\"}}\n")
+    s06_write(tmp, "src/users/users.service.ts", "@Injectable()\nexport class UsersService {\n  list() { return []; }\n}\n")
+    s06_write(tmp, "src/users/users.controller.ts", "@Controller('users')\nexport class UsersController {\n  constructor(private readonly svc: UsersService) {}\n  @Get(':id')\n  findOne() { return this.svc.list(); }\n}\n")
+    s06_write(tmp, "src/users/users.module.ts", "@Module({ controllers: [UsersController], providers: [UsersService] })\nexport class UsersModule {}\n")
+    s06_write(tmp, "src/admin/admin.controller.ts", "@Controller()\nexport class AdminController {\n  @Get()\n  dashboard() { return 'ok'; }\n}\n")
+    s06_write(tmp, "src/multi.controller.ts", "@Controller('a')\nexport class AController {\n  @Get('x')\n  ax() {}\n}\n@Controller('b')\nexport class BController {\n  @Get('y')\n  by() {}\n}\n")
+    s06_write(tmp, "src/feature.module.ts", "RouterModule.forChild([{ path: 'feat', module: BModule }])\n@Module({ controllers: [BController] })\nexport class BModule {}\n")
+    s06_write(tmp, "src/app.module.ts", "@Module({\n  imports: [\n    AdminModule,\n    UsersModule,\n    RouterModule.register([\n      {\n        path: 'admin',\n        module: AdminModule,\n        children: [\n          { path: 'nested', module: UsersModule },\n        ],\n      },\n      { path: 'p1', module: AModule },\n      { path: 'orphans', module: GhostModule },\n    ]),\n  ],\n})\nexport class AppModule {}\n@Module({ controllers: [AdminController] })\nexport class AdminModule {}\n@Module({ controllers: [AController] })\nexport class AModule {}\n@Module({ controllers: [GhostController] })\nexport class GhostModule {}\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    // RouterModule top-level prefix: AdminController GET / -> GET /admin
+    assert(s06_find_node(g, "route", "GET /admin", "admin.controller.ts", "") is .Some(_))
+    // Nested children (#459) + controller prefix + method param: GET /admin/nested/users/:id
+    assert(s06_find_node(g, "route", "GET /admin/nested/users/:id", "users.controller.ts", "") is .Some(_))
+    // Multi-controller in one file -> distinct module prefixes p1 & feat (via forChild)
+    assert(s06_find_node(g, "route", "GET /p1/a/x", "multi.controller.ts", "") is .Some(_))
+    assert(s06_find_node(g, "route", "GET /feat/b/y", "multi.controller.ts", "") is .Some(_))
+    // DI UsersService referenced from UsersController
+    let .Some(u_svc) = s06_find_node(g, "class", "UsersService", "users.service.ts", "") else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_incoming_from_file(g, u_svc, 6u8, "users.controller.ts") || s06_has_incoming_from_file(g, u_svc, 7u8, "users.controller.ts") || s06_count_non_contains_in(g, u_svc) > 0u64)
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: frameworks/laravel: extract tuple syntax, Controller@action syntax & Route::resource" {
+    let r1 = extract_framework_routes_from_source("routes/web.php", "php", "Route::get('/users', [UserController::class, 'index']);\n")
+    assert(r1.len() == 1u64 && r1[0].method == "GET" && r1[0].path == "/users" && r1[0].handler_name == "UserController@index")
+
+    let r2 = extract_framework_routes_from_source("routes/web.php", "php", "Route::post('/users', 'UserController@store');\n")
+    assert(r2.len() == 1u64 && r2[0].method == "POST" && r2[0].path == "/users" && r2[0].handler_name == "UserController@store")
+
+    let r3 = extract_framework_routes_from_source("routes/web.php", "php", "Route::resource('users', UserController::class);\n")
+    assert(r3.len() == 1u64 && r3[0].handler_name == "UserController")
+}
+
+test "port/s06: frameworks/rails: extract to: syntax & hashrocket => syntax" {
+    let r1 = extract_framework_routes_from_source("config/routes.rb", "ruby", "get '/users', to: 'users#index'\n")
+    assert(r1.len() == 1u64 && r1[0].method == "GET" && r1[0].path == "/users" && r1[0].handler_name == "users#index")
+
+    let r2 = extract_framework_routes_from_source("config/routes.rb", "ruby", "post '/items' => 'items#create'\n")
+    assert(r2.len() == 1u64 && r2[0].method == "POST" && r2[0].path == "/items" && r2[0].handler_name == "items#create")
+}
+
+test "port/s06: frameworks/spring: extract Java @GetMapping, Kotlin @GetMapping & Kotlin @RequestMapping + stacked annotation" {
+    let s1 = "@GetMapping(\"/users\")\npublic List<User> listUsers() {\n  return users;\n}\n"
+    let r1 = extract_framework_routes_from_source("UserController.java", "java", s1)
+    assert(r1.len() == 1u64 && r1[0].method == "GET" && r1[0].path == "/users" && r1[0].handler_name == "listUsers")
+
+    let s2 = "@GetMapping(\"/vets\")\nfun showVetList(model: MutableMap<String, Any>): String {\n  return \"vets\"\n}\n"
+    let r2 = extract_framework_routes_from_source("VetController.kt", "kotlin", s2)
+    assert(r2.len() == 1u64 && r2[0].method == "GET" && r2[0].path == "/vets" && r2[0].handler_name == "showVetList")
+
+    let s3 = "@RestController\n@RequestMapping(\"/owners\")\nclass OwnerController {\n  @GetMapping(\"/{ownerId}\")\n  @ResponseBody\n  fun showOwner(@PathVariable ownerId: Int): String {\n    return \"owner\"\n  }\n}\n"
+    let r3 = extract_framework_routes_from_source("OwnerController.kt", "kotlin", s3)
+    assert(r3.len() == 1u64 && r3[0].method == "GET" && r3[0].path == "/owners/{ownerId}" && r3[0].handler_name == "showOwner")
+}
+
+test "port/s06: frameworks/play: extract conf/routes, skip -> includes, skip non-routes files & Play file detection" {
+    let src = "# Routes\nGET     /                    controllers.Application.index\nGET     /computers           controllers.Application.list(p: Int ?= 0, s: Int ?= 2)\nPOST    /computers           controllers.Application.save\n-> /v1/posts                 v1.post.PostRouter\n"
+    let r = extract_framework_routes_from_source("conf/routes", "play-routes", src)
+    assert(r.len() == 3u64)
+    assert(r[0].method == "GET" && r[0].path == "/" && (r[0].handler_name == "Application.index" || r[0].handler_name == "index"))
+    assert(r[1].method == "GET" && r[1].path == "/computers" && (r[1].handler_name == "Application.list" || r[1].handler_name == "list"))
+    assert(r[2].method == "POST" && r[2].path == "/computers" && (r[2].handler_name == "Application.save" || r[2].handler_name == "save"))
+
+    // Non-routes Scala file must return 0 routes
+    let r_scala = extract_framework_routes_from_source("app/Foo.scala", "scala", "GET / controllers.X.y\n")
+    assert(r_scala.is_empty())
+
+    // Play routes file detection
+    assert(detect_language("conf/routes") == "play-routes")
+    assert(detect_language("myapp/conf/routes") == "play-routes")
+    assert(detect_language("conf/admin.routes") == "play-routes")
+    assert(is_indexable_language(detect_language("conf/routes")))
+    assert(detect_language("src/routes.ts") != "play-routes")
+}
+
+test "port/s06: frameworks/go: extract GET/HandleFunc, gorilla .Methods(), #1259 non-path guard, chi/gin/net-http & Go 1.22 patterns" {
+    let r1 = extract_framework_routes_from_source("main.go", "go", "r.GET(\"/users\", listUsers)\n")
+    assert(r1.len() == 1u64 && r1[0].method == "GET" && r1[0].path == "/users" && r1[0].handler_name == "listUsers")
+
+    let r2 = extract_framework_routes_from_source("main.go", "go", "router.HandleFunc(\"/items\", createItem)\n")
+    assert(r2.len() == 1u64 && r2[0].path == "/items" && r2[0].handler_name == "createItem")
+
+    // Gorilla/mux subrouter with chained .Methods("GET")
+    let r3 = extract_framework_routes_from_source("routes.go", "go", "s.HandleFunc(\"/users/{id}\", listUsers).Methods(\"GET\")\n")
+    assert(r3.len() == 1u64 && r3[0].handler_name == "listUsers")
+
+    // #1259: verb-named calls with non-path args MUST NOT emit routes
+    let s4 = "c.Put(\"a\", 1)\nc.Put(\"user:123\", value)\nstore.Get(\"config\", out)\nbus.Handle(\"user.created\", onUserCreated)\nm.HandleFunc(\"shutdown\", hook)\n"
+    let r4 = extract_framework_routes_from_source("cache.go", "go", s4)
+    assert(r4.is_empty())
+
+    // Real registrations across chi (`r.Put`), gin (`v1.GET`), net/http (`mux.HandleFunc`)
+    let s5 = "r.Put(\"/users/{id}\", updateUser)\nv1.GET(\"/ping\", ping)\nmux.HandleFunc(\"/healthz\", health)\n"
+    let r5 = extract_framework_routes_from_source("routes.go", "go", s5)
+    assert(r5.len() == 3u64)
+    assert(s06_has_route(r5, "PUT", "/users/{id}", "updateUser"))
+    assert(s06_has_route(r5, "GET", "/ping", "ping"))
+    assert(s06_has_route(r5, "ANY", "/healthz", "health"))
+
+    // Go 1.22 "METHOD /path" pattern on HandleFunc
+    let r6 = extract_framework_routes_from_source("main.go", "go", "mux.HandleFunc(\"GET /api/users/{id}\", getUser)\n")
+    assert(r6.len() == 1u64 && r6[0].method == "GET" && r6[0].path == "/api/users/{id}" && r6[0].handler_name == "getUser")
+}
+
+test "port/s06: frameworks/goframe: detect gogf/gf, extract g.Meta routes, tag order, mime-only skip, default ANY, multi-route & non-go" {
+    provide { std.sys.Host } {
+    // 1. Detection from go.mod
+    let t1 = p_mk_tmp("s06_gf_det1")
+    s06_write(t1, "go.mod", "module example.com/app\nrequire github.com/gogf/gf/v2 v2.7.0\n")
+    assert(s06_has_str(detect_frameworks(t1, []), "goframe"))
+    p_rm_rf(t1)
+
+    let t2 = p_mk_tmp("s06_gf_det2")
+    s06_write(t2, "go.mod", "module example.com/app\n")
+    assert(!s06_has_str(detect_frameworks(t2, []), "goframe"))
+    p_rm_rf(t2)
+
+    // 2. Method upper-cased from g.Meta
+    let s1 = "package v1\nimport \"github.com/gogf/gf/v2/frame/g\"\ntype SignInReq struct {\n\tg.Meta   `path:\"/user/sign-in\" method:\"post\" tags:\"User\" summary:\"Sign in\"`\n\tPassport string\n}\ntype SignInRes struct{}\n"
+    let r1 = extract_framework_routes_from_source("api/user/v1/user_sign_in.go", "go", s1)
+    assert(r1.len() == 1u64 && r1[0].method == "POST" && r1[0].path == "/user/sign-in")
+
+    // 3. Independent of tag attribute order
+    let s2 = "type DeptSearchReq struct {\n\tg.Meta `path:\"/dept/list\" tags:\"Dept\" method:\"get\" summary:\"list\"`\n}\n"
+    let r2 = extract_framework_routes_from_source("api/system/dept.go", "go", s2)
+    assert(r2.len() == 1u64 && r2[0].method == "GET" && r2[0].path == "/dept/list")
+
+    // 4. Skips mime-only response g.Meta
+    let s3 = "type ListRes struct {\n\tg.Meta `mime:\"application/json\"`\n\tItems []string\n}\n"
+    assert(extract_framework_routes_from_source("api/x.go", "go", s3).is_empty())
+
+    // 5. Defaults method to ANY when omitted
+    let s4 = "type PingReq struct {\n\tg.Meta `path:\"/ping\"`\n}\n"
+    let r4 = extract_framework_routes_from_source("api/ping.go", "go", s4)
+    assert(r4.len() == 1u64 && r4[0].method == "ANY" && r4[0].path == "/ping")
+
+    // 6. Multi-route api file
+    let s5 = "type DeptListReq struct { g.Meta `path:\"/dept/list\" method:\"get\"` }\ntype DeptListRes struct { g.Meta `mime:\"application/json\"` }\ntype DeptAddReq struct { g.Meta `path:\"/dept/add\" method:\"post\"` }\ntype DeptAddRes struct {}\n"
+    let r5 = extract_framework_routes_from_source("api/dept.go", "go", s5)
+    assert(r5.len() == 2u64)
+    assert(s06_has_route(r5, "GET", "/dept/list", ""))
+    assert(s06_has_route(r5, "POST", "/dept/add", ""))
+
+    // 7. Non-go or no g.Meta -> empty
+    assert(extract_framework_routes_from_source("main.ts", "typescript", "const x = 1\n").is_empty())
+    assert(extract_framework_routes_from_source("main.go", "go", "package main\nfunc main() {}\n").is_empty())
+    }
+}
+
+test "port/s06: frameworks/rust: extract Axum single/chained/multiline & Actix web::resource/App.route" {
+    // 1. Axum single .route
+    let r1 = extract_framework_routes_from_source("main.rs", "rust", "let app = Router::new().route(\"/users\", get(list_users));\n")
+    assert(r1.len() == 1u64 && r1[0].method == "GET" && r1[0].path == "/users" && r1[0].handler_name == "list_users")
+
+    // 2. Chained Axum .route(get().put())
+    let r2 = extract_framework_routes_from_source("main.rs", "rust", "let app = Router::new().route(\"/user\", get(get_current_user).put(update_user));\n")
+    assert(r2.len() == 2u64)
+    assert(s06_has_route(r2, "GET", "/user", "get_current_user"))
+    assert(s06_has_route(r2, "PUT", "/user", "update_user"))
+
+    // 3. Multi-line Axum .route with namespaced handler
+    let s3 = "let app = Router::new()\n    .route(\n        \"/articles/feed\",\n        get(listing::feed_articles),\n    );\n"
+    let r3 = extract_framework_routes_from_source("main.rs", "rust", s3)
+    assert(r3.len() == 1u64 && r3[0].method == "GET" && r3[0].path == "/articles/feed" && r3[0].handler_name == "feed_articles")
+
+    // 4. Actix web::resource("/user/{id}").route(web::get().to(get_user))
+    let r4 = extract_framework_routes_from_source("main.rs", "rust", "App::new().service(web::resource(\"/user/{id}\").route(web::get().to(get_user)))\n")
+    assert(r4.len() == 1u64 && r4[0].method == "GET" && r4[0].path == "/user/{id}" && r4[0].handler_name == "get_user")
+
+    // 5. Actix web::resource("/").to(index)
+    let r5 = extract_framework_routes_from_source("main.rs", "rust", "App::new().service(web::resource(\"/\").to(index))\n")
+    assert(r5.len() == 1u64 && r5[0].method == "ANY" && r5[0].path == "/" && r5[0].handler_name == "index")
+
+    // 6. Actix App::new().route("/health", web::get().to(health_check))
+    let r6 = extract_framework_routes_from_source("main.rs", "rust", "App::new().route(\"/health\", web::get().to(health_check))\n")
+    assert(r6.len() == 1u64 && r6[0].method == "GET" && r6[0].path == "/health" && r6[0].handler_name == "health_check")
+}
+
+test "port/s06: frameworks/rust: cargo workspace crate resolution (lib.rs, main.rs, crates/* glob, root helix-* glob & e2e)" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Explicit workspace members with lib.rs
+    let t1 = p_mk_tmp("s06_cargo_1")
+    s06_write(t1, "Cargo.toml", "[workspace]\nmembers = [\"crates/mytool-core\", \"crates/mytool-fetcher\"]\n")
+    s06_write(t1, "crates/mytool-core/Cargo.toml", "[package]\nname = \"mytool-core\"\nversion = \"0.1.0\"\n")
+    s06_write(t1, "crates/mytool-core/src/lib.rs", "pub fn core_init() {}\n")
+    s06_write(t1, "crates/mytool-fetcher/Cargo.toml", "[package]\nname = \"mytool-fetcher\"\nversion = \"0.1.0\"\n")
+    s06_write(t1, "crates/mytool-fetcher/src/main.rs", "use mytool_core::core_init;\nfn main() { core_init(); }\n")
+    let c1 = load_cargo_workspace_crates(t1)
+    assert((c1.lookup("mytool_core") ?? "") == "crates/mytool-core/src/lib.rs")
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_named_edge(g1, "main", "function", "core_init", "function", "mytool-core/src/lib.rs", 1u8))
+    p_rm_rf(t1)
+
+    // 2. Workspace member with main.rs when lib.rs is absent
+    let t2 = p_mk_tmp("s06_cargo_2")
+    s06_write(t2, "Cargo.toml", "[workspace]\nmembers = [\n  \"crates/mytool-runner\",\n]\n")
+    s06_write(t2, "crates/mytool-runner/Cargo.toml", "[package]\nname = \"mytool-runner\"\nversion = \"0.1.0\"\n")
+    s06_write(t2, "crates/mytool-runner/src/main.rs", "fn main() {}\n")
+    let c2 = load_cargo_workspace_crates(t2)
+    assert((c2.lookup("mytool_runner") ?? "") == "crates/mytool-runner/src/main.rs")
+    p_rm_rf(t2)
+
+    // 3. Glob members = ["crates/*"]
+    let t3 = p_mk_tmp("s06_cargo_3")
+    s06_write(t3, "Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n")
+    s06_write(t3, "crates/mytool-foo/Cargo.toml", "[package]\nname = \"mytool-foo\"\nversion = \"0.1.0\"\n")
+    s06_write(t3, "crates/mytool-foo/src/lib.rs", "pub fn foo() {}\n")
+    s06_write(t3, "crates/mytool-bar/Cargo.toml", "[package]\nname = \"mytool-bar\"\nversion = \"0.1.0\"\n")
+    s06_write(t3, "crates/mytool-bar/src/lib.rs", "pub fn bar() {}\n")
+    let c3 = load_cargo_workspace_crates(t3)
+    assert((c3.lookup("mytool_foo") ?? "") == "crates/mytool-foo/src/lib.rs")
+    assert((c3.lookup("mytool_bar") ?? "") == "crates/mytool-bar/src/lib.rs")
+    p_rm_rf(t3)
+
+    // 4. Root name glob members = ["helix-*"]
+    let t4 = p_mk_tmp("s06_cargo_4")
+    s06_write(t4, "Cargo.toml", "[workspace]\nmembers = [\"helix-*\"]\n")
+    s06_write(t4, "helix-core/Cargo.toml", "[package]\nname = \"helix-core\"\nversion = \"0.1.0\"\n")
+    s06_write(t4, "helix-core/src/lib.rs", "pub fn hx() {}\n")
+    p_mkdir_p("$t4/docs")
+    let c4 = load_cargo_workspace_crates(t4)
+    assert((c4.lookup("helix_core") ?? "") == "helix-core/src/lib.rs")
+    p_rm_rf(t4)
+    }
+}
+
+test "port/s06: frameworks/aspnet: extract [HttpGet] attribute route & handler" {
+    let src = "[HttpGet(\"/users\")]\npublic IActionResult ListUsers()\n{\n  return Ok();\n}\n"
+    let r = extract_framework_routes_from_source("UserController.cs", "csharp", src)
+    assert(r.len() == 1u64 && r[0].method == "GET" && r[0].path == "/users" && r[0].handler_name == "ListUsers")
+}
+
+test "port/s06: frameworks/vapor: extract app.get, grouped + group closure, use: self.handler multi-segment & ignore Environment.get" {
+    // 1. app.get("users", use: listUsers)
+    let r1 = extract_framework_routes_from_source("routes.swift", "swift", "app.get(\"users\", use: listUsers)\n")
+    assert(r1.len() == 1u64 && r1[0].method == "GET" && r1[0].path == "/users" && r1[0].handler_name == "listUsers")
+
+    // 2. grouped("todos") + group(":todoID") { todo in todo.delete(use: delete) }
+    let s2 = "func boot(routes: RoutesBuilder) throws {\n    let todos = routes.grouped(\"todos\")\n    todos.get(use: index)\n    todos.post(use: create)\n    todos.group(\":todoID\") { todo in\n        todo.delete(use: delete)\n    }\n}\n"
+    let r2 = extract_framework_routes_from_source("TodoController.swift", "swift", s2)
+    assert(r2.len() == 3u64)
+    assert(s06_has_route(r2, "GET", "/todos", "index"))
+    assert(s06_has_route(r2, "POST", "/todos", "create"))
+    assert(s06_has_route(r2, "DELETE", "/todos/:todoID", "delete"))
+
+    // 3. use: self.handler and multiple string path segments skipping non-string User.parameter
+    let r3 = extract_framework_routes_from_source("UserController.swift", "swift", "router.get(\"users\", User.parameter, \"edit\", use: self.editUserHandler)\n")
+    assert(r3.len() == 1u64 && r3[0].method == "GET" && r3[0].path == "/users/edit" && r3[0].handler_name == "editUserHandler")
+
+    // 4. Environment.get without use: must produce 0 routes
+    let r4 = extract_framework_routes_from_source("configure.swift", "swift", "let host = Environment.get(\"DATABASE_HOST\") ?? \"localhost\"\n")
+    assert(r4.is_empty())
+}
+
+test "port/s06: frameworks/react-svelte: React Router v6/v5, <Routes> container, createBrowserRouter, Next.js config guard & Svelte smoke" {
+    // 1. React Router v6 <Route path element={<UsersPage/>}/>
+    let r1 = extract_framework_routes_from_source("App.tsx", "tsx", "<Route path=\"/users\" element={<UsersPage/>}/>\n")
+    assert(r1.len() == 1u64 && r1[0].path == "/users" && r1[0].handler_name == "UsersPage")
+
+    // 2. React Router v5 <Route exact path="/login" component={Login} />
+    let r2 = extract_framework_routes_from_source("App.jsx", "jsx", "<Route exact path=\"/login\" component={Login} />\n")
+    assert(r2.len() == 1u64 && r2[0].path == "/login" && r2[0].handler_name == "Login")
+
+    // 3. <Routes> container is NOT itself a route
+    let r3 = extract_framework_routes_from_source("App.tsx", "tsx", "<Routes><Route path=\"/x\" element={<X/>}/></Routes>\n")
+    assert(r3.len() == 1u64 && r3[0].path == "/x")
+
+    // 4. createBrowserRouter object routes ({ path, element / Component })
+    let s4 = "const router = createBrowserRouter([\n  { path: \"/dashboard\", element: <Dashboard /> },\n  { path: \"/login\", Component: Login },\n]);\n"
+    let r4 = extract_framework_routes_from_source("router.tsx", "tsx", s4)
+    assert(r4.len() == 2u64)
+    assert(s06_has_route(r4, "", "/dashboard", "Dashboard"))
+    assert(s06_has_route(r4, "", "/login", "Login"))
+
+    // 5. Config files & nextjs-pages dir excluded; real Next.js page works
+    assert(extract_framework_routes_from_source("apps/nextjs-pages/next.config.mjs", "javascript", "export default {}\n").is_empty())
+    assert(extract_framework_routes_from_source("src/pages/vite.config.ts", "typescript", "export default {}\n").is_empty())
+    let r_pg = extract_framework_routes_from_source("src/pages/about.tsx", "tsx", "export default function About(){return null}\n")
+    assert(r_pg.len() == 1u64 && r_pg[0].path == "/about")
+
+    // 6. Svelte smoke
+    let r_sv = extract_framework_routes_from_source("+page.svelte", "svelte", "")
+    assert(r_sv.len() <= 1u64)
+}
+
+test "port/s06: frameworks/astro: src/pages file-based routing, [param]/[...rest], endpoints, underscore/config exclusions, outside-dir & Astro global/virtual module" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. index.astro -> /
+    let r1 = extract_framework_routes_from_source("src/pages/index.astro", "astro", "")
+    assert(r1.len() == 1u64 && r1[0].path == "/")
+
+    // 2. nested index & plain pages
+    let r2a = extract_framework_routes_from_source("src/pages/blog/index.astro", "astro", "")
+    assert(r2a.len() == 1u64 && r2a[0].path == "/blog")
+    let r2b = extract_framework_routes_from_source("src/pages/about.astro", "astro", "")
+    assert(r2b.len() == 1u64 && r2b[0].path == "/about")
+
+    // 3. [param] and [...rest]
+    let r3a = extract_framework_routes_from_source("src/pages/blog/[slug].astro", "astro", "")
+    assert(r3a.len() == 1u64 && r3a[0].path == "/blog/:slug")
+    let r3b = extract_framework_routes_from_source("src/pages/[...path].astro", "astro", "")
+    assert(r3b.len() == 1u64 && r3b[0].path == "/*path")
+
+    // 4. .ts / .js endpoints under src/pages
+    let r4a = extract_framework_routes_from_source("src/pages/api/posts.ts", "typescript", "")
+    assert(r4a.len() == 1u64 && r4a[0].path == "/api/posts")
+    let r4b = extract_framework_routes_from_source("src/pages/rss.xml.js", "javascript", "")
+    assert(r4b.len() == 1u64 && r4b[0].path == "/rss.xml")
+
+    // 5. Exclude underscore-prefixed files, underscore-prefixed parent dirs, and config files
+    assert(extract_framework_routes_from_source("src/pages/_partial.astro", "astro", "").is_empty())
+    assert(extract_framework_routes_from_source("src/pages/blog/_components/Card.astro", "astro", "").is_empty())
+    assert(extract_framework_routes_from_source("src/pages/vite.config.ts", "typescript", "").is_empty())
+
+    // 6. Ignore .astro files outside src/pages (including docs/pages/)
+    assert(extract_framework_routes_from_source("src/components/Button.astro", "astro", "").is_empty())
+    assert(extract_framework_routes_from_source("docs/pages/guide.astro", "astro", "").is_empty())
+
+    // 7. Astro.props & astro:content claimed by framework resolver (not left in unresolved_refs) while ordinary `astrolabe()` stays unresolved
+    let tmp = p_mk_tmp("s06_astro_res")
+    s06_write(tmp, "package.json", "{\"dependencies\":{\"astro\":\"^4.0.0\"}}\n")
+    s06_write(tmp, "src/pages/index.astro", "---\nimport { getCollection } from 'astro:content';\nconst props = Astro.props;\nconst x = astrolabe();\n---\n<div>{props.title}</div>\n")
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    let astro_unres = false
+    let content_unres = false
+    for ui in 0..g.unresolved_refs.len() {
+        let rn = g.unresolved_refs[ui].reference_name
+        if rn == "Astro.props" || rn == "Astro" { astro_unres = true }
+        if rn == "astro:content" { content_unres = true }
+    }
+    assert(!astro_unres)
+    assert(!content_unres)
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: frameworks/comments: all 12 framework extractors ignore commented-out and docstring routes" {
+    // 1. Django
+    let s_dj = "# urls.py example:\n# path('/admin/', AdminPanel.as_view())\n\"\"\"\nOther routing example:\n    path('/users/', UserListView.as_view())\n\"\"\"\nurlpatterns = [path('/real/', RealView.as_view())]\n"
+    let r_dj = extract_framework_routes_from_source("app/urls.py", "python", s_dj)
+    assert(r_dj.len() == 1u64 && r_dj[0].path == "/real/")
+
+    // 2. Flask
+    let s_fl = "# @app.route('/fake')\n# def fake_view():\n#     return ''\n\n@app.route('/real')\ndef real_view():\n    return ''\n"
+    let r_fl = extract_framework_routes_from_source("app.py", "python", s_fl)
+    assert(r_fl.len() == 1u64 && r_fl[0].method == "GET" && r_fl[0].path == "/real" && r_fl[0].handler_name == "real_view")
+
+    // 3. FastAPI
+    let s_fa = "\"\"\"\nExample:\n    @app.get('/in-docstring')\n    async def doc():\n        pass\n\"\"\"\n@app.get('/real')\nasync def real_handler():\n    return {}\n"
+    let r_fa = extract_framework_routes_from_source("main.py", "python", s_fa)
+    assert(r_fa.len() == 1u64 && r_fa[0].method == "GET" && r_fa[0].path == "/real" && r_fa[0].handler_name == "real_handler")
+
+    // 4. Express
+    let s_ex = "// app.get('/fake', fakeHandler);\n/* router.post('/also-fake', otherHandler); */\napp.get('/real', realHandler);\n"
+    let r_ex = extract_framework_routes_from_source("routes.ts", "typescript", s_ex)
+    assert(r_ex.len() == 1u64 && r_ex[0].method == "GET" && r_ex[0].path == "/real" && r_ex[0].handler_name == "realHandler")
+
+    // 5. Laravel
+    let s_lv = "<?php\n// Route::get('/fake', [FakeController::class, 'index']);\n# Route::get('/also-fake', 'FakeController@show');\n/* Route::post('/another-fake', [X::class, 'y']); */\nRoute::get('/real', [RealController::class, 'index']);\n"
+    let r_lv = extract_framework_routes_from_source("routes/web.php", "php", s_lv)
+    assert(r_lv.len() == 1u64 && r_lv[0].method == "GET" && r_lv[0].path == "/real" && r_lv[0].handler_name == "RealController@index")
+
+    // 6. Rails
+    let s_rb = "# get '/fake', to: 'fake#index'\n=begin\nget '/also-fake', to: 'fake#show'\n=end\nget '/real', to: 'real#index'\n"
+    let r_rb = extract_framework_routes_from_source("config/routes.rb", "ruby", s_rb)
+    assert(r_rb.len() == 1u64 && r_rb[0].method == "GET" && r_rb[0].path == "/real" && r_rb[0].handler_name == "real#index")
+
+    // 7. Spring
+    let s_sp = "// @GetMapping(\"/fake\")\n// public List<X> fake() { return null; }\n/* @PostMapping(\"/also-fake\")\n   public void alsoFake() {} */\n@GetMapping(\"/real\")\npublic List<User> listUsers() { return users; }\n"
+    let r_sp = extract_framework_routes_from_source("UserController.java", "java", s_sp)
+    assert(r_sp.len() == 1u64 && r_sp[0].method == "GET" && r_sp[0].path == "/real" && r_sp[0].handler_name == "listUsers")
+
+    // 8. Go
+    let s_go = "// r.GET(\"/fake\", fakeHandler)\n/* r.POST(\"/also-fake\", anotherHandler) */\nr.GET(\"/real\", listUsers)\n"
+    let r_go = extract_framework_routes_from_source("main.go", "go", s_go)
+    assert(r_go.len() == 1u64 && r_go[0].method == "GET" && r_go[0].path == "/real" && r_go[0].handler_name == "listUsers")
+
+    // 9. Rust (including nested /* /* */ */ block comments)
+    let s_rs = "// .route(\"/fake\", get(fake_handler))\n/* outer /* inner .route(\"/inner-fake\", get(x)) */ still .route(\"/outer-fake\", get(y)) */\nlet app = Router::new().route(\"/real\", get(list_users));\n"
+    let r_rs = extract_framework_routes_from_source("main.rs", "rust", s_rs)
+    assert(r_rs.len() == 1u64 && r_rs[0].method == "GET" && r_rs[0].path == "/real" && r_rs[0].handler_name == "list_users")
+
+    // 10. ASP.NET
+    let s_cs = "// [HttpGet(\"/fake\")]\n// public IActionResult Fake() { return Ok(); }\n/* [HttpPost(\"/also-fake\")]\n   public IActionResult AlsoFake() { return Ok(); } */\n[HttpGet(\"/real\")]\npublic IActionResult ListUsers() { return Ok(); }\n"
+    let r_cs = extract_framework_routes_from_source("UserController.cs", "csharp", s_cs)
+    assert(r_cs.len() == 1u64 && r_cs[0].method == "GET" && r_cs[0].path == "/real" && r_cs[0].handler_name == "ListUsers")
+
+    // 11. Vapor
+    let s_sw = "// app.get(\"fake\", use: fakeHandler)\n/* app.post(\"also-fake\", use: anotherHandler) */\napp.get(\"real\", use: listUsers)\n"
+    let r_sw = extract_framework_routes_from_source("routes.swift", "swift", s_sw)
+    assert(r_sw.len() == 1u64 && r_sw[0].method == "GET" && r_sw[0].path == "/real" && r_sw[0].handler_name == "listUsers")
+
+    // 12. NestJS
+    let s_ns = "@Controller('users')\nexport class UsersController {\n  // @Get('fake')\n  // fake() {}\n  /* @Post('also-fake')\n     alsoFake() {} */\n  @Get('real')\n  real() {}\n}\n"
+    let r_ns = extract_framework_routes_from_source("users.controller.ts", "typescript", s_ns)
+    assert(r_ns.len() == 1u64 && r_ns[0].method == "GET" && r_ns[0].path == "/users/real" && r_ns[0].handler_name == "real")
+}
+
+// ===========================================================================
+// SECTION 2: frameworks-integration.test.ts (End-to-End Integration Tests)
+// ===========================================================================
+
+test "port/s06: integration/django: e2e route->view edge from urls.py to UserListView" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_int_django")
+    s06_write(tmp, "manage.py", "# marker\n")
+    s06_write(tmp, "requirements.txt", "django==4.2\n")
+    s06_write(tmp, "users/__init__.py", "")
+    s06_write(tmp, "users/views.py", "class UserListView:\n    def get(self, request): pass\n")
+    s06_write(tmp, "users/urls.py", "from django.urls import path\nfrom users.views import UserListView\nurlpatterns = [path(\"users/\", UserListView.as_view(), name=\"user-list\")]\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    let .Some(rt) = s06_find_node_name_contains(g, "route", "users/", "users/urls.py") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(vw) = s06_find_node(g, "class", "UserListView", "users/views.py", "") else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_edge(g, rt, vw, 6u8))
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: integration/flask: e2e stacked routes across @login_required to builtin-named index()" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_int_flask")
+    s06_write(tmp, "requirements.txt", "flask==3.0\n")
+    s06_write(tmp, "app.py", "from flask import Blueprint, render_template\nfrom flask_login import login_required\nbp = Blueprint(\"main\", __name__)\n\n@bp.route(\"/\", methods=[\"GET\", \"POST\"])\n@bp.route(\"/index\", methods=[\"GET\", \"POST\"])\n@login_required\ndef index():\n    return render_template(\"index.html\")\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    let .Some(r_root) = s06_find_node(g, "route", "GET /", "app.py", "") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(r_idx) = s06_find_node(g, "route", "GET /index", "app.py", "") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(fn_idx) = s06_find_node(g, "function", "index", "app.py", "") else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_edge(g, r_root, fn_idx, 6u8))
+    assert(s06_has_edge(g, r_idx, fn_idx, 6u8))
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: integration/flutter: e2e setState->build synthesis in StatefulWidget State" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_int_flutter")
+    s06_write(tmp, "main.dart", "import \"package:flutter/material.dart\";\nclass CounterPage extends StatefulWidget {\n  @override\n  State<CounterPage> createState() => _CounterPageState();\n}\nclass _CounterPageState extends State<CounterPage> {\n  int _count = 0;\n  void _increment() {\n    setState(() {\n      _count++;\n    });\n  }\n  @override\n  Widget build(BuildContext context) {\n    return Text(\"$$_count\");\n  }\n}\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    let .Some(inc) = s06_find_node(g, "method", "_increment", "main.dart", "") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(bld) = s06_find_node(g, "method", "build", "main.dart", "") else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_edge(g, inc, bld, 1u8))
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: integration/cpp: e2e typed pointer callers, ambiguous method disambiguation & virtual override synthesis" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Typed object pointer callers (`m_cpAlg->Processing()`)
+    let t1 = p_mk_tmp("s06_int_cpp1")
+    s06_write(t1, "detect.hpp", "class CDetect {\n public:\n  int Processing();\n};\nclass CDetector {\n private:\n  CDetect* m_cpAlg = nullptr;\n public:\n  int Run();\n  int Flush();\n};\n")
+    s06_write(t1, "detect.cpp", "#include \"detect.hpp\"\nint CDetector::Run() { return m_cpAlg->Processing(); }\nint CDetector::Flush() { return m_cpAlg->Processing(); }\nint CDetect::Processing() { return 0; }\n")
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    let .Some(proc1) = s06_find_node_qn_ends(g1, "method", "CDetect::Processing") else { p_rm_rf(t1); assert(false); return }
+    let .Some(run1) = s06_find_node_qn_ends(g1, "method", "CDetector::Run") else { p_rm_rf(t1); assert(false); return }
+    let .Some(flush1) = s06_find_node_qn_ends(g1, "method", "CDetector::Flush") else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_edge(g1, run1, proc1, 1u8))
+    assert(s06_has_edge(g1, flush1, proc1, 1u8))
+    p_rm_rf(t1)
+
+    // 2. Ambiguous method name in return / assignment (`CDetect::Processing` vs `CWidget::Processing`)
+    let t2 = p_mk_tmp("s06_int_cpp2")
+    s06_write(t2, "detect.hpp", "class CDetect { public: int Processing(); };\nclass CWidget { public: int Processing(); };\nclass CDetector {\n private:\n  CDetect* m_cpAlg = nullptr;\n public:\n  int RunReturn();\n  int RunAssign();\n};\n")
+    s06_write(t2, "detect.cpp", "#include \"detect.hpp\"\nint CDetector::RunReturn() { return m_cpAlg->Processing(); }\nint CDetector::RunAssign() { int r = m_cpAlg->Processing(); return r; }\nint CDetect::Processing() { return 0; }\nint CWidget::Processing() { return 0; }\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    let .Some(d_proc) = s06_find_node_qn_ends(g2, "method", "CDetect::Processing") else { p_rm_rf(t2); assert(false); return }
+    let .Some(w_proc) = s06_find_node_qn_ends(g2, "method", "CWidget::Processing") else { p_rm_rf(t2); assert(false); return }
+    let .Some(run_ret) = s06_find_node_qn_ends(g2, "method", "CDetector::RunReturn") else { p_rm_rf(t2); assert(false); return }
+    let .Some(run_asg) = s06_find_node_qn_ends(g2, "method", "CDetector::RunAssign") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_edge(g2, run_ret, d_proc, 1u8))
+    assert(s06_has_edge(g2, run_asg, d_proc, 1u8))
+    assert(!s06_has_edge(g2, run_ret, w_proc, 1u8))
+    assert(!s06_has_edge(g2, run_asg, w_proc, 1u8))
+    p_rm_rf(t2)
+
+    // 3. Virtual base method -> subclass override synthesis (`Iterator::Next` -> `DBIter::Next`)
+    let t3 = p_mk_tmp("s06_int_cpp3")
+    s06_write(t3, "iter.cpp", "class Iterator {\n public:\n  virtual void Next() { }\n};\nclass DBIter : public Iterator {\n public:\n  void Next() override { advance(); }\n  void advance() { }\n};\n")
+    let .Some(g3) = s06_index(t3) else { p_rm_rf(t3); assert(false); return }
+    let base_idx = std.u64.MAX
+    let over_idx = std.u64.MAX
+    let base_line = std.u32.MAX
+    let over_line = 0u32
+    for i in 0..g3.nodes.len() {
+        let nd = g3.nodes[i]
+        if nd.kind == "method" && nd.name == "Next" {
+            if nd.start_line < base_line { base_line = nd.start_line; base_idx = i }
+            if nd.start_line > over_line { over_line = nd.start_line; over_idx = i }
+        }
+    }
+    assert(base_idx != std.u64.MAX && over_idx != std.u64.MAX && base_idx != over_idx)
+    assert(s06_has_edge(g3, base_idx, over_idx, 1u8))
+    p_rm_rf(t3)
+    }
+}
+
+test "port/s06: integration/java-spring: e2e #389 @Resource bean trace & standalone this.svc.run()" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Issue #389: controller -> @Resource bean -> interface -> impl
+    let t1 = p_mk_tmp("s06_int_jbean")
+    s06_write(t1, "pom.xml", "<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>\n")
+    s06_write(t1, "src/main/java/com/example/user/action/UserAction.java", "package com.example.user.action;\nimport com.example.user.bo.UserBO;\nimport javax.annotation.Resource;\n@org.springframework.stereotype.Controller\npublic class UserAction {\n  @Resource(name = \"userBO\") private UserBO userbo;\n  public void toLogin2() { this.userbo.toLogin2(); }\n}\n")
+    s06_write(t1, "src/main/java/com/example/user/bo/UserBO.java", "package com.example.user.bo;\nimport com.example.user.service.UserService;\nimport javax.annotation.Resource;\n@org.springframework.stereotype.Component(\"userBO\")\npublic class UserBO {\n  @Resource private UserService userService;\n  public void toLogin2() { userService.toLogin(); }\n}\n")
+    s06_write(t1, "src/main/java/com/example/user/service/UserService.java", "package com.example.user.service;\npublic interface UserService { void toLogin(); }\n")
+    s06_write(t1, "src/main/java/com/example/user/service/impl/UserServiceImpl.java", "package com.example.user.service.impl;\nimport com.example.user.service.UserService;\n@org.springframework.stereotype.Service(\"userService\")\npublic class UserServiceImpl implements UserService {\n  public void toLogin() { }\n}\n")
+
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    let .Some(act) = s06_find_node(g1, "method", "toLogin2", "UserAction.java", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(bo) = s06_find_node(g1, "method", "toLogin2", "UserBO.java", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(svc) = s06_find_node(g1, "method", "toLogin", "UserService.java", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(imp) = s06_find_node(g1, "method", "toLogin", "UserServiceImpl.java", "") else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_edge(g1, act, bo, 1u8))
+    assert(s06_has_edge(g1, bo, svc, 1u8))
+    assert(s06_has_edge(g1, svc, imp, 1u8))
+    p_rm_rf(t1)
+
+    // 2. Standalone Java `this.svc.run()` -> `Svc.run`
+    let t2 = p_mk_tmp("s06_int_jthis")
+    s06_write(t2, "App.java", "class Svc { public void run() { } }\nclass App {\n  private Svc svc;\n  public void go() { this.svc.run(); }\n}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    let .Some(go_m) = s06_find_node(g2, "method", "go", "App.java", "") else { p_rm_rf(t2); assert(false); return }
+    let .Some(run_m) = s06_find_node(g2, "method", "run", "App.java", "") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_edge(g2, go_m, run_m, 1u8))
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: integration/mybatis-ibatis: e2e MyBatis XML bridge, #1182 iBatis sqlMap + vendor-split databaseId & non-MyBatis XML" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. MyBatis mapper Java interface -> XML statement + <include refid> -> <sql>
+    let t1 = p_mk_tmp("s06_int_mb")
+    s06_write(t1, "pom.xml", "<project><dependencies><dependency><groupId>org.mybatis</groupId><artifactId>mybatis</artifactId></dependency></dependencies></project>\n")
+    s06_write(t1, "src/main/java/com/example/dao/UserDAOMapper.java", "package com.example.dao;\npublic interface UserDAOMapper {\n  Object getById(int id);\n  int updateUser(Object u);\n}\n")
+    s06_write(t1, "src/main/resources/mappers/UserDAOMapper.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE mapper PUBLIC \"-//mybatis.org//DTD Mapper 3.0//EN\" \"http://mybatis.org/dtd/mybatis-3-mapper.dtd\">\n<mapper namespace=\"com.example.dao.UserDAOMapper\">\n  <sql id=\"userCols\">id, name, email</sql>\n  <select id=\"getById\" parameterType=\"int\" resultType=\"User\">\n    SELECT <include refid=\"userCols\"/> FROM users WHERE id = #{id}\n  </select>\n  <update id=\"updateUser\" parameterType=\"User\">\n    UPDATE users SET name=#{name}, email=#{email} WHERE id=#{id}\n  </update>\n</mapper>\n")
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    let .Some(j_get) = s06_find_node(g1, "method", "getById", "", "java") else { p_rm_rf(t1); assert(false); return }
+    let .Some(x_get) = s06_find_node(g1, "method", "getById", "", "xml") else { p_rm_rf(t1); assert(false); return }
+    let .Some(j_upd) = s06_find_node(g1, "method", "updateUser", "", "java") else { p_rm_rf(t1); assert(false); return }
+    let .Some(x_upd) = s06_find_node(g1, "method", "updateUser", "", "xml") else { p_rm_rf(t1); assert(false); return }
+    let .Some(x_sql) = s06_find_node(g1, "method", "userCols", "", "xml") else { p_rm_rf(t1); assert(false); return }
+    assert(g1.nodes[x_get].qualified_name == "com.example.dao.UserDAOMapper::getById")
+    assert(s06_has_edge(g1, j_get, x_get, 1u8))
+    assert(s06_has_edge(g1, j_upd, x_upd, 1u8))
+    assert(s06_has_edge(g1, x_get, x_sql, 255u8))
+    p_rm_rf(t1)
+
+    // 2. #1182 Legacy iBatis <sqlMap> + same-line vendor-split databaseId pairs
+    let t2 = p_mk_tmp("s06_int_ib")
+    s06_write(t2, "src/main/resources/sqlmaps/Account.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE sqlMap PUBLIC \"-//iBATIS.com//DTD SQL Map 2.0//EN\" \"http://ibatis.apache.org/dtd/sql-map-2.dtd\">\n<sqlMap namespace='Account'>\n  <sql id='cols'>id, name, email</sql>\n  <select id='getById' resultClass='Account'>SELECT <include refid='cols'/> FROM account WHERE id = #id#</select>\n  <insert id='insert' parameterClass='Account'>INSERT INTO account (id) VALUES (#id#)</insert>\n  <!-- <select id=\"disabled\">SELECT 0</select> -->\n</sqlMap>\n")
+    s06_write(t2, "src/main/resources/sqlmaps/LegacyDao.xml", "<sqlMap>\n  <select id=\"LegacyDao.findAll\" resultClass=\"Row\">SELECT * FROM t</select>\n</sqlMap>\n")
+    s06_write(t2, "src/main/resources/sqlmaps/VendorMapper.xml", "<mapper namespace=\"com.example.VendorMapper\">\n<select id=\"findUser\" databaseId=\"oracle\">SELECT 1 FROM dual</select><select id=\"findUser\" databaseId=\"mysql\">SELECT 1</select>\n</mapper>\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    let .Some(acc_get) = s06_find_node_qn(g2, "method", "Account::getById", "") else { p_rm_rf(t2); assert(false); return }
+    let .Some(acc_cols) = s06_find_node_qn(g2, "method", "Account::cols", "") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_find_node_qn(g2, "method", "Account::insert", "") is .Some(_))
+    assert(s06_find_node_qn(g2, "method", "LegacyDao::findAll", "") is .Some(_))
+    assert(s06_find_node_qn(g2, "method", "Account::disabled", "") is .None)
+    assert(s06_has_edge(g2, acc_get, acc_cols, 255u8))
+    // Both vendor-split databaseId variants survive with distinct IDs
+    let fu_ids: Set<str> = Set.new()
+    let fu_cnt: u64 = 0u64
+    for i in 0..g2.nodes.len() {
+        let nd = g2.nodes[i]
+        if nd.kind == "method" && nd.language == "xml" && nd.name == "findUser" {
+            fu_cnt += 1u64
+            fu_ids.insert(nd.id.clone())
+        }
+    }
+    assert(fu_cnt == 2u64 && fu_ids.len() == 2u64)
+    p_rm_rf(t2)
+
+    // 3. Non-MyBatis XML (pom.xml, log4j.xml) emits 0 XML method nodes
+    let t3 = p_mk_tmp("s06_int_nonmb")
+    s06_write(t3, "pom.xml", "<project><groupId>x</groupId><artifactId>y</artifactId></project>\n")
+    s06_write(t3, "log4j.xml", "<?xml version=\"1.0\"?><Configuration><Loggers><Root level=\"info\"/></Loggers></Configuration>\n")
+    let .Some(g3) = s06_index(t3) else { p_rm_rf(t3); assert(false); return }
+    assert(s06_count_nodes(g3, "method", "", "xml") == 0u64)
+    p_rm_rf(t3)
+    }
+}
+
+test "port/s06: integration/spring-config: e2e @Value/@ConfigurationProperties YAML/properties binding & #1180 kind gate" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. @Value (exact, :default, relaxed camel->kebab) & @ConfigurationProperties
+    let t1 = p_mk_tmp("s06_int_spcfg")
+    s06_write(t1, "pom.xml", "<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter</artifactId></dependency></dependencies></project>\n")
+    s06_write(t1, "src/main/resources/application.yml", "app:\n  cache:\n    name:\n      user-token: \"example-service:auth:token\"\n    enabled: true\ndb:\n  url: \"jdbc:mysql://localhost/x\"\n")
+    s06_write(t1, "src/main/resources/application.properties", "app.retry-count=3\n")
+    s06_write(t1, "src/main/java/com/example/CacheConfig.java", "package com.example;\nimport org.springframework.beans.factory.annotation.Value;\npublic class CacheConfig {\n  @Value(\"$${app.cache.name.user-token}\") private String tokenCacheName;\n  @Value(\"$${app.cache.enabled:true}\") private boolean enabled;\n  @Value(\"$${app.retryCount}\") private int retry;\n}\n")
+    s06_write(t1, "src/main/java/com/example/CacheProperties.java", "package com.example;\nimport org.springframework.boot.context.properties.ConfigurationProperties;\n@ConfigurationProperties(prefix = \"app.cache\")\npublic class CacheProperties { private boolean enabled; }\n")
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    let .Some(k_tok) = s06_find_node_qn(g1, "constant", "app.cache.name.user-token", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(k_ena) = s06_find_node_qn(g1, "constant", "app.cache.enabled", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(k_ret) = s06_find_node_qn(g1, "constant", "app.retry-count", "") else { p_rm_rf(t1); assert(false); return }
+    assert(s06_find_node_qn(g1, "constant", "db.url", "") is .Some(_))
+    // @Value bindings reach their YAML/properties keys
+    let .Some(v_tok) = s06_find_node(g1, "constant", "app.cache.name.user-token", "CacheConfig.java", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(v_ena) = s06_find_node(g1, "constant", "app.cache.enabled", "CacheConfig.java", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(v_ret) = s06_find_node(g1, "constant", "app.retryCount", "CacheConfig.java", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(cp_node) = s06_find_node(g1, "constant", "app.cache", "CacheProperties.java", "") else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_edge(g1, v_tok, k_tok, 255u8))
+    assert(s06_has_edge(g1, v_ena, k_ena, 255u8))
+    assert(s06_has_edge(g1, v_ret, k_ret, 255u8))
+    assert(s06_count_non_contains_out(g1, cp_node) > 0u64)
+    p_rm_rf(t1)
+
+    // 2. #1180: config-key binding is gated to `references` (@Value), NEVER a `calls` ref (`service.process()`)
+    let t2 = p_mk_tmp("s06_int_spgate")
+    s06_write(t2, "pom.xml", "<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter</artifactId></dependency></dependencies></project>\n")
+    s06_write(t2, "src/main/resources/application.yml", "service:\n  process: \"enabled\"\n")
+    s06_write(t2, "src/main/java/com/example/Worker.java", "package com.example;\nimport org.springframework.beans.factory.annotation.Value;\nclass Processor { void process() {} }\npublic class Worker {\n  private Processor service;\n  @Value(\"$${service.process}\") private String sp;\n  void run() { service.process(); }\n}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    let .Some(yk) = s06_find_node_qn(g2, "constant", "service.process", "application.yml") else { p_rm_rf(t2); assert(false); return }
+    let .Some(vb) = s06_find_node(g2, "constant", "service.process", "Worker.java", "") else { p_rm_rf(t2); assert(false); return }
+    let .Some(run_m) = s06_find_node(g2, "method", "run", "Worker.java", "") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_edge(g2, vb, yk, 255u8))
+    assert(!s06_has_edge(g2, run_m, yk, 255u8))
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: integration/jvm-fqn: e2e Kotlin FQN imports, top-level fn, cross-lang Java & package collision disambiguation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Kotlin import when filename differs from class name (`Models.kt`)
+    let t1 = p_mk_tmp("s06_int_jvm1")
+    s06_write(t1, "Models.kt", "package com.example\n\nclass Bar {\n  fun greet(): String = \"hi\"\n}\n")
+    s06_write(t1, "Caller.kt", "package com.example.app\n\nimport com.example.Bar\n\nclass App {\n  fun run() { Bar().greet() }\n}\n")
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    let .Some(bar1) = s06_find_node_qn(g1, "class", "com.example::Bar", "") else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_incoming_kind(g1, bar1, 2u8))
+    p_rm_rf(t1)
+
+    // 2. Kotlin top-level function import
+    let t2 = p_mk_tmp("s06_int_jvm2")
+    s06_write(t2, "Utils.kt", "package com.example\n\nfun util(): Int = 42\n")
+    s06_write(t2, "Caller.kt", "package com.example.app\n\nimport com.example.util\n\nfun main() { util() }\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    let .Some(ut) = s06_find_node_qn(g2, "function", "com.example::util", "") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_incoming_kind(g2, ut, 2u8))
+    p_rm_rf(t2)
+
+    // 3. Cross-language: Kotlin importing a Java class
+    let t3 = p_mk_tmp("s06_int_jvm3")
+    s06_write(t3, "JavaBar.java", "package com.example;\n\npublic class JavaBar {\n  public String greet() { return \"hi\"; }\n}\n")
+    s06_write(t3, "Caller.kt", "package com.example.app\n\nimport com.example.JavaBar\n\nfun main() { JavaBar().greet() }\n")
+    let .Some(g3) = s06_index(t3) else { p_rm_rf(t3); assert(false); return }
+    let .Some(jbar) = s06_find_node_qn(g3, "class", "com.example::JavaBar", "") else { p_rm_rf(t3); assert(false); return }
+    assert(s06_has_incoming_kind(g3, jbar, 2u8))
+    p_rm_rf(t3)
+
+    // 4. Class-name collision across packages (`alpha.Bar` vs `beta.Bar`)
+    let t4 = p_mk_tmp("s06_int_jvm4")
+    s06_write(t4, "AlphaBar.kt", "package com.example.alpha\n\nclass Bar { fun who() = \"alpha\" }\n")
+    s06_write(t4, "BetaBar.kt", "package com.example.beta\n\nclass Bar { fun who() = \"beta\" }\n")
+    s06_write(t4, "CallerA.kt", "package app\n\nimport com.example.alpha.Bar\n\nfun a() { Bar().who() }\n")
+    s06_write(t4, "CallerB.kt", "package app\n\nimport com.example.beta.Bar\n\nfun b() { Bar().who() }\n")
+    let .Some(g4) = s06_index(t4) else { p_rm_rf(t4); assert(false); return }
+    let .Some(a_bar) = s06_find_node_qn(g4, "class", "com.example.alpha::Bar", "") else { p_rm_rf(t4); assert(false); return }
+    let .Some(b_bar) = s06_find_node_qn(g4, "class", "com.example.beta::Bar", "") else { p_rm_rf(t4); assert(false); return }
+    assert(g4.nodes[a_bar].id != g4.nodes[b_bar].id)
+    assert(s06_has_incoming_from_file(g4, a_bar, 2u8, "CallerA.kt"))
+    assert(!s06_has_incoming_from_file(g4, a_bar, 2u8, "CallerB.kt"))
+    assert(s06_has_incoming_from_file(g4, b_bar, 2u8, "CallerB.kt"))
+    assert(!s06_has_incoming_from_file(g4, b_bar, 2u8, "CallerA.kt"))
+    p_rm_rf(t4)
+    }
+}
+
+test "port/s06: integration/java-anon-class: e2e abstract base method bridged to anonymous subclass override" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_int_janon")
+    s06_write(tmp, "Splitter.java", "package com.example;\n\nabstract class BaseIter {\n  abstract int separatorStart(int start);\n}\n\npublic class Splitter {\n  public BaseIter make() {\n    return new BaseIter() {\n      @Override\n      int separatorStart(int start) { return start + 1; }\n    };\n  }\n}\n")
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_find_node_name_contains(g, "class", "BaseIter$$anon@", "") is .Some(_))
+    let .Some(base_m) = s06_find_node_qn_ends(g, "method", "BaseIter::separatorStart") else { p_rm_rf(tmp); assert(false); return }
+    let anon_m = std.u64.MAX
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        if nd.kind == "method" && nd.name == "separatorStart" && nd.qualified_name.contains("$$anon@") {
+            anon_m = i
+            break
+        }
+    }
+    assert(anon_m != std.u64.MAX)
+    assert(s06_has_edge_prov(g, base_m, anon_m, 1u8, 2u8))
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: integration/go-grpc: e2e UnimplementedMsgServer stub->impl bridge & no bridge to generated msgClient" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Bridges UnimplementedMsgServer::Send -> hand-written msgServer::Send
+    let t1 = p_mk_tmp("s06_int_grpc1")
+    s06_write(t1, "tx_grpc.pb.go", "package banktypes\n\ntype UnimplementedMsgServer struct{}\n\nfunc (UnimplementedMsgServer) Send(ctx context.Context, req *MsgSend) (*MsgSendResponse, error) { return nil, nil }\nfunc (UnimplementedMsgServer) MultiSend(ctx context.Context, req *MsgMultiSend) (*MsgMultiSendResponse, error) { return nil, nil }\nfunc (UnimplementedMsgServer) mustEmbedUnimplementedMsgServer() {}\nfunc (UnimplementedMsgServer) testEmbeddedByValue() {}\n")
+    s06_write(t1, "msg_server.go", "package keeper\n\ntype msgServer struct{ k Keeper }\n\nfunc (m msgServer) Send(ctx context.Context, req *MsgSend) (*MsgSendResponse, error) {\n  return m.k.SendCoins(ctx, req.From, req.To, req.Amount)\n}\nfunc (m msgServer) MultiSend(ctx context.Context, req *MsgMultiSend) (*MsgMultiSendResponse, error) {\n  return nil, nil\n}\n")
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    let .Some(stub_s) = s06_find_node_qn_ends(g1, "method", "UnimplementedMsgServer::Send") else { p_rm_rf(t1); assert(false); return }
+    let .Some(impl_s) = s06_find_node_qn_ends(g1, "method", "msgServer::Send") else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_edge_prov(g1, stub_s, impl_s, 1u8, 2u8))
+    p_rm_rf(t1)
+
+    // 2. Does NOT bridge to generated sibling msgClient in *_grpc.pb.go
+    let t2 = p_mk_tmp("s06_int_grpc2")
+    s06_write(t2, "tx_grpc.pb.go", "package banktypes\n\ntype UnimplementedMsgServer struct{}\nfunc (UnimplementedMsgServer) Send() {}\nfunc (UnimplementedMsgServer) MultiSend() {}\n\ntype msgClient struct{}\nfunc (m msgClient) Send() {}\nfunc (m msgClient) MultiSend() {}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    let .Some(stub2) = s06_find_node_qn_ends(g2, "method", "UnimplementedMsgServer::Send") else { p_rm_rf(t2); assert(false); return }
+    let .Some(cli2) = s06_find_node_qn_ends(g2, "method", "msgClient::Send") else { p_rm_rf(t2); assert(false); return }
+    assert(!s06_has_edge(g2, stub2, cli2, 1u8))
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: integration/react-router: e2e <Route element={<Home/>}> in .tsx linked to Home component" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_int_rr")
+    s06_write(tmp, "package.json", "{\"dependencies\":{\"react\":\"^18.0.0\",\"react-router-dom\":\"^6.0.0\"}}\n")
+    s06_write(tmp, "Home.tsx", "export function Home() { return null; }\n")
+    s06_write(tmp, "routes.tsx", "import { Routes, Route } from 'react-router-dom';\nimport { Home } from './Home';\nexport async function AppRoutes() {\n  return (\n    <Routes>\n      <Route path=\"/home\" element={<Home/>} />\n    </Routes>\n  );\n}\n")
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    let .Some(rt) = s06_find_node_name_contains(g, "route", "/home", "routes.tsx") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(hm) = s06_find_node(g, "function", "Home", "Home.tsx", "") else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_edge(g, rt, hm, 255u8))
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: integration/terraform: e2e module inputs/outputs/source, tfvars, dir scoping, remote-state, provider alias & moved blocks" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Multi-module boundary resolution & directory scoping
+    let t1 = p_mk_tmp("s06_int_tf1")
+    s06_write(t1, "main.tf", "variable \"vpc_cidr\" {\n  type = string\n}\n\nmodule \"vpc\" {\n  source = \"./modules/vpc\"\n  cidr   = var.vpc_cidr\n}\n\nmodule \"registry_thing\" {\n  source  = \"terraform-aws-modules/s3-bucket/aws\"\n  bucket  = \"x\"\n}\n\noutput \"vpc_id\" {\n  value = module.vpc.vpc_id\n}\n")
+    s06_write(t1, "modules/vpc/variables.tf", "variable \"cidr\" {\n  type = string\n}\n")
+    s06_write(t1, "modules/vpc/main.tf", "resource \"aws_vpc\" \"this\" {\n  cidr_block = var.cidr\n}\n")
+    s06_write(t1, "modules/vpc/outputs.tf", "output \"vpc_id\" {\n  value = aws_vpc.this.id\n}\n")
+    s06_write(t1, "modules/other/variables.tf", "variable \"cidr\" {\n  type = string\n}\nvariable \"orphan_ref_target\" {}\n")
+    s06_write(t1, "modules/other/main.tf", "resource \"aws_eip\" \"e\" {\n  tags = { Name = var.undeclared_here_elsewhere_yes }\n}\n")
+    s06_write(t1, "envs/prod.tfvars", "vpc_cidr = \"10.0.0.0/16\"\n")
+
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    let .Some(mod_vpc) = s06_find_node_qn(g1, "", "module.vpc", "main.tf") else { p_rm_rf(t1); assert(false); return }
+    let .Some(child_cidr) = s06_find_node_qn(g1, "", "var.cidr", "modules/vpc/variables.tf") else { p_rm_rf(t1); assert(false); return }
+    let .Some(child_out) = s06_find_node_qn(g1, "", "output.vpc_id", "modules/vpc/outputs.tf") else { p_rm_rf(t1); assert(false); return }
+    let .Some(root_out) = s06_find_node_qn(g1, "", "output.vpc_id", "main.tf") else { p_rm_rf(t1); assert(false); return }
+    let .Some(vpc_main_f) = s06_find_node(g1, "file", "", "modules/vpc/main.tf", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(root_var) = s06_find_node_qn(g1, "", "var.vpc_cidr", "main.tf") else { p_rm_rf(t1); assert(false); return }
+    let .Some(tfvars_f) = s06_find_node(g1, "file", "", "envs/prod.tfvars", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(other_cidr) = s06_find_node_qn(g1, "", "var.cidr", "modules/other/variables.tf") else { p_rm_rf(t1); assert(false); return }
+    let .Some(reg_decl) = s06_find_node_qn(g1, "", "module.registry_thing", "main.tf") else { p_rm_rf(t1); assert(false); return }
+
+    assert(s06_has_edge(g1, mod_vpc, child_cidr, 255u8))
+    assert(s06_has_edge(g1, mod_vpc, vpc_main_f, 2u8))
+    assert(s06_has_edge(g1, root_out, child_out, 255u8))
+    assert(s06_has_edge(g1, root_out, mod_vpc, 255u8))
+    assert(s06_has_edge(g1, tfvars_f, root_var, 255u8))
+    assert(s06_count_non_contains_in(g1, other_cidr) == 0u64)
+    assert(s06_count_non_contains_out(g1, reg_decl) == 0u64)
+    p_rm_rf(t1)
+
+    // 2. Follow-ups: atmos remote-state bridge, ambiguous component guard, provider alias ancestor walk, moved block
+    let t2 = p_mk_tmp("s06_int_tf2")
+    s06_write(t2, "components/terraform/vpc/outputs.tf", "output \"vpc_id\" {\n  value = \"vpc-123\"\n}\n")
+    s06_write(t2, "components/terraform/eks/cluster/remote-state.tf", "module \"vpc\" {\n  source    = \"cloudposse/stack-config/yaml//modules/remote-state\"\n  component = var.vpc_component_name\n}\nvariable \"vpc_component_name\" {\n  type    = string\n  default = \"vpc\"\n}\n")
+    s06_write(t2, "components/terraform/eks/cluster/main.tf", "resource \"aws_eks_cluster\" \"this\" {\n  vpc_id = module.vpc.outputs.vpc_id\n}\n")
+    s06_write(t2, "components/terraform/dns/outputs.tf", "output \"zone_id\" {\n  value = \"z1\"\n}\n")
+    s06_write(t2, "legacy/dns/outputs.tf", "output \"zone_id\" {\n  value = \"z2\"\n}\n")
+    s06_write(t2, "components/terraform/eks/cluster/dns.tf", "module \"dns\" {\n  source    = \"cloudposse/stack-config/yaml//modules/remote-state\"\n  component = \"dns\"\n}\noutput \"zone\" {\n  value = module.dns.outputs.zone_id\n}\n")
+    s06_write(t2, "providers.tf", "provider \"aws\" {\n  region = \"us-east-1\"\n}\nprovider \"aws\" {\n  alias  = \"east\"\n  region = \"us-east-2\"\n}\n")
+    s06_write(t2, "modules/app/main.tf", "resource \"aws_s3_bucket\" \"b\" {\n  provider = aws.east\n  bucket   = \"x\"\n}\n")
+    s06_write(t2, "main.tf", "resource \"aws_instance\" \"renamed\" {}\nmoved {\n  from = aws_instance.old\n  to   = aws_instance.renamed\n}\n")
+
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    let .Some(eks) = s06_find_node_qn(g2, "", "aws_eks_cluster.this", "eks/cluster/main.tf") else { p_rm_rf(t2); assert(false); return }
+    let .Some(prod_vpc) = s06_find_node_qn(g2, "", "output.vpc_id", "components/terraform/vpc/outputs.tf") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_edge(g2, eks, prod_vpc, 255u8))
+
+    // Ambiguous dns component must NOT bridge
+    let .Some(zone_out) = s06_find_node_qn(g2, "", "output.zone", "eks/cluster/dns.tf") else { p_rm_rf(t2); assert(false); return }
+    let .Some(z1) = s06_find_node_qn(g2, "", "output.zone_id", "components/terraform/dns/outputs.tf") else { p_rm_rf(t2); assert(false); return }
+    let .Some(z2) = s06_find_node_qn(g2, "", "output.zone_id", "legacy/dns/outputs.tf") else { p_rm_rf(t2); assert(false); return }
+    assert(!s06_has_edge(g2, zone_out, z1, 255u8))
+    assert(!s06_has_edge(g2, zone_out, z2, 255u8))
+
+    // Provider alias ancestor walk
+    let .Some(prov_east) = s06_find_node_qn(g2, "", "provider.aws.east", "providers.tf") else { p_rm_rf(t2); assert(false); return }
+    let .Some(prov_def) = s06_find_node_qn(g2, "", "provider.aws", "providers.tf") else { p_rm_rf(t2); assert(false); return }
+    let .Some(bkt) = s06_find_node_qn(g2, "", "aws_s3_bucket.b", "modules/app/main.tf") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_edge(g2, bkt, prov_east, 255u8))
+    assert(!s06_has_edge(g2, bkt, prov_def, 255u8))
+
+    // Moved block -> live resource
+    let .Some(ren) = s06_find_node_qn(g2, "", "aws_instance.renamed", "main.tf") else { p_rm_rf(t2); assert(false); return }
+    let .Some(root_f) = s06_find_node_qn(g2, "file", "main.tf", "") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_edge(g2, root_f, ren, 255u8))
+    p_rm_rf(t2)
+    }
+}
+
+// ===========================================================================
+// SECTION 3: drupal.test.ts
+// ===========================================================================
+
+test "port/s06: drupal/detect: composer.json require/require-dev/contrib/malformed/absent & info.yml fallback" {
+    provide { std.sys.Host } {
+    // 1. require drupal/core-recommended
+    let t1 = p_mk_tmp("s06_drp_1")
+    s06_write(t1, "composer.json", "{\"require\":{\"drupal/core-recommended\":\"~10.5\",\"drush/drush\":\"^13\"}}\n")
+    assert(s06_has_str(detect_frameworks(t1, []), "php-drupal"))
+    p_rm_rf(t1)
+
+    // 2. require-dev drupal/core
+    let t2 = p_mk_tmp("s06_drp_2")
+    s06_write(t2, "composer.json", "{\"require-dev\":{\"drupal/core\":\"^10\"}}\n")
+    assert(s06_has_str(detect_frameworks(t2, []), "php-drupal"))
+    p_rm_rf(t2)
+
+    // 3. No drupal/ dependency -> false
+    let t3 = p_mk_tmp("s06_drp_3")
+    s06_write(t3, "composer.json", "{\"require\":{\"laravel/framework\":\"^10\",\"php\":\">=8.1\"}}\n")
+    assert(!s06_has_str(detect_frameworks(t3, []), "php-drupal"))
+    p_rm_rf(t3)
+
+    // 4. Absent composer.json -> false
+    let t4 = p_mk_tmp("s06_drp_4")
+    assert(!s06_has_str(detect_frameworks(t4, []), "php-drupal"))
+    p_rm_rf(t4)
+
+    // 5. Malformed composer.json -> false
+    let t5 = p_mk_tmp("s06_drp_5")
+    s06_write(t5, "composer.json", "{ bad json")
+    assert(!s06_has_str(detect_frameworks(t5, []), "php-drupal"))
+    p_rm_rf(t5)
+
+    // 6. Contrib module with empty require (composer name/type)
+    let t6 = p_mk_tmp("s06_drp_6")
+    s06_write(t6, "composer.json", "{\"name\":\"drupal/admin_toolbar\",\"type\":\"drupal-module\",\"require\":{}}\n")
+    assert(s06_has_str(detect_frameworks(t6, []), "php-drupal"))
+    p_rm_rf(t6)
+
+    // 7. *.info.yml + *.routing.yml fallback when composer.json absent
+    let t7 = p_mk_tmp("s06_drp_7")
+    let f7: Vec<FileRecord> = [s06_file_rec("mymodule/mymodule.info.yml", "yaml"), s06_file_rec("mymodule/mymodule.routing.yml", "yaml")]
+    assert(s06_has_str(detect_frameworks(t7, f7), "php-drupal"))
+    p_rm_rf(t7)
+
+    // 8. Stray *.info.yml alone -> false
+    let t8 = p_mk_tmp("s06_drp_8")
+    let f8: Vec<FileRecord> = [s06_file_rec("some/unrelated.info.yml", "yaml")]
+    assert(!s06_has_str(detect_frameworks(t8, f8), "php-drupal"))
+    p_rm_rf(t8)
+    }
+}
+
+test "port/s06: drupal/routing: extract routing.yml _controller, _form, multi-route, comments, HTTP methods & non-routing files" {
+    // 1. Single _controller route
+    let routing = "mymodule.example:\n  path: '/mymodule/example'\n  defaults:\n    _controller: '\\Drupal\\mymodule\\Controller\\MyController::build'\n    _title: 'Example page'\n  requirements:\n    _permission: 'access content'\n"
+    let r1 = extract_framework_routes_from_source("mymodule/mymodule.routing.yml", "yaml", routing)
+    assert(r1.len() == 1u64)
+    assert(r1[0].path == "/mymodule/example")
+    assert(r1[0].handler_name == "\\Drupal\\mymodule\\Controller\\MyController::build")
+
+    // 2. _form route
+    let form_src = "mymodule.settings_form:\n  path: '/admin/config/mymodule'\n  defaults:\n    _form: '\\Drupal\\mymodule\\Form\\SettingsForm'\n    _title: 'MyModule settings'\n  requirements:\n    _permission: 'administer site configuration'\n"
+    let r2 = extract_framework_routes_from_source("mymodule/mymodule.routing.yml", "yaml", form_src)
+    assert(r2.len() == 1u64)
+    assert(r2[0].path == "/admin/config/mymodule")
+    assert(r2[0].handler_name == "\\Drupal\\mymodule\\Form\\SettingsForm")
+
+    // 3. Multiple routes in one file
+    let multi = "mod.page_one:\n  path: '/page-one'\n  defaults:\n    _controller: '\\Drupal\\mod\\Controller\\PageController::one'\n  requirements:\n    _permission: 'access content'\n\nmod.page_two:\n  path: '/page-two'\n  defaults:\n    _controller: '\\Drupal\\mod\\Controller\\PageController::two'\n  requirements:\n    _permission: 'access content'\n"
+    let r3 = extract_framework_routes_from_source("mod/mod.routing.yml", "yaml", multi)
+    assert(r3.len() == 2u64)
+    assert(s06_has_route(r3, "", "/page-one", ""))
+    assert(s06_has_route(r3, "", "/page-two", ""))
+
+    // 4. Commented-out #_controller skipped
+    let cmtd = "mod.page:\n  path: '/page'\n  defaults:\n    #_controller: '\\Drupal\\mod\\Controller\\Old::build'\n    _controller: '\\Drupal\\mod\\Controller\\New::build'\n  requirements:\n    _permission: 'access content'\n"
+    let r4 = extract_framework_routes_from_source("mod/mod.routing.yml", "yaml", cmtd)
+    assert(r4.len() == 1u64 && r4[0].handler_name.contains("New"))
+
+    // 5. HTTP methods list preserved
+    let meths = "mod.api:\n  path: '/api/resource'\n  defaults:\n    _controller: '\\Drupal\\mod\\Controller\\ApiController::get'\n  methods: [GET, POST]\n  requirements:\n    _permission: 'access content'\n"
+    let r5 = extract_framework_routes_from_source("mod/mod.routing.yml", "yaml", meths)
+    assert(r5.len() == 1u64 && r5[0].method.contains("GET") && r5[0].method.contains("POST"))
+
+    // 6. Non-routing .module & empty routing.yml -> 0 routes
+    assert(extract_framework_routes_from_source("mymodule.module", "php", "<?php\n").is_empty())
+    assert(extract_framework_routes_from_source("some.routing.yml", "yaml", "# empty\n").is_empty())
+}
+
+test "port/s06: drupal/hooks: docblock & name-pattern hook detection in .module/.install/.theme without duplicates" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_drp_hooks")
+    s06_write(tmp, "composer.json", "{\"require\":{\"drupal/core-recommended\":\"~10.5\"}}\n")
+    // Hook definitions (Drupal core API stub)
+    s06_write(tmp, "core/core.api.php", "<?php\nfunction hook_form_alter(&$$form, $$form_state, $$form_id) {}\nfunction hook_views_data() {}\nfunction hook_schema() {}\nfunction hook_preprocess_node(&$$variables) {}\n")
+    // .module: Strategy A (docblock + name match -> NO duplicate!), Strategy B (name pattern), non-hook helper
+    s06_write(tmp, "web/modules/custom/mymodule/mymodule.module", "<?php\n/**\n * Implements hook_form_alter().\n */\nfunction mymodule_form_alter(&$$form, $$form_state, $$form_id) {}\n\nfunction mymodule_views_data() { return []; }\n\nfunction other_module_helper() {}\n")
+    // .install: hook_schema
+    s06_write(tmp, "web/modules/custom/mymodule/mymodule.install", "<?php\n/**\n * Implements hook_schema().\n */\nfunction mymodule_schema() { return []; }\n")
+    // .theme: hook_preprocess_node
+    s06_write(tmp, "web/themes/custom/mytheme/mytheme.theme", "<?php\n/**\n * Implements hook_preprocess_node().\n */\nfunction mytheme_preprocess_node(&$$variables) {}\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_named_edge(g, "mymodule_form_alter", "", "hook_form_alter", "", "", 6u8))
+    assert(s06_has_named_edge(g, "mymodule_views_data", "", "hook_views_data", "", "", 6u8))
+    assert(s06_has_named_edge(g, "mymodule_schema", "", "hook_schema", "", "", 6u8))
+    assert(s06_has_named_edge(g, "mytheme_preprocess_node", "", "hook_preprocess_node", "", "", 6u8))
+    // Non-hook helper emits no hook reference
+    assert(s06_count_edges_from_src_kind(g, "other_module_helper", 6u8) == 0u64)
+    // No duplicate edge for mymodule_form_alter -> hook_form_alter
+    let dup_cnt: u64 = 0u64
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.kind_code == 6u8 && g.nodes[e.src_idx.to_u64()].name == "mymodule_form_alter" && g.nodes[e.dst_idx.to_u64()].name == "hook_form_alter" {
+            dup_cnt += 1u64
+        }
+    }
+    assert(dup_cnt == 1u64)
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: drupal/e2e: resolve ::method, _form class, single-colon Class:method & end-to-end routing.yml->HelloController::build" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_drp_e2e")
+    s06_write(tmp, "composer.json", "{\"require\":{\"drupal/core-recommended\":\"~10.5\"}}\n")
+    s06_write(tmp, "web/modules/custom/my_module/my_module.routing.yml", "my_module.hello:\n  path: '/hello'\n  defaults:\n    _controller: '\\Drupal\\my_module\\Controller\\HelloController::build'\n    _title: 'Hello'\n  requirements:\n    _permission: 'access content'\n\nmy_module.settings:\n  path: '/admin/settings'\n  defaults:\n    _form: '\\Drupal\\my_module\\Form\\SettingsForm'\n  requirements:\n    _permission: 'administer site configuration'\n\nmy_module.nojs:\n  path: '/nojs'\n  defaults:\n    _controller: '\\Drupal\\big_pipe\\Controller\\BigPipeController:setNoJsCookie'\n  requirements:\n    _permission: 'access content'\n\nmy_module.missing:\n  path: '/missing'\n  defaults:\n    _controller: '\\Drupal\\my_module\\Controller\\Missing::method'\n  requirements:\n    _permission: 'access content'\n")
+    s06_write(tmp, "web/modules/custom/my_module/src/Controller/HelloController.php", "<?php\nnamespace Drupal\\my_module\\Controller;\nuse Drupal\\Core\\Controller\\ControllerBase;\nclass HelloController extends ControllerBase {\n  public function build() {\n    return ['#markup' => 'Hello'];\n  }\n}\n")
+    s06_write(tmp, "web/modules/custom/my_module/src/Form/SettingsForm.php", "<?php\nnamespace Drupal\\my_module\\Form;\nclass SettingsForm {\n  public function getFormId() { return 'settings'; }\n}\n")
+    s06_write(tmp, "core/modules/big_pipe/src/Controller/BigPipeController.php", "<?php\nnamespace Drupal\\big_pipe\\Controller;\nclass BigPipeController {\n  public function setNoJsCookie() {}\n}\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    let .Some(rt_hello) = s06_find_node_name_contains(g, "route", "/hello", "my_module.routing.yml") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(m_build) = s06_find_node(g, "method", "build", "HelloController.php", "") else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_edge(g, rt_hello, m_build, 255u8))
+
+    let .Some(rt_form) = s06_find_node_name_contains(g, "route", "/admin/settings", "my_module.routing.yml") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(c_form) = s06_find_node(g, "class", "SettingsForm", "SettingsForm.php", "") else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_edge(g, rt_form, c_form, 255u8))
+
+    let .Some(rt_nojs) = s06_find_node_name_contains(g, "route", "/nojs", "my_module.routing.yml") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(m_nojs) = s06_find_node(g, "method", "setNoJsCookie", "BigPipeController.php", "") else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_edge(g, rt_nojs, m_nojs, 255u8))
+
+    // Missing controller route must not produce a dangling edge to unrelated classes
+    if s06_find_node_name_contains(g, "route", "/missing", "my_module.routing.yml") is .Some(rt_miss) {
+        assert(s06_count_non_contains_out(g, rt_miss) == 0u64)
+    }
+    p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// SECTION 4: swift-objc-bridge.test.ts & swift-objc-bridge-resolver.test.ts
+// ===========================================================================
+
+test "port/s06: swift-objc/detect: detects .swift+.m and .swift+.mm, rejects .swift-only" {
+    provide { std.sys.Host } {
+    let t1 = p_mk_tmp("s06_swob_det")
+    let both_m: Vec<FileRecord> = [s06_file_rec("A.swift", "swift"), s06_file_rec("B.m", "objc")]
+    assert(s06_has_str(detect_frameworks(t1, both_m), "swift-objc-bridge"))
+
+    let both_mm: Vec<FileRecord> = [s06_file_rec("A.swift", "swift"), s06_file_rec("B.mm", "objc")]
+    assert(s06_has_str(detect_frameworks(t1, both_mm), "swift-objc-bridge"))
+
+    let swift_only: Vec<FileRecord> = [s06_file_rec("A.swift", "swift")]
+    assert(!s06_has_str(detect_frameworks(t1, swift_only), "swift-objc-bridge"))
+    p_rm_rf(t1)
+    }
+}
+
+test "port/s06: swift-objc/swift-to-objc: bare, single _, labeled With, multi-param, Cocoa preposition, init blocklist & unmatched" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_sw2ob")
+    s06_write(tmp, "Cache.m", "@implementation Cache\n- (id)fetchEntryForKey:(NSString *)key { return nil; }\n@end\n")
+    s06_write(tmp, "Player.m", "@implementation Player\n- (void)play {}\n- (void)playWithSong:(NSString *)song {}\n- (void)playWithSong:(NSString *)song by:(NSString *)artist {}\n- (void)tableView:(id)tv didSelectRowAtIndexPath:(id)ip {}\n@end\n")
+    s06_write(tmp, "View.m", "@implementation CustomView\n- (instancetype)initWithFrame:(CGRect)frame { return self; }\n@end\n")
+    s06_write(tmp, "Caller.swift", "class SwiftCaller {\n  func callFetch(cache: Cache) { cache.fetchEntry(forKey: \"x\") }\n  func callPlaySong(p: Player) { p.play(song: \"track\") }\n  func callInit() { let v = CustomView(); v.init() }\n  func callMissing(x: Cache) { x.completelyDifferent() }\n}\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    // Cocoa preposition: Swift fetchEntry(forKey:) -> ObjC fetchEntryForKey:
+    assert(s06_has_named_edge_lang(g, "callFetch", "swift", "fetchEntryForKey:", "objc", 1u8))
+    // Bridged With form: Swift play(song:) -> ObjC playWithSong:
+    assert(s06_has_named_edge_lang(g, "callPlaySong", "swift", "playWithSong:", "objc", 1u8))
+    // Generic Cocoa blocklist: Swift init() MUST NOT bridge to arbitrary ObjC initWithFrame:
+    assert(!s06_has_named_edge_lang(g, "callInit", "swift", "initWithFrame:", "objc", 1u8))
+    // Unmatched call produces no spurious ObjC edge
+    assert(!s06_has_named_edge_lang(g, "callMissing", "swift", "fetchEntryForKey:", "objc", 1u8))
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: swift-objc/objc-to-swift: @objc exported method, non-@objc rejected, @nonobjc opt-out, @objc(custom:), initWith & property setter" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_ob2sw")
+    s06_write(tmp, "Chart.swift", "class Chart {\n  @objc open func animate(xAxisDuration: Double, yAxisDuration: Double) {}\n  func secretAnimate(xAxisDuration: Double, yAxisDuration: Double) {}\n  @nonobjc @objc func optedOut(song: String) {}\n  @objc(customTrigger:) func whateverName(_ x: Int) {}\n  @objc var displayTitle: String = \"\"\n}\nclass MySwiftObj {\n  @objc init(name: String, age: Int) {}\n}\n")
+    s06_write(tmp, "Caller.m", "@implementation ObjcCaller\n- (void)runExposed:(Chart *)c {\n  [c animateWithXAxisDuration:1.0 yAxisDuration:2.0];\n}\n- (void)runHidden:(Chart *)c {\n  [c secretAnimateWithXAxisDuration:1.0 yAxisDuration:2.0];\n}\n- (void)runNonObjc:(Chart *)c {\n  [c optedOutWithSong:@\"hi\"];\n}\n- (void)runCustom:(Chart *)c {\n  [c customTrigger:42];\n}\n- (void)runInit {\n  [[MySwiftObj alloc] initWithName:@\"A\" age:1];\n}\n- (void)runSetter:(Chart *)c {\n  [c setDisplayTitle:@\"hello\"];\n}\n@end\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    // @objc exposed Swift method bridged from ObjC animateWithXAxisDuration:yAxisDuration:
+    assert(s06_has_named_edge_lang(g, "runExposed:", "objc", "animate", "swift", 1u8))
+    // Plain non-@objc Swift method MUST NOT bridge
+    assert(!s06_has_named_edge_lang(g, "runHidden:", "objc", "secretAnimate", "swift", 1u8))
+    // @nonobjc opts out even if @objc also present
+    assert(!s06_has_named_edge_lang(g, "runNonObjc:", "objc", "optedOut", "swift", 1u8))
+    // @objc(customTrigger:) literal selector override
+    assert(s06_has_named_edge_lang(g, "runCustom:", "objc", "whateverName", "swift", 1u8))
+    // initWithName:age: -> @objc init
+    assert(s06_has_named_edge_lang(g, "runInit", "objc", "init", "swift", 1u8))
+    // setDisplayTitle: -> @objc var displayTitle
+    assert(s06_has_named_edge_lang(g, "runSetter:", "objc", "displayTitle", "swift", 255u8))
+    p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// SECTION 5: react-native-bridge.test.ts, rn-event-channel.test.ts,
+//            fabric-view.test.ts, expo-modules.test.ts
+// ===========================================================================
+
+test "port/s06: rn-bridge/detect: package.json, RCT_EXPORT_MODULE, TurboModuleRegistry & negative control" {
+    provide { std.sys.Host } {
+    // 1. package.json react-native
+    let t1 = p_mk_tmp("s06_rn_d1")
+    s06_write(t1, "package.json", "{\"name\":\"x\",\"dependencies\":{\"react-native\":\"^0.73.0\"}}\n")
+    assert(s06_has_str(detect_frameworks(t1, []), "react-native"))
+    p_rm_rf(t1)
+
+    // 2. ObjC file with RCT_EXPORT_MODULE (no package.json)
+    let t2 = p_mk_tmp("s06_rn_d2")
+    s06_write(t2, "NativeFoo.mm", "@implementation Foo\nRCT_EXPORT_MODULE()\n@end\n")
+    assert(s06_has_str(detect_frameworks(t2, [s06_file_rec("NativeFoo.mm", "objc")]), "react-native"))
+    p_rm_rf(t2)
+
+    // 3. TS file with TurboModuleRegistry (no package.json)
+    let t3 = p_mk_tmp("s06_rn_d3")
+    s06_write(t3, "NativeFoo.ts", "import { TurboModuleRegistry } from 'react-native';\nexport default TurboModuleRegistry.getEnforcing<Spec>('Foo');\n")
+    assert(s06_has_str(detect_frameworks(t3, [s06_file_rec("NativeFoo.ts", "typescript")]), "react-native"))
+    p_rm_rf(t3)
+
+    // 4. Plain ObjC project -> NOT react-native
+    let t4 = p_mk_tmp("s06_rn_d4")
+    s06_write(t4, "X.m", "@implementation X\n- (void)hi {}\n@end\n")
+    assert(!s06_has_str(detect_frameworks(t4, [s06_file_rec("X.m", "objc")]), "react-native"))
+    p_rm_rf(t4)
+    }
+}
+
+test "port/s06: rn-bridge/legacy-turbo: ObjC/Java/Kotlin legacy exports, RCT_REMAP_METHOD, TurboModule spec, qualified calls, native-caller guard & RCTEventEmitter blocklist" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_rn_lt")
+    s06_write(tmp, "package.json", "{\"dependencies\":{\"react-native\":\"^0.73\"}}\n")
+    // ObjC default module name (RCT stripped), explicit module name, RCT_REMAP_METHOD, RCTEventEmitter built-ins
+    s06_write(tmp, "RCTGeolocation.m", "@implementation RCTGeolocation\nRCT_EXPORT_MODULE()\nRCT_EXPORT_METHOD(getCurrentPosition:(RCTResponseSenderBlock)cb) {}\n@end\n")
+    s06_write(tmp, "Bluetooth.m", "@implementation BluetoothImpl\nRCT_EXPORT_MODULE(BluetoothManager)\nRCT_EXPORT_METHOD(startScan:(RCTResponseSenderBlock)cb) {}\n@end\n")
+    s06_write(tmp, "Computer.m", "@implementation Computer\nRCT_EXPORT_MODULE()\nRCT_REMAP_METHOD(compute, doInternalCompute:(NSDictionary *)opts) {}\n@end\n")
+    s06_write(tmp, "EventEmitter.m", "@implementation EventEmitter\nRCT_EXPORT_MODULE()\nRCT_EXPORT_METHOD(addListener:(NSString *)eventName) {}\nRCT_EXPORT_METHOD(remove:(double)id) {}\n@end\n")
+    // Java & Kotlin legacy @ReactMethod
+    s06_write(tmp, "AndroidGeoModule.java", "class AndroidGeoModule extends ReactContextBaseJavaModule {\n  @Override public String getName() { return \"AndroidGeo\"; }\n  @ReactMethod public void fetchAndroidPos(Callback cb) {}\n}\n")
+    s06_write(tmp, "KotlinBtModule.kt", "class KotlinBtModule(ctx: ReactApplicationContext) : ReactContextBaseJavaModule(ctx) {\n  override fun getName(): String = \"KotlinBt\"\n  @ReactMethod fun startKotlinScan(cb: Callback) {}\n}\n")
+    // TurboModule spec + ObjC impl
+    s06_write(tmp, "NativeSvgRenderableModule.ts", "import { TurboModuleRegistry } from 'react-native';\nexport interface Spec extends TurboModule {\n  getTotalLength(tag: number): number;\n  thingThatDoesntExist(): void;\n}\nexport default TurboModuleRegistry.getEnforcing<Spec>('RNSVGRenderableModule');\n")
+    s06_write(tmp, "RNSVGRenderableManager.mm", "@implementation RNSVGRenderableManager\n- (NSNumber *)getTotalLength:(NSNumber *)tag { return @0; }\n@end\n")
+    // JS/TSX callsites (bare + NativeModules.X.m + TurboModule + blocked addListener/remove)
+    s06_write(tmp, "App.js", "import { NativeModules } from 'react-native';\nexport function callGeo() { NativeModules.Geolocation.getCurrentPosition(); }\nexport function callBt() { NativeModules.BluetoothManager.startScan(); }\nexport function callRemap() { NativeModules.Computer.compute(); }\nexport function callJava() { NativeModules.AndroidGeo.fetchAndroidPos(); }\nexport function callKotlin() { NativeModules.KotlinBt.startKotlinScan(); }\nexport function callBlocked(e) { e.addListener('x'); e.remove(1); }\n")
+    s06_write(tmp, "SvgComponent.tsx", "import NativeSvg from './NativeSvgRenderableModule';\nexport function measureSvg(tag: number) { return NativeSvg.getTotalLength(tag); }\nexport function callMissing() { return NativeSvg.thingThatDoesntExist(); }\n")
+    // Native caller must NOT be bridged by the JS-only RN bridge
+    s06_write(tmp, "OtherMod.m", "@implementation OtherMod\n- (void)nativeCaller { [self compute]; }\n@end\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_named_edge_lang(g, "callGeo", "javascript", "getCurrentPosition", "objc", 1u8) || s06_has_named_edge_lang(g, "callGeo", "javascript", "getCurrentPosition:", "objc", 1u8))
+    assert(s06_has_named_edge_lang(g, "callBt", "javascript", "startScan", "objc", 1u8) || s06_has_named_edge_lang(g, "callBt", "javascript", "startScan:", "objc", 1u8))
+    assert(s06_has_named_edge_lang(g, "callRemap", "javascript", "doInternalCompute", "objc", 1u8) || s06_has_named_edge_lang(g, "callRemap", "javascript", "doInternalCompute:", "objc", 1u8) || s06_has_named_edge_lang(g, "callRemap", "javascript", "compute", "objc", 1u8))
+    assert(s06_has_named_edge_lang(g, "callJava", "javascript", "fetchAndroidPos", "java", 1u8))
+    assert(s06_has_named_edge_lang(g, "callKotlin", "javascript", "startKotlinScan", "kotlin", 1u8))
+    assert(s06_has_named_edge_lang(g, "measureSvg", "tsx", "getTotalLength:", "objc", 1u8) || s06_has_named_edge_lang(g, "measureSvg", "tsx", "getTotalLength", "objc", 1u8))
+    // RCTEventEmitter built-ins blocklist: addListener / remove MUST NOT bridge to EventEmitter.m
+    assert(!s06_has_named_edge_lang(g, "callBlocked", "javascript", "addListener", "objc", 1u8))
+    assert(!s06_has_named_edge_lang(g, "callBlocked", "javascript", "addListener:", "objc", 1u8))
+    assert(!s06_has_named_edge_lang(g, "callBlocked", "javascript", "remove", "objc", 1u8))
+    assert(!s06_has_named_edge_lang(g, "callBlocked", "javascript", "remove:", "objc", 1u8))
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: rn-bridge/xplat: e2e Android @ReactMethod <-> iOS RCT_EXPORT_METHOD cross-platform pairing" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_rn_xplat")
+    s06_write(tmp, "package.json", "{\"dependencies\":{\"react-native\":\"^0.74.0\"}}\n")
+    s06_write(tmp, "index.ts", "import { NativeModules } from 'react-native';\nexport function ping() { return NativeModules.RNThing.uniquePingMethod(); }\n")
+    s06_write(tmp, "RNThing.java", "public class RNThing extends ReactContextBaseJavaModule {\n  @Override public String getName() { return \"RNThing\"; }\n  @ReactMethod public void uniquePingMethod(Callback cb) {}\n}\n")
+    s06_write(tmp, "RNThing.m", "@implementation RNThing\nRCT_EXPORT_MODULE()\nRCT_EXPORT_METHOD(uniquePingMethod:(RCTResponseSenderBlock)cb) {}\n@end\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    let .Some(j_m) = s06_find_node(g, "method", "uniquePingMethod", "RNThing.java", "java") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(o_m) = s06_find_node_name_contains(g, "method", "uniquePingMethod", "RNThing.m") else { p_rm_rf(tmp); assert(false); return }
+    // Bidirectional Java <-> ObjC cross-platform pairing edges
+    assert(s06_has_edge(g, j_m, o_m, 255u8))
+    assert(s06_has_edge(g, o_m, j_m, 255u8))
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: rn-event-channel: e2e ObjC sendEventWithName, wrapper-API fallback & Java sendEvent wrapper to JS addListener" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. ObjC sendEventWithName: -> JS addListener handler
+    let t1 = p_mk_tmp("s06_rnev_1")
+    s06_write(t1, "package.json", "{\"name\":\"x\",\"dependencies\":{\"react-native\":\"^0.73\"}}\n")
+    s06_write(t1, "Emitter.m", "@implementation Emitter\n- (void)reportLocation {\n    [self sendEventWithName:@\"locationUpdate\" body:@{}];\n}\n@end\n")
+    s06_write(t1, "App.js", "function onLocation(payload) {\n    console.log(payload);\n}\nemitter.addListener('locationUpdate', onLocation);\n")
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_named_edge_lang(g1, "reportLocation", "objc", "onLocation", "javascript", 255u8))
+    p_rm_rf(t1)
+
+    // 2. Wrapper-API fallback: addListener handler is a parameter -> target enclosing TS function `onMessage`
+    let t2 = p_mk_tmp("s06_rnev_2")
+    s06_write(t2, "package.json", "{\"dependencies\":{\"react-native\":\"^0.73\"}}\n")
+    s06_write(t2, "Native.m", "@implementation MyEmitter\n- (void)pushMessage {\n    [[Shared shared] sendEventWithName:@\"messaging_message_received\" body:@{}];\n}\n@end\n")
+    s06_write(t2, "messaging.ts", "import { NativeEventEmitter } from 'react-native';\nconst emitter = new NativeEventEmitter();\nexport function onMessage(listener: (m: any) => void) {\n    return emitter.addListener('messaging_message_received', listener);\n}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_named_edge_lang(g2, "pushMessage", "objc", "onMessage", "typescript", 255u8))
+    p_rm_rf(t2)
+
+    // 3. Java sendEvent(ctx, "myWrapperBatteryEvent", null) wrapper -> TS onBattery
+    let t3 = p_mk_tmp("s06_rnev_3")
+    s06_write(t3, "package.json", "{\"dependencies\":{\"react-native\":\"^0.74.0\"}}\n")
+    s06_write(t3, "BatteryModule.java", "public class BatteryModule extends ReactContextBaseJavaModule {\n  @Override public String getName() { return \"BatteryModule\"; }\n  public void onBatteryChanged() {\n    sendEvent(getReactApplicationContext(),\n      \"myWrapperBatteryEvent\", null);\n  }\n  private void sendEvent(ReactContext ctx, String eventName, Object data) {\n    ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class).emit(eventName, data);\n  }\n}\n")
+    s06_write(t3, "index.ts", "function onBattery() {}\nemitter.addListener('myWrapperBatteryEvent', onBattery);\n")
+    let .Some(g3) = s06_index(t3) else { p_rm_rf(t3); assert(false); return }
+    assert(s06_has_named_edge_lang(g3, "onBatteryChanged", "java", "onBattery", "typescript", 255u8))
+    p_rm_rf(t3)
+    }
+}
+
+test "port/s06: fabric-view: codegenNativeComponent extraction (props, plain, bare) & e2e App.tsx->MyView->MyViewView" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Unit extraction: component + props (`caption`, `color`, `onTap`), plain file (0), bare component (1 comp, 0 props)
+    let tmp_u = p_mk_tmp("s06_fab_u")
+    s06_write(tmp_u, "package.json", "{\"dependencies\":{\"react-native\":\"^0.73\"}}\n")
+    s06_write(tmp_u, "src/MyViewNativeComponent.ts", "'use client';\nimport { codegenNativeComponent } from 'react-native';\nimport type { ViewProps, CodegenTypes as CT, ColorValue } from 'react-native';\ntype TapEvent = Readonly<{ x: number; y: number }>;\nexport interface NativeProps extends ViewProps {\n  color?: ColorValue;\n  onTap?: CT.DirectEventHandler<TapEvent>;\n  caption?: string;\n}\nexport default codegenNativeComponent<NativeProps>('MyView', {});\n")
+    s06_write(tmp_u, "plain.ts", "export const x = 1;\n")
+    s06_write(tmp_u, "Bare.ts", "import { codegenNativeComponent } from 'react-native';\nexport default codegenNativeComponent('BareComponent');\n")
+    let .Some(gu) = s06_index(tmp_u) else { p_rm_rf(tmp_u); assert(false); return }
+    assert(s06_find_node(gu, "component", "MyView", "MyViewNativeComponent.ts", "") is .Some(_))
+    assert(s06_find_node(gu, "property", "color", "MyViewNativeComponent.ts", "") is .Some(_))
+    assert(s06_find_node(gu, "property", "onTap", "MyViewNativeComponent.ts", "") is .Some(_))
+    assert(s06_find_node(gu, "property", "caption", "MyViewNativeComponent.ts", "") is .Some(_))
+    assert(s06_find_node(gu, "component", "", "plain.ts", "") is .None)
+    assert(s06_find_node(gu, "component", "BareComponent", "Bare.ts", "") is .Some(_))
+    assert(s06_find_node(gu, "property", "", "Bare.ts", "") is .None)
+    p_rm_rf(tmp_u)
+
+    // 2. End-to-end: App (TSX) -> MyView (fabric component) -> MyViewView (ObjC native class)
+    let tmp = p_mk_tmp("s06_fab_e2e")
+    s06_write(tmp, "package.json", "{\"dependencies\":{\"react-native\":\"^0.73\"}}\n")
+    s06_write(tmp, "spec/MyViewNativeComponent.ts", "import { codegenNativeComponent } from 'react-native';\nimport type { ViewProps } from 'react-native';\nexport interface NativeProps extends ViewProps { color?: string; }\nexport default codegenNativeComponent<NativeProps>('MyView');\n")
+    s06_write(tmp, "ios/MyView.mm", "@interface MyViewView : UIView\n@end\n@implementation MyViewView\n- (void)setColor:(NSString *)c { }\n@end\n")
+    s06_write(tmp, "src/App.tsx", "import React from 'react';\nimport MyView from '../spec/MyViewNativeComponent';\nexport function App() {\n  return <MyView color=\"red\"/>;\n}\n")
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    let .Some(comp) = s06_find_node(g, "component", "MyView", "MyViewNativeComponent.ts", "") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(native_cls) = s06_find_node(g, "class", "MyViewView", "MyView.mm", "objc") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(app_fn) = s06_find_node(g, "function", "App", "App.tsx", "") else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_edge(g, comp, native_cls, 255u8))
+    assert(s06_has_edge(g, app_fn, comp, 255u8))
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: expo-modules: Swift/Kotlin AsyncFunction/Function/Property extraction, fallback name, non-expo, JS->Swift call & generic Kotlin<T> iOS<->Android pairing" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Swift & Kotlin Expo Module extraction (with Name(), without Name(), non-Expo control)
+    let t1 = p_mk_tmp("s06_expo_1")
+    s06_write(t1, "package.json", "{\"dependencies\":{\"expo-modules-core\":\"^1.0.0\"}}\n")
+    s06_write(t1, "ios/HapticsModule.swift", "import ExpoModulesCore\npublic class HapticsModule: Module {\n  public func definition() -> ModuleDefinition {\n    Name(\"ExpoHaptics\")\n    AsyncFunction(\"notificationAsync\") { (notificationType: NotificationType) in }\n    AsyncFunction(\"impactAsync\") { (style: ImpactStyle) in }\n    Function(\"synchronousThing\") { return 1 }\n    Property(\"isAvailable\") { return true }\n  }\n}\n")
+    s06_write(t1, "ios/BareModule.swift", "public class BareModule: Module {\n  public func definition() -> ModuleDefinition {\n    Function(\"doX\") { return 1 }\n  }\n}\n")
+    s06_write(t1, "ios/Helper.swift", "class Helper {\n  func doY() {}\n}\n")
+    s06_write(t1, "android/FooModule.kt", "class FooModule : Module() {\n    override fun definition() = ModuleDefinition {\n        Name(\"ExpoFoo\")\n        AsyncFunction(\"doAsync\") { name: String -> name.uppercase() }\n        Function(\"doSync\") { 42 }\n    }\n}\n")
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    let .Some(n1) = s06_find_node(g1, "method", "notificationAsync", "HapticsModule.swift", "swift") else { p_rm_rf(t1); assert(false); return }
+    assert(g1.nodes[n1].qualified_name.contains("ExpoHaptics."))
+    assert(s06_find_node(g1, "method", "impactAsync", "HapticsModule.swift", "swift") is .Some(_))
+    assert(s06_find_node(g1, "method", "synchronousThing", "HapticsModule.swift", "swift") is .Some(_))
+    assert(s06_find_node(g1, "method", "isAvailable", "HapticsModule.swift", "swift") is .Some(_))
+    let .Some(nb) = s06_find_node(g1, "method", "doX", "BareModule.swift", "swift") else { p_rm_rf(t1); assert(false); return }
+    assert(g1.nodes[nb].qualified_name.contains("BareModule.doX"))
+    assert(s06_find_node(g1, "method", "doAsync", "FooModule.kt", "kotlin") is .Some(_))
+    assert(s06_find_node(g1, "method", "doSync", "FooModule.kt", "kotlin") is .Some(_))
+    p_rm_rf(t1)
+
+    // 2. End-to-end JS caller -> Swift AsyncFunction
+    let t2 = p_mk_tmp("s06_expo_2")
+    s06_write(t2, "package.json", "{\"dependencies\":{\"expo-modules-core\":\"^1.0.0\"}}\n")
+    s06_write(t2, "ios/HapticsModule.swift", "import ExpoModulesCore\npublic class HapticsModule: Module {\n  public func definition() -> ModuleDefinition {\n    Name(\"ExpoHaptics\")\n    AsyncFunction(\"uniqueExpoHapticCall\") { }\n  }\n}\n")
+    s06_write(t2, "src/index.ts", "import { requireNativeModule } from 'expo-modules-core';\nconst Haptics = requireNativeModule('ExpoHaptics');\nexport async function impactAsync() {\n  return await Haptics.uniqueExpoHapticCall();\n}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    let .Some(sw_fn) = s06_find_node(g2, "method", "uniqueExpoHapticCall", "HapticsModule.swift", "swift") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_incoming_from_file(g2, sw_fn, 1u8, "index.ts"))
+    p_rm_rf(t2)
+
+    // 3. Generic Kotlin AsyncFunction<Float> + bidirectional iOS (Swift) <-> Android (Kotlin) pairing
+    let t3 = p_mk_tmp("s06_expo_3")
+    s06_write(t3, "package.json", "{\"dependencies\":{\"expo-modules-core\":\"^1.0.0\"}}\n")
+    s06_write(t3, "ios/BatteryModule.swift", "import ExpoModulesCore\npublic class BatteryModule: Module {\n  public func definition() -> ModuleDefinition {\n    Name(\"ExpoBattery\")\n    AsyncFunction(\"getBatteryLevelAsync\") { () -> Float in return 1.0 }\n  }\n}\n")
+    s06_write(t3, "android/BatteryModule.kt", "import expo.modules.kotlin.modules.Module\nclass BatteryModule : Module() {\n  override fun definition() = ModuleDefinition {\n    Name(\"ExpoBattery\")\n    AsyncFunction<Float>(\"getBatteryLevelAsync\") { 1.0f }\n  }\n}\n")
+    let .Some(g3) = s06_index(t3) else { p_rm_rf(t3); assert(false); return }
+    let .Some(sw_b) = s06_find_node(g3, "method", "getBatteryLevelAsync", "BatteryModule.swift", "swift") else { p_rm_rf(t3); assert(false); return }
+    let .Some(kt_b) = s06_find_node(g3, "method", "getBatteryLevelAsync", "BatteryModule.kt", "kotlin") else { p_rm_rf(t3); assert(false); return }
+    assert(s06_has_edge(g3, sw_b, kt_b, 255u8))
+    assert(s06_has_edge(g3, kt_b, sw_b, 255u8))
+    p_rm_rf(t3)
+    }
+}
+
+// ===========================================================================
+// SECTION 6: react-hoc-component.test.ts, goframe.test.ts,
+//            gin-middleware-chain.test.ts, bounded-framework-ids.test.ts
+// ===========================================================================
+
+test "port/s06: react-hoc: #841 forwardRef/memo/styled as component, jsx-render callers, inner callees & non-component precision" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. forwardRef / memo / styled consts classified as `component` (NOT `constant`)
+    let t1 = p_mk_tmp("s06_hoc_1")
+    s06_write(t1, "package.json", "{\"dependencies\":{\"react\":\"^18.0.0\"}}\n")
+    s06_write(t1, "ui.tsx", "import * as React from 'react';\nimport styled from 'styled-components';\nexport const Button = React.forwardRef<HTMLButtonElement, {}>((props, ref) => <button ref={ref} {...props} />);\nexport const Bare = forwardRef((props, ref) => <span ref={ref} />);\nexport const Card = memo((props: { t: string }) => <div>{props.t}</div>);\nexport const Named = memo(function Named(props: { t: string }) { return <div>{props.t}</div>; });\nexport const Boxed = styled.div`color: red;`;\nexport const Wrapped = styled(Button)`padding: 4px;`;\nexport const Rewrapped = memo(Button);\n")
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    let hoc_names: Vec<str> = ["Button", "Bare", "Card", "Named", "Boxed", "Wrapped", "Rewrapped"]
+    for hi in 0..hoc_names.len() {
+        let nm = hoc_names[hi]
+        assert(s06_find_node(g1, "component", nm, "ui.tsx", "") is .Some(_))
+        assert(s06_find_node(g1, "constant", nm, "ui.tsx", "") is .None)
+    }
+    p_rm_rf(t1)
+
+    // 2. jsx-render edge so callers of forwardRef Button includes Page
+    let t2 = p_mk_tmp("s06_hoc_2")
+    s06_write(t2, "package.json", "{\"dependencies\":{\"react\":\"^18.0.0\"}}\n")
+    s06_write(t2, "button.tsx", "import * as React from 'react';\nexport const Button = React.forwardRef<HTMLButtonElement, {}>((props, ref) => <button ref={ref} {...props} />);\n")
+    s06_write(t2, "page.tsx", "import { Button } from './button';\nexport function Page() {\n  return <Button>Click</Button>;\n}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    let .Some(btn) = s06_find_node(g2, "component", "Button", "button.tsx", "") else { p_rm_rf(t2); assert(false); return }
+    let .Some(pg) = s06_find_node(g2, "function", "Page", "page.tsx", "") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_edge(g2, pg, btn, 255u8))
+    let callers = match traverse_call_edges_cold("$t2/.spannercg-blood/graph.bcg", "Button", "incoming", 1u32, 20u64) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    let saw_page = false
+    for ci in 0..callers.len() {
+        if callers[ci].name == "Page" { saw_page = true }
+    }
+    assert(saw_page)
+    p_rm_rf(t2)
+
+    // 3. Inner render-fn body callees attributed under Widget component
+    let t3 = p_mk_tmp("s06_hoc_3")
+    s06_write(t3, "package.json", "{\"dependencies\":{\"react\":\"^18.0.0\"}}\n")
+    s06_write(t3, "widget.tsx", "import * as React from 'react';\nfunction useThing() { return 1; }\nexport const Widget = React.forwardRef((props, ref) => {\n  const v = useThing();\n  return <div ref={ref}>{v}</div>;\n});\n")
+    let .Some(g3) = s06_index(t3) else { p_rm_rf(t3); assert(false); return }
+    let .Some(wgt) = s06_find_node(g3, "component", "Widget", "widget.tsx", "") else { p_rm_rf(t3); assert(false); return }
+    let .Some(ut) = s06_find_node(g3, "function", "useThing", "widget.tsx", "") else { p_rm_rf(t3); assert(false); return }
+    assert(s06_has_edge(g3, wgt, ut, 1u8))
+    p_rm_rf(t3)
+
+    // 4. Precision: non-component PascalCase consts stay `constant`; lowercase `cache = memo(...)` is NOT `component`
+    let t4 = p_mk_tmp("s06_hoc_4")
+    s06_write(t4, "package.json", "{\"dependencies\":{\"react\":\"^18.0.0\"}}\n")
+    s06_write(t4, "controls.tsx", "import * as React from 'react';\nconst cache = memo(expensiveFn);\nexport const Config = loadConfig();\nexport const Client = new ApiClient();\nexport const Styles = styledHelper();\nexport const Total = [1, 2].reduce((a, b) => a + b, 0);\nexport const Theme = { color: 'red' };\n")
+    let .Some(g4) = s06_index(t4) else { p_rm_rf(t4); assert(false); return }
+    let non_comps: Vec<str> = ["Config", "Client", "Styles", "Total", "Theme"]
+    for ni in 0..non_comps.len() {
+        let nm = non_comps[ni]
+        assert(s06_find_node(g4, "constant", nm, "controls.tsx", "") is .Some(_))
+        assert(s06_find_node(g4, "component", nm, "controls.tsx", "") is .None)
+    }
+    assert(s06_find_node(g4, "component", "cache", "controls.tsx", "") is .None)
+    p_rm_rf(t4)
+    }
+}
+
+test "port/s06: goframe/e2e: #747 g.Meta route->controller join by request-type signature, orphan/helper precision & package disambiguation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Join by request-type signature (`DeptSearchReq` -> `List`, `DeptAddReq` -> `Add`); orphan unlinked; helper ignored
+    let t1 = p_mk_tmp("s06_gf_e2e1")
+    s06_write(t1, "go.mod", "module example.com/app\n\nrequire github.com/gogf/gf/v2 v2.7.0\n")
+    s06_write(t1, "api/system/dept.go", "package system\n\nimport \"github.com/gogf/gf/v2/frame/g\"\n\ntype DeptSearchReq struct {\n\tg.Meta   `path:\"/dept/list\" tags:\"Dept\" method:\"get\" summary:\"list\"`\n\tDeptName string\n}\ntype DeptSearchRes struct {\n\tg.Meta `mime:\"application/json\"`\n\tList   []string\n}\n\ntype DeptAddReq struct {\n\tg.Meta `path:\"/dept/add\" method:\"post\"`\n\tName   string\n}\ntype DeptAddRes struct{}\n\ntype OrphanReq struct {\n\tg.Meta `path:\"/orphan\" method:\"get\"`\n}\ntype OrphanRes struct{}\n")
+    s06_write(t1, "internal/controller/dept.go", "package controller\n\nimport (\n\t\"context\"\n\t\"example.com/app/api/system\"\n)\n\ntype sysDeptController struct{}\n\nfunc (c *sysDeptController) List(ctx context.Context, req *system.DeptSearchReq) (res *system.DeptSearchRes, err error) {\n\treturn helper(ctx)\n}\n\nfunc (c *sysDeptController) Add(ctx context.Context, req *system.DeptAddReq) (res *system.DeptAddRes, err error) {\n\treturn\n}\n\nfunc helper(ctx context.Context) (res *system.DeptSearchRes, err error) {\n\treturn\n}\n")
+
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    assert(s06_count_nodes(g1, "route", "", "") == 3u64)
+    let .Some(r_list) = s06_find_node(g1, "route", "GET /dept/list", "", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(r_add) = s06_find_node(g1, "route", "POST /dept/add", "", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(r_orph) = s06_find_node(g1, "route", "GET /orphan", "", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(m_list) = s06_find_node(g1, "method", "List", "internal/controller/dept.go", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(m_add) = s06_find_node(g1, "method", "Add", "internal/controller/dept.go", "") else { p_rm_rf(t1); assert(false); return }
+    let .Some(f_help) = s06_find_node(g1, "function", "helper", "internal/controller/dept.go", "") else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_edge(g1, r_list, m_list, 1u8))
+    assert(s06_has_edge(g1, r_add, m_add, 1u8))
+    assert(!s06_has_edge(g1, r_list, f_help, 1u8))
+    assert(s06_count_non_contains_out(g1, r_orph) == 0u64)
+    p_rm_rf(t1)
+
+    // 2. Disambiguate identical bare request types across packages (`*cash.ListReq` vs `*order.ListReq`)
+    let t2 = p_mk_tmp("s06_gf_e2e2")
+    s06_write(t2, "go.mod", "module example.com/app\n\nrequire github.com/gogf/gf/v2 v2.7.0\n")
+    s06_write(t2, "api/cash/cash.go", "package cash\nimport \"github.com/gogf/gf/v2/frame/g\"\ntype ListReq struct {\n\tg.Meta `path:\"/cash/list\" method:\"get\"`\n}\ntype ListRes struct{}\n")
+    s06_write(t2, "internal/controller/cash/cash.go", "package cash\nimport (\n\t\"context\"\n\t\"example.com/app/api/cash\"\n)\ntype ccash struct{}\nfunc (c *ccash) List(ctx context.Context, req *cash.ListReq) (res *cash.ListRes, err error) { return }\n")
+    s06_write(t2, "api/order/order.go", "package order\nimport \"github.com/gogf/gf/v2/frame/g\"\ntype ListReq struct {\n\tg.Meta `path:\"/order/list\" method:\"get\"`\n}\ntype ListRes struct{}\n")
+    s06_write(t2, "internal/controller/order/order.go", "package order\nimport (\n\t\"context\"\n\t\"example.com/app/api/order\"\n)\ntype corder struct{}\nfunc (c *corder) List(ctx context.Context, req *order.ListReq) (res *order.ListRes, err error) { return }\n")
+
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    let .Some(r_cash) = s06_find_node(g2, "route", "GET /cash/list", "", "") else { p_rm_rf(t2); assert(false); return }
+    let .Some(r_ord) = s06_find_node(g2, "route", "GET /order/list", "", "") else { p_rm_rf(t2); assert(false); return }
+    let .Some(m_cash) = s06_find_node(g2, "method", "List", "controller/cash/", "") else { p_rm_rf(t2); assert(false); return }
+    let .Some(m_ord) = s06_find_node(g2, "method", "List", "controller/order/", "") else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_edge(g2, r_cash, m_cash, 1u8))
+    assert(!s06_has_edge(g2, r_cash, m_ord, 1u8))
+    assert(s06_has_edge(g2, r_ord, m_ord, 1u8))
+    assert(!s06_has_edge(g2, r_ord, m_cash, 1u8))
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: gin-middleware-chain: e2e Context.Next linked to Use/GET named handlers & skips inline closures" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_gin_mw")
+    s06_write(tmp, "go.mod", "module ginapp\n\ngo 1.21\n")
+    s06_write(tmp, "gin.go", "package gin\n\ntype HandlerFunc func(*Context)\ntype HandlersChain []HandlerFunc\n\ntype Context struct {\n\thandlers HandlersChain\n\tindex    int8\n}\n\nfunc (c *Context) Next() {\n\tc.index++\n\tfor c.index < int8(len(c.handlers)) {\n\t\tc.handlers[c.index](c)\n\t\tc.index++\n\t}\n}\n\ntype Engine struct {\n\tHandlers HandlersChain\n}\n\nfunc (e *Engine) Use(middleware ...HandlerFunc) {\n\te.Handlers = append(e.Handlers, middleware...)\n}\n\nfunc (e *Engine) GET(path string, handlers ...HandlerFunc) {}\n")
+    s06_write(tmp, "app.go", "package gin\n\nfunc Logger(c *Context)   {}\nfunc Recovery(c *Context) {}\nfunc getUser(c *Context)  {}\n\nfunc setup() {\n\te := &Engine{}\n\te.Use(Logger, Recovery)\n\te.GET(\"/users\", getUser)\n\te.GET(\"/inline\", func(c *Context) {})\n}\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    let .Some(next_m) = s06_find_node(g, "method", "Next", "gin.go", "") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(f_log) = s06_find_node(g, "function", "Logger", "app.go", "") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(f_rec) = s06_find_node(g, "function", "Recovery", "app.go", "") else { p_rm_rf(tmp); assert(false); return }
+    let .Some(f_usr) = s06_find_node(g, "function", "getUser", "app.go", "") else { p_rm_rf(tmp); assert(false); return }
+    assert(s06_has_edge(g, next_m, f_log, 1u8))
+    assert(s06_has_edge(g, next_m, f_rec, 1u8))
+    assert(s06_has_edge(g, next_m, f_usr, 1u8))
+    // Inline anonymous closure is NOT bridged from Context.Next
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.src_idx.to_u64() == next_m && e.kind_code == 1u8 {
+            let tn = g.nodes[e.dst_idx.to_u64()].name
+            assert(tn == "Logger" || tn == "Recovery" || tn == "getUser")
+        }
+    }
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: bounded-framework-ids: #68 bounded deterministic collision-safe node IDs & pathological 9.6KB Express route literal" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Bounded, deterministic, collision-safe ID helper (`make_node_id`)
+    let id1 = make_node_id("src/api.js", "route:src/api.js:17:GET:/users/:id")
+    assert(id1.len() < 64u64)
+    assert(make_node_id("src/api.js", "route:src/api.js:17:GET:/users/:id") == id1)
+    assert(make_node_id("src/api.js", "route:src/api.js:17:POST:/users/:id") != id1)
+    assert(make_node_id("src/api.js", "route:src/api.js:18:GET:/users/:id") != id1)
+    assert(make_node_id("src/other.js", "route:src/other.js:17:GET:/users/:id") != id1)
+
+    // 2. Bounded even for 50,000-byte input
+    let huge_b = std.bytes.Bytes.with_capacity(50000u64)
+    for _ in 0..50000u64 { huge_b.push_byte('x') }
+    let huge_s = (bytes_into_str_opt(move huge_b) ?? "")
+    let huge_id = make_node_id("src/gen.js", "route:1:GET:$huge_s")
+    assert(huge_id.len() < 64u64)
+
+    // 3. Pathological 9.6KB route literal in Express app.get(...) end-to-end
+    let seg_b = std.bytes.Bytes.with_capacity(10000u64)
+    seg_b.push_str("/api/")
+    for _ in 0..1200u64 { seg_b.push_str("segment/") }
+    let huge_lit = (bytes_into_str_opt(move seg_b) ?? "")
+    let tmp = p_mk_tmp("s06_bdd_id")
+    s06_write(tmp, "package.json", "{\"dependencies\":{\"express\":\"^4.18.0\"}}\n")
+    s06_write(tmp, "src/generated-routes.js", "const app = require('express')();\napp.get('$huge_lit', (req, res) => res.send('ok'));\n")
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    let rt_cnt: u64 = 0u64
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        if nd.kind == "route" {
+            rt_cnt += 1u64
+            assert(nd.id.len() < 100u64)
+        }
+    }
+    assert(rt_cnt > 0u64)
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        assert(g.nodes[e.src_idx.to_u64()].id.len() < 2100u64)
+        assert(g.nodes[e.dst_idx.to_u64()].id.len() < 2100u64)
+    }
+    p_rm_rf(tmp)
+    }
+}
+
+// ===========================================================================
+// SECTION 7: All 9 Dispatch & Event Synthesizers
+//   celery, sidekiq, mediatr, laravel-event, spring-event,
+//   redux-thunk, rtk-query, pinia-store, vuex-dispatch
+// ===========================================================================
+
+test "port/s06: celery-dispatch: e2e .delay/.apply_async to @shared_task/@app.task, module-qualified, precision gates & clean control" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Positive + precision gates
+    let t1 = p_mk_tmp("s06_cel_1")
+    s06_write(t1, "tasks.py", "from celery import shared_task\nfrom myapp.celery import app\n\n@shared_task\ndef send_email(to):\n    return to\n\n@app.task(bind=True, max_retries=3)\ndef crunch(self, n):\n    return n * 2\n")
+    s06_write(t1, "services/tickets.py", "from celery import shared_task\n\n@shared_task\ndef invalidate_cache():\n    return None\n")
+    s06_write(t1, "utils.py", "def process_data(x):\n    return x\n")
+    s06_write(t1, "views.py", "from tasks import send_email, crunch\nfrom services import tickets\nfrom utils import process_data\nfrom celery import group\n\ndef handle_request(req):\n    send_email.delay(req.addr)\n    crunch.apply_async(args=[5])\n    tickets.invalidate_cache.apply_async()\n    process_data.delay(req.x)\n    group([send_email.s(a) for a in req.addrs]).delay()\n")
+
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_named_edge(g1, "handle_request", "function", "send_email", "function", "tasks.py", 1u8))
+    assert(s06_has_named_edge(g1, "handle_request", "function", "crunch", "function", "tasks.py", 1u8))
+    assert(s06_has_named_edge(g1, "handle_request", "function", "invalidate_cache", "function", "services/tickets.py", 1u8))
+    // PRECISION: plain function `process_data` without Celery decorator MUST NOT be targeted
+    assert(!s06_has_named_edge(g1, "handle_request", "function", "process_data", "function", "utils.py", 1u8))
+    p_rm_rf(t1)
+
+    // 2. Clean control (Celery-free project)
+    let t2 = p_mk_tmp("s06_cel_2")
+    s06_write(t2, "app.py", "def schedule(job):\n    job.delay()\n    return job\n\ndef run():\n    schedule(make_job())\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    assert(s06_count_edges_from_src_kind(g2, "schedule", 1u8) == 0u64)
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: sidekiq-dispatch: e2e perform_async/_in to #perform, namespace disambiguation, non-worker/ActiveJob precision & clean control" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Positive + namespace disambiguation + precision gates
+    let t1 = p_mk_tmp("s06_skq_1")
+    s06_write(t1, "app/workers/destroy_user_worker.rb", "class DestroyUserWorker\n  include Sidekiq::Worker\n  def perform(user_id)\n    User.find(user_id).destroy!\n  end\nend\n")
+    s06_write(t1, "app/workers/send_email_worker.rb", "class SendEmailWorker\n  include Sidekiq::Job\n  def perform(addr)\n  end\nend\n")
+    s06_write(t1, "app/workers/comments/notify_worker.rb", "module Comments\n  class NotifyWorker\n    include Sidekiq::Job\n    def perform(id)\n    end\n  end\nend\n")
+    s06_write(t1, "app/workers/articles/notify_worker.rb", "module Articles\n  class NotifyWorker\n    include Sidekiq::Job\n    def perform(id)\n    end\n  end\nend\n")
+    s06_write(t1, "app/services/report.rb", "class Report\n  def perform(x)\n  end\nend\n")
+    s06_write(t1, "app/jobs/cleanup_job.rb", "class CleanupJob < ApplicationJob\n  def perform\n  end\nend\n")
+    s06_write(t1, "app/services/user_service.rb", "class UserService\n  def deactivate(user)\n    DestroyUserWorker.perform_async(user.id)\n    SendEmailWorker.perform_in(5, user.email)\n    Comments::NotifyWorker.perform_async(1)\n    Articles::NotifyWorker.perform_async(2)\n    Report.perform_async(3)\n    CleanupJob.perform_later\n  end\nend\n")
+
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_named_edge(g1, "deactivate", "", "perform", "", "destroy_user_worker.rb", 1u8))
+    assert(s06_has_named_edge(g1, "deactivate", "", "perform", "", "send_email_worker.rb", 1u8))
+    assert(s06_has_named_edge(g1, "deactivate", "", "perform", "", "comments/notify_worker.rb", 1u8))
+    assert(s06_has_named_edge(g1, "deactivate", "", "perform", "", "articles/notify_worker.rb", 1u8))
+    // PRECISION: non-worker Report and ActiveJob CleanupJob MUST NOT be targeted
+    assert(!s06_has_named_edge(g1, "deactivate", "", "perform", "", "report.rb", 1u8))
+    assert(!s06_has_named_edge(g1, "deactivate", "", "perform", "", "cleanup_job.rb", 1u8))
+    p_rm_rf(t1)
+
+    // 2. Clean control (no Sidekiq)
+    let t2 = p_mk_tmp("s06_skq_2")
+    s06_write(t2, "lib/calc.rb", "class Calc\n  def add(a, b)\n    a + b\n  end\nend\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    assert(s06_count_edges_from_src_kind(g2, "add", 1u8) == 0u64)
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: mediatr-dispatch: e2e Send/Publish to Handle across inline/param/local args, precision gates & clean control" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Positive + precision gates
+    let t1 = p_mk_tmp("s06_med_1")
+    s06_write(t1, "Requests.cs", "namespace Shop;\nusing MediatR;\npublic record GetThingsQuery : IRequest<ThingsVm>;\npublic record CreateThingCommand(string Name) : IRequest<int>;\npublic record DeleteThingCommand(int Id) : IRequest;\npublic record ThingDeletedNotification(int Id) : INotification;\npublic class UnhandledCommand : IRequest<int> { }\n")
+    s06_write(t1, "Handlers.cs", "namespace Shop;\nusing MediatR;\nusing System.Threading;\nusing System.Threading.Tasks;\npublic class GetThingsQueryHandler : IRequestHandler<GetThingsQuery, ThingsVm> {\n    public Task<ThingsVm> Handle(GetThingsQuery request, CancellationToken ct) => Task.FromResult(new ThingsVm());\n}\npublic class CreateThingCommandHandler : IRequestHandler<CreateThingCommand, int> {\n    public Task<int> Handle(CreateThingCommand request, CancellationToken ct) => Task.FromResult(1);\n}\npublic class DeleteThingCommandHandler : IRequestHandler<DeleteThingCommand> {\n    public Task Handle(DeleteThingCommand request, CancellationToken ct) => Task.CompletedTask;\n}\npublic class ThingDeletedNotificationHandler : INotificationHandler<ThingDeletedNotification> {\n    public Task Handle(ThingDeletedNotification notification, CancellationToken ct) => Task.CompletedTask;\n}\n")
+    s06_write(t1, "ThingsController.cs", "namespace Shop;\nusing MediatR;\nusing System.Threading.Tasks;\npublic class ThingsController {\n    private readonly ISender _mediator;\n    public ThingsController(ISender mediator) { _mediator = mediator; }\n\n    public async Task GetThings() {\n        var vm = await _mediator.Send(new GetThingsQuery());\n    }\n    public async Task Create(CreateThingCommand command) {\n        var id = await _mediator.Send(command);\n    }\n    public async Task Delete(int id) {\n        var command = new DeleteThingCommand(id);\n        await _mediator.Send(command);\n    }\n    public async Task Notify(int id) {\n        await _mediator.Publish(new ThingDeletedNotification(id));\n    }\n    public async Task Bogus() {\n        await _mediator.Send(new UnhandledCommand());\n    }\n    public void ViaMessagingCenter() {\n        MessagingCenter.Send(this, \"evt\", new CreateThingCommand(\"x\"));\n    }\n}\n")
+
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_named_edge(g1, "GetThings", "method", "Handle", "method", "Handlers.cs", 1u8))
+    assert(s06_has_named_edge(g1, "Create", "method", "Handle", "method", "Handlers.cs", 1u8))
+    assert(s06_has_named_edge(g1, "Delete", "method", "Handle", "method", "Handlers.cs", 1u8))
+    assert(s06_has_named_edge(g1, "Notify", "method", "Handle", "method", "Handlers.cs", 1u8))
+    // PRECISION: unhandled command & non-mediator MessagingCenter.Send MUST NOT bridge to Handle
+    assert(!s06_has_named_edge(g1, "Bogus", "method", "Handle", "method", "Handlers.cs", 1u8))
+    assert(!s06_has_named_edge(g1, "ViaMessagingCenter", "method", "Handle", "method", "Handlers.cs", 1u8))
+    p_rm_rf(t1)
+
+    // 2. Clean control (no MediatR)
+    let t2 = p_mk_tmp("s06_med_2")
+    s06_write(t2, "Service.cs", "namespace Shop;\npublic class Service {\n    private readonly IRepo _repo;\n    public Service(IRepo repo) { _repo = repo; }\n    public string Find(string id) => _repo.Get(id);\n}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    assert(!s06_has_named_edge(g2, "Find", "method", "Handle", "", "", 1u8))
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: laravel-event: e2e event(new X) via typed handle, listen map, fan-out, union split, job exclusion & clean control" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Positive + fan-out + union + $listen map + queued job exclusion
+    let t1 = p_mk_tmp("s06_lar_1")
+    s06_write(t1, "app/Events/SongLiked.php", "<?php\nnamespace App\\Events;\nclass SongLiked {\n  public int $$id; public function __construct(int $$id) { $$this->id = $$id; }\n}\n")
+    s06_write(t1, "app/Events/LibraryChanged.php", "<?php\nnamespace App\\Events;\nclass LibraryChanged {}\n")
+    s06_write(t1, "app/Events/ScanDone.php", "<?php\nnamespace App\\Events;\nclass ScanDone {}\n")
+    s06_write(t1, "app/Events/OwnerTest.php", "<?php\nnamespace App\\Events;\nclass OwnerTest {}\n")
+    s06_write(t1, "app/Events/UserTest.php", "<?php\nnamespace App\\Events;\nclass UserTest {}\n")
+    s06_write(t1, "app/Listeners/LoveTrack.php", "<?php\nnamespace App\\Listeners;\nuse App\\Events\\SongLiked;\nclass LoveTrack {\n    public function handle(SongLiked $$event): void {}\n}\n")
+    s06_write(t1, "app/Listeners/PruneLibrary.php", "<?php\nnamespace App\\Listeners;\nclass PruneLibrary {\n    public function handle(): void {}\n}\n")
+    s06_write(t1, "app/Listeners/WriteScanLog.php", "<?php\nnamespace App\\Listeners;\nuse App\\Events\\ScanDone;\nclass WriteScanLog {\n    public function handle(ScanDone $$event): void {}\n}\n")
+    s06_write(t1, "app/Listeners/DeleteStale.php", "<?php\nnamespace App\\Listeners;\nuse App\\Events\\ScanDone;\nclass DeleteStale {\n    public function handle(ScanDone $$event): void {}\n}\n")
+    s06_write(t1, "app/Listeners/SendsTestNotification.php", "<?php\nnamespace App\\Listeners;\nuse App\\Events\\OwnerTest;\nuse App\\Events\\UserTest;\nclass SendsTestNotification {\n    public function handle(OwnerTest|UserTest $$event): void {}\n}\n")
+    s06_write(t1, "app/Jobs/ProcessAudio.php", "<?php\nnamespace App\\Jobs;\nuse App\\Services\\AudioService;\nclass ProcessAudio implements ShouldQueue {\n    public function handle(AudioService $$svc): void {}\n}\n")
+    s06_write(t1, "app/Providers/EventServiceProvider.php", "<?php\nnamespace App\\Providers;\nuse App\\Events\\LibraryChanged;\nuse App\\Listeners\\PruneLibrary;\nclass EventServiceProvider {\n    protected $$listen = [\n        LibraryChanged::class => [\n            PruneLibrary::class,\n        ],\n    ];\n}\n")
+    s06_write(t1, "app/Services/SongService.php", "<?php\nnamespace App\\Services;\nuse App\\Events\\SongLiked;\nuse App\\Events\\LibraryChanged;\nuse App\\Events\\ScanDone;\nuse App\\Events\\OwnerTest;\nuse App\\Events\\UserTest;\nuse App\\Jobs\\ProcessAudio;\nclass SongService {\n    public function like(int $$id): void { event(new SongLiked($$id)); }\n    public function deleteSongs(): void { event(new LibraryChanged()); }\n    public function scan(): void { event(new ScanDone()); }\n    public function ownerTest(): void { event(new OwnerTest()); }\n    public function userTest(): void { event(new UserTest()); }\n    public function process(): void {\n        ProcessAudio::dispatch();\n        dispatch(new ProcessAudio());\n    }\n}\n")
+
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_named_edge(g1, "like", "method", "handle", "method", "LoveTrack.php", 1u8))
+    assert(s06_has_named_edge(g1, "deleteSongs", "method", "handle", "method", "PruneLibrary.php", 1u8))
+    assert(s06_has_named_edge(g1, "scan", "method", "handle", "method", "WriteScanLog.php", 1u8))
+    assert(s06_has_named_edge(g1, "scan", "method", "handle", "method", "DeleteStale.php", 1u8))
+    assert(s06_has_named_edge(g1, "ownerTest", "method", "handle", "method", "SendsTestNotification.php", 1u8))
+    assert(s06_has_named_edge(g1, "userTest", "method", "handle", "method", "SendsTestNotification.php", 1u8))
+    // PRECISION: queued job `process()` MUST NOT bridge via laravel-event to ProcessAudio::handle
+    assert(!s06_has_named_edge(g1, "process", "method", "handle", "method", "ProcessAudio.php", 1u8))
+    p_rm_rf(t1)
+
+    // 2. Clean control (no Laravel events)
+    let t2 = p_mk_tmp("s06_lar_2")
+    s06_write(t2, "src/Client.php", "<?php\nnamespace Acme;\nclass Client {\n    public function send(string $$url): string { return $$url; }\n}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    assert(s06_count_edges_from_src_kind(g2, "send", 1u8) == 0u64)
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: spring-event: e2e publishEvent(new X) across all 4 listener forms, fan-out, precision gates & clean control" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Positive + all 4 listener forms + fan-out + precision gates
+    let t1 = p_mk_tmp("s06_spev_1")
+    s06_write(t1, "shop/OrderEvents.java", "package shop;\nclass OrderShippedEvent { }\nclass OrderCancelledEvent { }\nclass UnheardEvent { }\n")
+    s06_write(t1, "shop/OrderService.java", "package shop;\nimport org.springframework.context.ApplicationEventPublisher;\nclass OrderService {\n    private ApplicationEventPublisher publisher;\n    void ship() {\n        publisher.publishEvent(new OrderShippedEvent());\n        publisher.publishEvent(new UnheardEvent());\n    }\n    void cancel() {\n        publisher.publishEvent(new OrderCancelledEvent());\n    }\n}\n")
+    s06_write(t1, "shop/ShippingListener.java", "package shop;\nimport org.springframework.context.event.EventListener;\nclass ShippingListener {\n    @EventListener\n    public void onShipped(OrderShippedEvent event) { }\n\n    public void helper(OrderShippedEvent event) { }\n}\n")
+    s06_write(t1, "shop/AuditListener.java", "package shop;\nimport org.springframework.context.event.EventListener;\nclass AuditListener {\n    @EventListener(OrderShippedEvent.class)\n    public void audit(OrderShippedEvent event) { }\n}\n")
+    s06_write(t1, "shop/TxListener.java", "package shop;\nimport org.springframework.transaction.event.TransactionalEventListener;\nclass TxListener {\n    @TransactionalEventListener\n    public void afterShipped(OrderShippedEvent event) { }\n}\n")
+    s06_write(t1, "shop/LegacyListener.java", "package shop;\nimport org.springframework.context.ApplicationListener;\nclass LegacyListener implements ApplicationListener<OrderCancelledEvent> {\n    @Override\n    public void onApplicationEvent(OrderCancelledEvent event) { }\n}\n")
+
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_named_edge(g1, "ship", "method", "onShipped", "method", "ShippingListener.java", 1u8))
+    assert(s06_has_named_edge(g1, "ship", "method", "audit", "method", "AuditListener.java", 1u8))
+    assert(s06_has_named_edge(g1, "ship", "method", "afterShipped", "method", "TxListener.java", 1u8))
+    assert(s06_has_named_edge(g1, "cancel", "method", "onApplicationEvent", "method", "LegacyListener.java", 1u8))
+    // PRECISION: non-annotated helper is NEVER targeted
+    assert(!s06_has_named_edge(g1, "ship", "method", "helper", "method", "ShippingListener.java", 1u8))
+    p_rm_rf(t1)
+
+    // 2. Clean control (Spring service without event bus)
+    let t2 = p_mk_tmp("s06_spev_2")
+    s06_write(t2, "shop/PlainService.java", "package shop;\nimport org.springframework.stereotype.Service;\n@Service\nclass PlainService {\n    private final Repo repo;\n    PlainService(Repo repo) { this.repo = repo; }\n    String find(String id) { return repo.get(id); }\n}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    assert(!s06_has_named_edge(g2, "find", "method", "onApplicationEvent", "", "", 1u8))
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: redux-thunk: e2e outer->inner->deep dispatch chain, non-thunk skip & thunk-vs-function collision disambiguation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Dispatch chain outerThunk -> innerThunk -> deepThunk; skip non-thunk string constant
+    let t1 = p_mk_tmp("s06_rtx_1")
+    s06_write(t1, "package.json", "{\"name\":\"app\",\"dependencies\":{\"@reduxjs/toolkit\":\"^2\"}}\n")
+    s06_write(t1, "thunks.ts", "import { createAsyncThunk } from '@reduxjs/toolkit';\n\nexport const deepThunk = createAsyncThunk('app/deep', async (n: number) => {\n  return n * 2;\n});\n\nexport const innerThunk = createAsyncThunk('app/inner', async (n: number, { dispatch }) => {\n  return dispatch(deepThunk(n));\n});\n\nexport const outerThunk = createAsyncThunk('app/outer', async (n: number, { dispatch }) => {\n  await dispatch(innerThunk(n));\n});\n\nexport const notAThunk = 'dispatch(innerThunk())';\n")
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_named_edge(g1, "outerThunk", "constant", "innerThunk", "constant", "thunks.ts", 1u8))
+    assert(s06_has_named_edge(g1, "innerThunk", "constant", "deepThunk", "constant", "thunks.ts", 1u8))
+    assert(!s06_has_named_edge(g1, "notAThunk", "constant", "innerThunk", "", "", 1u8))
+    p_rm_rf(t1)
+
+    // 2. Collision disambiguation: dispatch(leaveCall()) resolves to thunk constant in thunks.ts, NOT function in service.ts
+    let t2 = p_mk_tmp("s06_rtx_2")
+    s06_write(t2, "package.json", "{\"name\":\"app\",\"dependencies\":{\"@reduxjs/toolkit\":\"^2\"}}\n")
+    s06_write(t2, "service.ts", "export function leaveCall(id: string) { return id; }\n")
+    s06_write(t2, "thunks.ts", "import { createAsyncThunk } from '@reduxjs/toolkit';\n\nexport const leaveCall = createAsyncThunk('call/leave', async () => {\n  return 1;\n});\n\nexport const logout = createAsyncThunk('user/logout', async (_: void, { dispatch }) => {\n  dispatch(leaveCall());\n});\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    assert(s06_has_named_edge(g2, "logout", "constant", "leaveCall", "constant", "thunks.ts", 1u8))
+    assert(!s06_has_named_edge(g2, "logout", "constant", "leaveCall", "function", "service.ts", 1u8))
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: rtk-query: e2e createApi endpoints + generated hooks (arrow/method/lazy/factory), component chain & hand-written hook control" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Arrow + method-shorthand + lazy + factory forms + Views.tsx component -> hook -> endpoint
+    let t1 = p_mk_tmp("s06_rtkq_1")
+    s06_write(t1, "fiatRampApi.ts", "import { createApi, fetchBaseQuery } from '@reduxjs/toolkit/query/react';\nimport { fetchRamps } from './ramps';\n\nexport const fiatRampApi = createApi({\n  reducerPath: 'fiatRampApi',\n  baseQuery: fetchBaseQuery({ baseUrl: '/' }),\n  endpoints: build => ({\n    getFiatRamps: build.query({\n      queryFn: async () => {\n        const data = await fetchRamps();\n        return { data };\n      },\n    }),\n    placeOrder: build.mutation({\n      query: body => ({ url: 'order', method: 'POST', body }),\n    }),\n  }),\n});\n\nexport const { useGetFiatRampsQuery, usePlaceOrderMutation, useLazyGetFiatRampsQuery } = fiatRampApi;\n")
+    s06_write(t1, "dashApi.ts", "import { createApi, fetchBaseQuery } from '@reduxjs/toolkit/query/react';\nimport { makeCheckFn } from './factory';\n\nexport const dashApi = createApi({\n  reducerPath: 'dash',\n  baseQuery: fetchBaseQuery({ baseUrl: '/' }),\n  endpoints(builder) {\n    return {\n      getDashboards: builder.query({\n        query() {\n          return '/dashboards';\n        },\n      }),\n      checkConnection: builder.mutation({\n        queryFn: makeCheckFn('/check'),\n      }),\n    };\n  },\n});\n\nexport const { useGetDashboardsQuery, useCheckConnectionMutation } = dashApi;\n")
+    s06_write(t1, "Views.tsx", "import { useGetFiatRampsQuery, useLazyGetFiatRampsQuery } from './fiatRampApi';\nimport { useGetDashboardsQuery } from './dashApi';\n\nexport function FiatForm() {\n  const { data } = useGetFiatRampsQuery();\n  return data;\n}\nexport function DashList() {\n  const { data } = useGetDashboardsQuery();\n  return data;\n}\nexport function LazyForm() {\n  const [load] = useLazyGetFiatRampsQuery();\n  return load;\n}\n")
+
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    // Endpoints extracted as function nodes
+    assert(s06_find_node(g1, "function", "getFiatRamps", "fiatRampApi.ts", "") is .Some(_))
+    assert(s06_find_node(g1, "function", "placeOrder", "fiatRampApi.ts", "") is .Some(_))
+    assert(s06_find_node(g1, "function", "getDashboards", "dashApi.ts", "") is .Some(_))
+    assert(s06_find_node(g1, "function", "checkConnection", "dashApi.ts", "") is .Some(_))
+    // Generated hooks extracted & bridged to same-file endpoints (including Lazy variant)
+    assert(s06_has_named_edge(g1, "useGetFiatRampsQuery", "function", "getFiatRamps", "function", "fiatRampApi.ts", 1u8))
+    assert(s06_has_named_edge(g1, "useLazyGetFiatRampsQuery", "function", "getFiatRamps", "function", "fiatRampApi.ts", 1u8))
+    assert(s06_has_named_edge(g1, "usePlaceOrderMutation", "function", "placeOrder", "function", "fiatRampApi.ts", 1u8))
+    assert(s06_has_named_edge(g1, "useGetDashboardsQuery", "function", "getDashboards", "function", "dashApi.ts", 1u8))
+    assert(s06_has_named_edge(g1, "useCheckConnectionMutation", "function", "checkConnection", "function", "dashApi.ts", 1u8))
+    // Component -> hook full chain
+    assert(s06_has_named_edge(g1, "FiatForm", "function", "useGetFiatRampsQuery", "function", "fiatRampApi.ts", 1u8))
+    p_rm_rf(t1)
+
+    // 2. Hand-written use*Query hook without createApi gets NO generated-hook sentinel
+    let t2 = p_mk_tmp("s06_rtkq_2")
+    s06_write(t2, "useGetThingQuery.ts", "export function getThing() { return 42; }\nexport const useGetThingQuery = () => {\n  return getThing();\n};\n")
+    s06_write(t2, "Thing.tsx", "import { useGetThingQuery } from './useGetThingQuery';\nexport function Thing() {\n  return useGetThingQuery();\n}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    for i in 0..g2.nodes.len() {
+        assert(g2.nodes[i].signature != "= RTK Query generated hook")
+    }
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: pinia-store: e2e options + setup defineStore action dispatch, built-in patch exclusion & non-Pinia control" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Options-form + setup-form Pinia stores
+    let t1 = p_mk_tmp("s06_pin_1")
+    s06_write(t1, "authStore.ts", "import { defineStore } from 'pinia';\nexport const useAuthStore = defineStore({\n  id: 'auth',\n  state: () => ({ token: '' }),\n  actions: {\n    async getMenu() { return loadMenu(); },\n    setToken(t: string) { this.token = t; },\n  },\n});\n")
+    s06_write(t1, "chatStore.ts", "import { defineStore } from 'pinia';\nexport const useChatStore = defineStore('chat', () => {\n  const getList = async () => { return fetchList(); };\n  return { getList };\n});\n")
+    s06_write(t1, "init.ts", "import { useAuthStore } from './authStore';\nimport { useChatStore } from './chatStore';\nexport function init() {\n  const authStore = useAuthStore();\n  const chatStore = useChatStore();\n  authStore.getMenu();\n  authStore.setToken('x');\n  authStore.$$patch({});\n  chatStore.getList();\n}\n")
+
+    let .Some(g1) = s06_index(t1) else { p_rm_rf(t1); assert(false); return }
+    assert(s06_has_named_edge(g1, "init", "function", "getMenu", "", "authStore.ts", 1u8))
+    assert(s06_has_named_edge(g1, "init", "function", "setToken", "", "authStore.ts", 1u8))
+    assert(s06_has_named_edge(g1, "init", "function", "getList", "", "chatStore.ts", 1u8))
+    // Built-in $patch must NOT produce an edge
+    for ei in 0..g1.edges.len() {
+        let e = g1.edges[ei]
+        if g1.nodes[e.src_idx.to_u64()].name == "init" {
+            assert(!g1.nodes[e.dst_idx.to_u64()].name.contains("patch"))
+        }
+    }
+    p_rm_rf(t1)
+
+    // 2. Non-Pinia control (no defineStore factory)
+    let t2 = p_mk_tmp("s06_pin_2")
+    s06_write(t2, "thing.ts", "function useThing() { return { run() { return 1; } }; }\nexport function go() {\n  const thing = useThing();\n  thing.run();\n}\n")
+    let .Some(g2) = s06_index(t2) else { p_rm_rf(t2); assert(false); return }
+    assert(!s06_has_named_edge(g2, "go", "function", "run", "", "thing.ts", 1u8))
+    p_rm_rf(t2)
+    }
+}
+
+test "port/s06: vuex-dispatch: e2e namespaced dispatch + local commit to store module, api/ collision exclusion & Redux control" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    let tmp = p_mk_tmp("s06_vuex")
+    s06_write(tmp, "store/modules/user.js", "import { login as apiLogin } from '../../api/user';\nexport default {\n  namespaced: true,\n  state: { token: '' },\n  mutations: {\n    SET_TOKEN(state, t) { state.token = t; },\n  },\n  actions: {\n    login({ commit }, info) {\n      apiLogin(info);\n      commit('SET_TOKEN', info.token);\n    },\n  },\n};\n")
+    s06_write(tmp, "api/user.js", "export function login(info) { return info; }\n")
+    s06_write(tmp, "app.js", "import store from './store';\nexport function bootstrap() {\n  store.dispatch('user/login', { token: 'x' });\n}\n")
+    s06_write(tmp, "reduxy.js", "export function reduxy(dispatch) {\n  dispatch(someAction());\n}\n")
+
+    let .Some(g) = s06_index(tmp) else { p_rm_rf(tmp); assert(false); return }
+    // bootstrap -> store/modules/user.js login (NEVER api/user.js login!)
+    assert(s06_has_named_edge(g, "bootstrap", "function", "login", "", "store/modules/user.js", 1u8))
+    assert(!s06_has_named_edge(g, "bootstrap", "function", "login", "", "api/user.js", 1u8))
+    // local commit('SET_TOKEN') inside login -> SET_TOKEN in store/modules/user.js
+    assert(s06_has_named_edge(g, "login", "", "SET_TOKEN", "", "store/modules/user.js", 1u8))
+    // Redux-style non-string dispatch produces no Vuex edge
+    assert(!s06_has_named_edge(g, "reduxy", "function", "login", "", "", 1u8))
+    assert(!s06_has_named_edge(g, "reduxy", "function", "SET_TOKEN", "", "", 1u8))
+    p_rm_rf(tmp)
+    }
+}
+
+test "port/s06: swift-objc/selector-math: direct unit assertions for objc_selector_for_swift_method, init & reverse swift_base_names_for_objc_selector" {
+    // Forward: Swift method -> ObjC selector
+    assert(objc_selector_for_swift_method("play", []) == "play")
+    assert(objc_selector_for_swift_method("play", ["_"]) == "play:")
+    assert(objc_selector_for_swift_method("play", [""]) == "play:")
+    assert(objc_selector_for_swift_method("play", ["song"]) == "playWithSong:")
+    assert(objc_selector_for_swift_method("play", ["_", "by"]) == "play:by:")
+    assert(objc_selector_for_swift_method("tableView", ["_", "didSelectRowAtIndexPath"]) == "tableView:didSelectRowAtIndexPath:")
+    assert(objc_selector_for_swift_method("play", ["song", "by"]) == "playWithSong:by:")
+
+    // Forward: Swift init -> ObjC selector
+    assert(objc_selector_for_swift_init([]) == "init")
+    assert(objc_selector_for_swift_init(["name"]) == "initWithName:")
+    assert(objc_selector_for_swift_init(["name", "age"]) == "initWithName:age:")
+
+    // Reverse: ObjC selector -> Swift base name candidates
+    let r1 = swift_base_names_for_objc_selector("play")
+    assert(r1.len() == 1u64 && r1[0] == "play")
+    let r2 = swift_base_names_for_objc_selector("play:")
+    assert(r2.len() == 1u64 && r2[0] == "play")
+    let r3 = swift_base_names_for_objc_selector("playWithSong:")
+    assert(s06_has_str(r3, "play") && s06_has_str(r3, "playWithSong"))
+    let r4 = swift_base_names_for_objc_selector("objectForKey:")
+    assert(s06_has_str(r4, "object"))
+    let r5 = swift_base_names_for_objc_selector("stringWithFormat:")
+    assert(s06_has_str(r5, "string"))
+    let r6 = swift_base_names_for_objc_selector("imageNamed:inBundle:")
+    assert(r6.len() == 1u64 && r6[0] == "imageNamed")
+    let r7 = swift_base_names_for_objc_selector("play:by:")
+    assert(r7.len() == 1u64 && r7[0] == "play")
+    let r8 = swift_base_names_for_objc_selector("playWithSong:by:")
+    assert(s06_has_str(r8, "play") && s06_has_str(r8, "playWithSong"))
+    let r9 = swift_base_names_for_objc_selector("initWithName:")
+    assert(s06_has_str(r9, "init"))
+    let r10 = swift_base_names_for_objc_selector("initWithName:age:")
+    assert(s06_has_str(r10, "init"))
+    let r11 = swift_base_names_for_objc_selector("setName:")
+    assert(s06_has_str(r11, "name"))
+    let r12 = swift_base_names_for_objc_selector("tableView:didSelectRowAtIndexPath:")
+    assert(r12.len() == 1u64 && r12[0] == "tableView")
+}

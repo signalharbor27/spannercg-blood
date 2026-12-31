@@ -327,9 +327,10 @@ test "memfs: full index -> cold mmap exact-file & impact parity -> true delta sy
         std.sys.Fs.write("/repo/pkg/extra/temp.go", b"package extra\nfunc OldTemp() {}\n")?
         std.sys.Fs.write("/repo/pkg/testdata/broken_fixture.go", b"package broken\nfunc FixtureNoise() {}\n")?
 
-        // 1. Census excludes fixtures while keeping test code
+        // 1. Census recommends fixture excludes; applying them writes spannercg.json so index skips fixtures while keeping test code
         let cen = run_census("/repo")
         assert(cen.total_fixture == 1u32 && cen.total_test == 1u32 && cen.total_code == 3u32)
+        assert(apply_census_excludes("/repo", cen) is .Ok(_))
 
         // 2. Index & verify cold `mmap` lookups match full `IndexedGraph`!
         let st = match run_index("/repo", [], false) {

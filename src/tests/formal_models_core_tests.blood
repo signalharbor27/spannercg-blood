@@ -498,6 +498,7 @@ impl verify.Named<SemAbiMAct> for SemanticDiffAbiModel {
 priv fn render_formal_ts_source(top_pad: u8, body_pad: u8, sig_ver: u8, fn1_alive: bool) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(512u64)
     for l in 0..top_pad { b.push_str("// top pad $l\n") }
+    if top_pad > 0u8 { b.push_str("\n") }
     let ret = if sig_ver == 0u8 { "Invoice" } else { "ApprovedInvoice" }
     b.push_str("export function fn0(x: number): $ret {\n")
     for l in 0..body_pad { b.push_str("  // body pad $l\n") }

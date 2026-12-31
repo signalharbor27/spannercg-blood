@@ -1,0 +1,192 @@
+/// 1:1 Upstream Edge-Case Test Suite — Wave 3: Frameworks (All 12 Route Frameworks +
+/// Comment Immunity), Security (Windows paths, Dead-PID FileLock), Resilient Config &
+/// `include`/`exclude` Semantics, CLI (`query`, `affected`, `node`) & MCP Parity.
+/// Grounded directly in `spannercg-orig/__tests__/frameworks.test.ts`, `security.test.ts`,
+/// `include-config.test.ts`, `exclude-config.test.ts`, `cli-query-command.test.ts`,
+/// `cli-affected-paths.test.ts`, `cli-node-command.test.ts`, `mcp-files-path-normalization.test.ts`,
+/// `mcp-tool-allowlist.test.ts`, `mcp-unindexed.test.ts`, and `integration/mcp-input-limits.test.ts`.
+namespace spannercg_blood
+
+test "upstream/frameworks: zero phantom routes from commented-out & docstring code across all languages" {
+    let ts_c = "// app.get('/commented', ghost)\n/* router.post('/block', ghost2) */\napp.get('/real', realHandler)\n"
+    let r_ts = extract_framework_routes_from_source("src/app.ts", "typescript", ts_c)
+    assert(r_ts.len() == 1u64)
+    assert(r_ts[0].path == "/real")
+
+    let py_c = "# @app.route('/nope')\n\"\"\"\n@router.get('/in-doc')\n\"\"\"\n@router.get('/live')\ndef live():\n    pass\n"
+    let r_py = extract_framework_routes_from_source("app/api.py", "python", py_c)
+    assert(r_py.len() == 1u64)
+    assert(r_py[0].path == "/live")
+
+    let rs_c = "/* outer /* inner */ #[get(\"/nested-comment\")] */\n#[get(\"/ok\")]\nfn ok() {}\n"
+    let r_rs = extract_framework_routes_from_source("src/main.rs", "rust", rs_c)
+    assert(r_rs.len() == 1u64)
+    assert(r_rs[0].path == "/ok")
+
+    let rb_c = "=begin\nget '/phantom'\n=end\nget '/real', to: 'users#index'\n__END__\nget '/after-end'\n"
+    let r_rb = extract_framework_routes_from_source("config/routes.rb", "ruby", rb_c)
+    assert(r_rb.len() == 1u64)
+    assert(r_rb[0].path == "/real")
+}
+
+test "upstream/frameworks: NestJS decorators/GraphQL/WS, Flask stacked/tuple/add_resource, FastAPI empty root, Django urls.py/as_view, Go #1259 & 1.22, Play, Rust Axum/Rocket, Vapor, Astro, Laravel & Rails" {
+    // NestJS: skip @UseGuards, normalize empty @Post(), GraphQL @Query, WS @SubscribeMessage
+    let nest = "@Controller('users')\nclass UserCtrl {\n  @Put(':id')\n  @UseGuards(AuthGuard)\n  updateUser() {}\n  @Post()\n  createUser() {}\n  @Query('getUsers')\n  getUsers() {}\n  @SubscribeMessage('events')\n  onEvent() {}\n}\n"
+    let r_nest = extract_framework_routes_from_source("src/user.controller.ts", "typescript", nest)
+    let saw_put = false; let saw_post = false; let saw_gql = false; let saw_ws = false
+    for i in 0..r_nest.len() {
+        if r_nest[i].method == "PUT" && r_nest[i].handler_name == "updateUser" { saw_put = true }
+        if r_nest[i].method == "POST" && r_nest[i].path == "/users" && r_nest[i].handler_name == "createUser" { saw_post = true }
+        if r_nest[i].method == "QUERY" && r_nest[i].handler_name == "getUsers" { saw_gql = true }
+        if r_nest[i].method == "WS" && r_nest[i].handler_name == "onEvent" { saw_ws = true }
+    }
+    assert(saw_put && saw_post && saw_gql && saw_ws)
+
+    // Flask stacked decorators + tuple methods + api.add_resource
+    let flask = "@bp.route('/items', methods=('POST',))\n@login_required\ndef create_item():\n    pass\napi.add_resource(TodoResource, '/todos/<id>')\n"
+    let r_fl = extract_framework_routes_from_source("app/views.py", "python", flask)
+    let saw_fl_post = false; let saw_res = false
+    for i in 0..r_fl.len() {
+        if r_fl[i].method == "POST" && r_fl[i].path == "/items" && r_fl[i].handler_name == "create_item" { saw_fl_post = true }
+        if r_fl[i].path == "/todos/<id>" && r_fl[i].handler_name == "TodoResource" { saw_res = true }
+    }
+    assert(saw_fl_post && saw_res)
+
+    // FastAPI empty root `@router.get("")` -> `GET /` & multi-line `@router.post(\n  ""\n)`
+    let fapi = "@router.get(\"\")\ndef root():\n    return 1\n@router.post(\n    \"\"\n)\ndef create_root():\n    return 2\n"
+    let r_fa = extract_framework_routes_from_source("app/routes.py", "python", fapi)
+    assert(r_fa.len() == 2u64)
+    assert(r_fa[0].method == "GET" && r_fa[0].path == "/" && r_fa[0].handler_name == "root")
+    assert(r_fa[1].method == "POST" && r_fa[1].path == "/" && r_fa[1].handler_name == "create_root")
+
+    // Django `urls.py` only, `UserListView.as_view()` with `name=`, ignore non-urls.py
+    let dj = "urlpatterns = [\n  path('users/', UserListView.as_view(), name='user-list'),\n  path('api/', include('api.urls')),\n]\n"
+    let r_dj_non = extract_framework_routes_from_source("app/helpers.py", "python", dj)
+    assert(r_dj_non.is_empty())
+    let r_dj = extract_framework_routes_from_source("app/urls.py", "python", dj)
+    assert(r_dj.len() == 2u64)
+    assert(r_dj[0].handler_name == "UserListView")
+    assert(r_dj[1].handler_name == "api.urls")
+
+    // Go #1259 non-path calls ignored; `.Methods("GET")` stripped; Go 1.22 `"GET /api/users/{id}"`
+    let go_r = "func setup() {\n  store.Get(\"config\")\n  c.Put(\"a\", 1)\n  s.HandleFunc(\"/x\", handleX).Methods(\"GET\")\n  mux.HandleFunc(\"GET /api/users/{id}\", getUser)\n}\n"
+    let r_go = extract_framework_routes_from_source("server/routes.go", "go", go_r)
+    assert(r_go.len() == 2u64)
+    assert(r_go[0].path == "/x" && r_go[0].handler_name == "handleX")
+    assert(r_go[1].method == "GET" && r_go[1].path == "/api/users/{id}" && r_go[1].handler_name == "getUser")
+
+    // Play `conf/routes`
+    let play = "# Home page\nGET /computers controllers.Application.list()\n-> /admin admin.Routes\n"
+    let r_pl = extract_framework_routes_from_source("conf/routes", "play-routes", play)
+    assert(r_pl.len() == 1u64)
+    assert(r_pl[0].method == "GET" && r_pl[0].path == "/computers" && r_pl[0].handler_name == "list")
+
+    // Rust Axum chained `.route("/user", get(a).put(b))` + Rocket `routes![index_h, health_h]`
+    let rs_r = "fn app() {\n  Router::new().route(\"/user\", get(get_user).put(put_user));\n  rocket::build().mount(\"/\", routes![index_h, health_h]);\n}\n"
+    let r_ax = extract_framework_routes_from_source("src/main.rs", "rust", rs_r)
+    let saw_ax_get = false; let saw_ax_put = false; let saw_rk = false
+    for i in 0..r_ax.len() {
+        if r_ax[i].method == "GET" && r_ax[i].handler_name == "get_user" { saw_ax_get = true }
+        if r_ax[i].method == "PUT" && r_ax[i].handler_name == "put_user" { saw_ax_put = true }
+        if r_ax[i].framework == "rocket" && r_ax[i].handler_name == "index_h" { saw_rk = true }
+    }
+    assert(saw_ax_get && saw_ax_put && saw_rk)
+
+    // Swift Vapor `grouped` + `use: self.handler` + ignore `Environment.get`
+    let vap = "let todos = routes.grouped(\"todos\")\ntodos.get(\":id\", use: self.showTodo)\nlet k = Environment.get(\"API_KEY\")\n"
+    let r_vp = extract_framework_routes_from_source("Sources/routes.swift", "swift", vap)
+    assert(r_vp.len() == 1u64)
+    assert(r_vp[0].path == "/todos/:id" && r_vp[0].handler_name == "showTodo")
+
+    // Astro & file-router: exclude `vite.config.ts` and `_partial.astro`, map `[...path].astro` -> `*path`
+    let r_vite = extract_framework_routes_from_source("src/pages/vite.config.ts", "typescript", "export default {}")
+    assert(r_vite.is_empty())
+    let r_part = extract_framework_routes_from_source("src/pages/_partial.astro", "astro", "---\n---\n<div/>")
+    assert(r_part.is_empty())
+    let r_ast = extract_framework_routes_from_source("src/pages/blog/[...slug].astro", "astro", "---\n---\n<div/>")
+    assert(r_ast.len() == 1u64 && r_ast[0].path == "/blog/*slug")
+
+    // Laravel & Rails handlers
+    let lar = "Route::get('/u', [UserController::class, 'index']);\n"
+    let r_lar = extract_framework_routes_from_source("routes/web.php", "php", lar)
+    assert(r_lar.len() == 1u64 && r_lar[0].handler_name == "UserController@index")
+    let rails = "get '/u', to: 'users#index'\nresources :posts\n"
+    let r_rails = extract_framework_routes_from_source("config/routes.rb", "ruby", rails)
+    assert(r_rails.len() >= 2u64 && r_rails[0].handler_name == "users#index")
+}
+
+test "upstream/security-config: Windows system paths, dead-PID FileLock reclaim, resilient spannercg.json & include/exclude walker semantics" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+    // 1. Case-insensitive Windows system path check
+    assert(unsafe_index_root_reason("c:\\windows") is .Some(_))
+    assert(unsafe_index_root_reason("C:/Windows") is .Some(_))
+    assert(unsafe_index_root_reason("/etc") is .Some(_))
+
+    // 2. Dead-PID stale FileLock reclaimed immediately (without waiting 900s!)
+    let tmp = p_mk_tmp("up_sec")
+    let ddir = "$tmp/.spannercg-blood"
+    p_mkdir_p(ddir)
+    p_write("$ddir/index.lock", "pid=99999999\nts=9999999999\n")
+    let lk_res = acquire_repo_lock(ddir)
+    assert(lk_res is .Ok(_))
+    if lk_res is .Ok(lk) {
+        let mut_lk = lk
+        release_repo_lock(mut mut_lk)
+    }
+
+    // 3. Resilient `spannercg.json` parsing: invalid field type doesn't wipe valid sibling fields
+    p_write("$tmp/spannercg.json", "{\n  \"exclude\": [42, null, \"vendor/\"],\n  \"include\": [\"Tools/\"],\n  \"extensions\": {\".inc\": \"php\"}\n}\n")
+    let cfg = load_project_config(tmp)
+    assert(cfg.exclude.len() == 1u64 && cfg.exclude[0] == "vendor/")
+    assert(cfg.include.len() == 1u64 && cfg.include[0] == "Tools/")
+    assert((cfg.extensions.lookup(".inc") ?? "") == "php")
+
+    // 4. `include: ["Tools/"]` force-includes `.gitignored` `Tools/` ALONGSIDE `app/main.ts`,
+    //    `exclude` wins, and `node_modules/` stays excluded!
+    p_mkdir_p("$tmp/app")
+    p_mkdir_p("$tmp/Tools")
+    p_mkdir_p("$tmp/vendor")
+    p_mkdir_p("$tmp/node_modules/pkg")
+    p_write("$tmp/.gitignore", "Tools/\n")
+    p_write("$tmp/app/main.ts", "export function main() {}\n")
+    p_write("$tmp/Tools/gen.py", "def gen():\n    return 1\n")
+    p_write("$tmp/vendor/skip.ts", "export function skip() {}\n")
+    p_write("$tmp/node_modules/pkg/idx.js", "module.exports = {}\n")
+
+    let (walked, _) = walk_repo_files_parallel(tmp, cfg)
+    assert(walked.contains("app/main.ts"))
+    assert(walked.contains("Tools/gen.py"))
+    assert(!walked.contains("vendor/skip.ts"))
+    assert(!walked.contains("node_modules/pkg/idx.js"))
+    p_rm_rf(tmp)
+    }
+}
+
+test "upstream/cli-mcp: affected path normalization, MCP files path normalization, allowlist, input limits & output truncation" {
+    // 1. CLI affected path normalization (`./src/util.ts` & `/abs/root/src/util.ts` -> `src/util.ts`)
+    assert(normalize_repo_rel_path("/repo/root", "./src/util.ts") == "src/util.ts")
+    assert(normalize_repo_rel_path("/repo/root", "/repo/root/src/util.ts") == "src/util.ts")
+    assert(normalize_repo_rel_path("/repo/root", "src\\util.ts") == "src/util.ts")
+
+    // 2. MCP `spannercg_files` directory normalization & sibling boundary (`src` must NOT match `src-utils/a.ts`)
+    assert(normalize_mcp_dir_filter("/") == "")
+    assert(normalize_mcp_dir_filter(".") == "")
+    assert(normalize_mcp_dir_filter("./") == "")
+    assert(normalize_mcp_dir_filter("\\") == "")
+    assert(normalize_mcp_dir_filter("/src") == "src")
+    assert(normalize_mcp_dir_filter("./src/") == "src")
+    assert(normalize_mcp_dir_filter("src\\components") == "src/components")
+    assert(mcp_path_matches_dir("src/a.ts", "src"))
+    assert(!mcp_path_matches_dir("src-utils/a.ts", "src"))
+    assert(mcp_path_matches_dir("any/file.ts", ""))
+
+    // 3. MCP input-limit guard & output truncation
+    assert(validate_mcp_input_limit("query", "", 4096u64, true) is .Err(_))
+    let huge = std.bytes.Bytes.with_capacity(5000u64)
+    for _ in 0..5000u64 { huge.push_byte('a') }
+    let huge_s = (bytes_into_str_opt(move huge) ?? "")
+    assert(validate_mcp_input_limit("query", huge_s, 4096u64, true) is .Err(_))
+    let trunc = truncate_mcp_output(huge_s, 200u64)
+    assert(trunc.contains("... (output truncated)"))
+    assert(trunc.len() < 300u64)
+}
